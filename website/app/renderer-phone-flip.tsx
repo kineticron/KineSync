@@ -89,12 +89,21 @@ export function RendererPhoneFlip() {
       const progress = clamp(
         (stickyTop - top) / Math.max(1, height - stageHeight)
       )
-      const turn = clamp((progress - 0.12) / 0.76)
-      const easedTurn = turn * turn * (3 - 2 * turn)
       const active = progress < 0.5 ? 'spicy' : 'amll'
       if (progress !== lastProgress) {
-        phone.style.setProperty('--phone-turn', `${easedTurn * 180}deg`)
-        phone.style.setProperty(
+        const turn = clamp((progress - 0.08) / 0.84)
+        const easedTurn = turn ** 3 * (10 + turn * (-15 + 6 * turn))
+        // Derive the light and shadow from the same angle as the chassis.
+        const angle = easedTurn * Math.PI
+        stage.style.setProperty('--phone-turn', `${easedTurn * 180}deg`)
+        stage.style.setProperty(
+          '--phone-lean',
+          String(Math.max(0, 1 - easedTurn * 2) ** 2)
+        )
+        stage.style.setProperty('--phone-facing', Math.cos(angle).toFixed(4))
+        stage.style.setProperty('--phone-grazing', Math.sin(angle).toFixed(4))
+        stage.style.setProperty('--phone-light-mix', String(easedTurn))
+        stage.style.setProperty(
           '--phone-fade',
           String(clamp((progress - 0.34) / 0.32))
         )
@@ -197,6 +206,7 @@ export function RendererPhoneFlip() {
           ref={stageRef}
         >
           <div className="renderer-flip-perspective" aria-hidden="true">
+            <div className="renderer-flip-light" />
             <div className="renderer-flip-phone" ref={phoneRef}>
               <div className="renderer-flip-rail renderer-flip-rail-left" />
               <div className="renderer-flip-rail renderer-flip-rail-right" />

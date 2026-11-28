@@ -671,15 +671,32 @@ h3 {
   margin: 20px 0 0;
 }
 .renderer-flip {
+  /* iPhone 16 Pro body (mm) and native portrait display (px).
+     https://support.apple.com/en-us/121031 */
+  --phone-body-width: 71.5;
+  --phone-body-height: 149.6;
+  --phone-body-depth: 8.25;
+  --phone-screen-width: 1206;
+  --phone-screen-height: 2622;
   --renderer-sticky-top: 96px;
   --renderer-stage-height: min(
     680px,
     max(100px, calc(100svh - var(--renderer-sticky-top) - 12px))
   );
   --phone-width: min(
-    274px,
+    292px,
     65vw,
-    max(36px, calc((var(--renderer-stage-height) - 62px) * 0.48))
+    calc(64svh * var(--phone-body-width) / var(--phone-body-height)),
+    max(
+      36px,
+      calc(
+        (var(--renderer-stage-height) - 62px) * var(--phone-body-width) /
+          var(--phone-body-height)
+      )
+    )
+  );
+  --phone-height: calc(
+    var(--phone-width) * var(--phone-body-height) / var(--phone-body-width)
   );
   display: grid;
   grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
@@ -732,60 +749,103 @@ h3 {
   position: relative;
   display: grid;
   place-items: center;
-  perspective: 1050px;
+  perspective: calc(var(--phone-width) * 5.75);
 }
-.renderer-flip-perspective::before {
+.renderer-flip-light {
+  --light-mix: var(--phone-light-mix, 0);
   position: absolute;
   z-index: -1;
-  inset: -4% 0;
+  inset: 0;
+  pointer-events: none;
+}
+.renderer-flip-light::before,
+.renderer-flip-light::after {
+  position: absolute;
+  inset: 0;
   content: '';
-  background: radial-gradient(ellipse at 50% 55%, #a7a6cb23, transparent 67%);
+}
+.renderer-flip-light::before {
+  background: radial-gradient(ellipse at 42% 40%, #c29b6929, transparent 62%);
+  opacity: calc(1 - var(--light-mix));
+}
+.renderer-flip-light::after {
+  background: radial-gradient(ellipse at 42% 40%, #8b9fe735, transparent 62%);
+  opacity: var(--light-mix);
 }
 .renderer-flip-perspective::after {
+  --facing: var(--phone-facing, 1);
+  --projected-width: max(var(--facing), calc(-1 * var(--facing)));
   position: absolute;
   z-index: -1;
-  bottom: 0;
-  width: calc(var(--phone-width) * 1.65);
-  height: 12%;
+  top: calc(50% + var(--phone-height) / 2);
+  left: 50%;
+  width: calc(var(--phone-width) * 1.5);
+  height: calc(var(--phone-width) * 0.21);
   content: '';
-  background: radial-gradient(ellipse, #010106c9, transparent 67%);
+  background:
+    radial-gradient(ellipse at 50% 46%, #010105d9 0%, transparent 44%),
+    radial-gradient(ellipse at 54% 59%, #010105ad 0%, transparent 68%);
+  transform: translate(
+      calc(-50% + var(--phone-width) * var(--phone-lean, 1) * 0.1),
+      -50%
+    )
+    scaleX(calc(0.46 + var(--projected-width) * 0.54));
+  opacity: calc(0.68 + var(--projected-width) * 0.32);
 }
 .renderer-flip-phone {
-  --phone-radius: calc(var(--phone-width) * 0.15);
-  --phone-bezel: clamp(2px, calc(var(--phone-width) * 0.023), 6px);
+  --phone-unit: calc(var(--phone-width) / var(--phone-body-width));
+  --phone-radius: calc(var(--phone-unit) * 11.5);
+  --phone-depth: calc(var(--phone-unit) * var(--phone-body-depth));
+  --phone-half-depth: calc(var(--phone-depth) / 2);
+  /* Solve (bodyWidth - 2b) / (bodyHeight - 2b) = screenWidth / screenHeight. */
+  --phone-bezel: calc(
+    var(--phone-unit) *
+      (
+        var(--phone-body-width) * var(--phone-screen-height) -
+          var(--phone-body-height) * var(--phone-screen-width)
+      ) /
+      (2 * (var(--phone-screen-height) - var(--phone-screen-width)))
+  );
   position: relative;
   width: var(--phone-width);
-  aspect-ratio: 12 / 25;
+  aspect-ratio: var(--phone-body-width) / var(--phone-body-height);
   transform-style: preserve-3d;
-  transform: rotateY(var(--phone-turn, 0deg));
+  transform: rotateZ(calc(var(--phone-lean, 1) * -6deg))
+    rotateX(calc(var(--phone-grazing, 0) * 4deg))
+    rotateY(var(--phone-turn, 0deg));
 }
 .renderer-flip-face {
   position: absolute;
   inset: 0;
+  display: grid;
+  place-items: center;
   padding: var(--phone-bezel);
   border-radius: var(--phone-radius);
   background: linear-gradient(
-    122deg,
-    #a4a7b1,
-    #252732 23%,
-    #5f626d 57%,
-    #161721
+    137deg,
+    #928e84,
+    #4c4a45 12%,
+    #27282a 37%,
+    #545458 67%,
+    #2d2c2b 89%,
+    #6f6a60
   );
   box-shadow:
-    inset 0 0 0 1px #c5c9d15c,
-    inset 0 0 0 3px #1212199c;
+    inset 0 0 0 calc(var(--phone-unit) * 0.22) #e2d8c478,
+    inset 0 0 0 calc(var(--phone-unit) * 0.7) #12121887;
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
 }
 .renderer-flip-face-spicy {
-  transform: translateZ(6px);
+  transform: translateZ(var(--phone-half-depth));
 }
 .renderer-flip-face-amll {
-  transform: rotateY(180deg) translateZ(6px);
+  transform: rotateY(180deg) translateZ(var(--phone-half-depth));
 }
 .renderer-flip-screen {
   position: relative;
-  height: 100%;
+  width: 100%;
+  aspect-ratio: var(--phone-screen-width) / var(--phone-screen-height);
   overflow: hidden;
   border-radius: calc(var(--phone-radius) - var(--phone-bezel));
   background: #09090e;
@@ -798,6 +858,21 @@ h3 {
   height: 100%;
   object-fit: contain;
 }
+.renderer-flip-screen::before {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  content: '';
+  background: linear-gradient(
+    114deg,
+    transparent 25%,
+    #d0dbef14 44%,
+    #f2ebd844 50%,
+    transparent 63%
+  );
+  transform: translateX(calc(var(--phone-facing, 1) * 42%));
+  opacity: calc(0.1 + var(--phone-grazing, 0) * 0.35);
+}
 .renderer-flip-screen::after {
   position: absolute;
   inset: 0;
@@ -809,10 +884,12 @@ h3 {
 }
 .renderer-flip-camera {
   position: absolute;
-  top: 1.55%;
-  left: 37%;
-  width: 26%;
-  height: 3.25%;
+  z-index: 2;
+  top: calc(var(--phone-unit) * 2);
+  inset-inline: 0;
+  margin-inline: auto;
+  width: calc(var(--phone-unit) * 19.5);
+  height: calc(var(--phone-unit) * 5.7);
   border-radius: 100px;
   background: #09090d;
   box-shadow: inset 0 -1px 1px #85879a38;
@@ -836,24 +913,31 @@ h3 {
   position: absolute;
   top: calc(var(--phone-radius) * 0.62);
   bottom: calc(var(--phone-radius) * 0.62);
-  width: 12px;
-  border: 1px solid #898a98;
-  border-radius: 4px;
-  background: linear-gradient(
-    90deg,
-    #2b2c38,
-    #7c808f 34%,
-    #444757 66%,
-    #1b1c25
-  );
+  width: var(--phone-depth);
+  border-radius: calc(var(--phone-unit) * 1.2);
+  background:
+    linear-gradient(180deg, #f6e3c148, transparent 15% 82%, #08080adc),
+    linear-gradient(
+      90deg,
+      #161618,
+      #c3bfb0 10%,
+      #6b6861 19%,
+      #4b4a47 31%,
+      #676762 70%,
+      #8d8a81 92%,
+      #262628
+    );
+  box-shadow: inset 0 0 0 calc(var(--phone-unit) * 0.21) #c3bcab65;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
   transform-style: preserve-3d;
 }
 .renderer-flip-rail-left {
-  left: -5px;
+  left: calc(-1 * var(--phone-half-depth));
   transform: rotateY(-90deg);
 }
 .renderer-flip-rail-right {
-  right: -5px;
+  right: calc(-1 * var(--phone-half-depth));
   transform: rotateY(90deg);
 }
 .renderer-flip-rail::before,
@@ -863,11 +947,12 @@ h3 {
   width: 64%;
   height: 8%;
   content: '';
-  border: 1px solid #979ba9;
-  border-radius: 3px;
-  background: #464957;
-  box-shadow: inset 1px 0 #a5a7b480;
-  transform: translateZ(1.5px);
+  border-radius: calc(var(--phone-unit) * 0.75);
+  background: linear-gradient(90deg, #777368, #55534e 65%, #393834);
+  box-shadow:
+    inset 0 0 0 calc(var(--phone-unit) * 0.22) #e8e0ce50,
+    0 0 0 calc(var(--phone-unit) * 0.18) #181819a6;
+  transform: translateZ(calc(var(--phone-unit) * 0.36));
 }
 .renderer-flip-rail-left::before {
   top: 20%;
@@ -908,6 +993,9 @@ h3 {
 .renderer-flip-stage[data-renderer='amll'] [data-label='amll'] {
   color: var(--text);
   border-color: var(--ice);
+}
+.renderer-flip-stage[data-renderer='spicy'] [data-label='spicy'] {
+  border-color: #edc69b;
 }
 .ownership {
   display: grid;
@@ -1620,6 +1708,16 @@ h3 {
   }
   .renderer-flip-face-amll {
     opacity: var(--phone-fade, 0);
+  }
+  .renderer-flip-perspective::after {
+    --facing: 1;
+    --phone-lean: 0;
+  }
+  .renderer-flip-light {
+    --light-mix: var(--phone-fade, 0);
+  }
+  .renderer-flip-screen::before {
+    display: none;
   }
   .renderer-flip-rail,
   .renderer-flip-screen video,
