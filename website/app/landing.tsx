@@ -6,7 +6,6 @@ import {
   ArrowDown,
   ArrowRight,
   Download,
-  FileMusic,
   FileDown,
   Pause,
   Play,
@@ -19,6 +18,7 @@ import {
 } from 'lucide-react'
 import lyrics from './demo-lyrics.json'
 import projectStats from './project-stats.json'
+import { RendererPhoneFlip } from './renderer-phone-flip'
 import spicyScale from './spicy-scale.json'
 
 const repo = 'https://github.com/Kineticron/KineSync'
@@ -612,6 +612,7 @@ export default function Landing() {
             play, or switch your style.
           </p>
         </section>
+        <RendererPhoneFlip />
         <section id="your-files" className="ownership section">
           <div className="vault-preview glass">
             <div className="vault-header">
@@ -626,14 +627,27 @@ export default function Landing() {
             </div>
             <div className="vault-files">
               {[
-                { title: 'Blinding Lights', artist: 'The Weeknd' },
-                { title: 'Sloppy Joe', artist: 'slayr' },
-                { title: 'GERONIMO!', artist: 'DPR Live' }
-              ].map(({ title, artist }, i) => (
+                {
+                  title: 'Blinding Lights',
+                  artist: 'The Weeknd',
+                  cover: 'blinding-lights.webp'
+                },
+                { title: 'Racks', artist: 'slayr', cover: 'racks.webp' },
+                {
+                  title: 'GERONIMO!',
+                  artist: 'DPR Live',
+                  cover: 'geronimo.webp'
+                }
+              ].map(({ title, artist, cover }) => (
                 <div className="vault-file" key={title}>
-                  <span className={`file-cover cover-${i}`} aria-hidden="true">
-                    <FileMusic size={23} />
-                  </span>
+                  <img
+                    className="file-cover"
+                    src={`${basePath}/covers/${cover}`}
+                    alt=""
+                    width="52"
+                    height="52"
+                    loading="lazy"
+                  />
                   <span>
                     <strong>{title}</strong>
                     <small>

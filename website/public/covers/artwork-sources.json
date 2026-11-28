@@ -1,0 +1,39 @@
+{
+  "source": "iTunes Lookup API",
+  "storefront": "US",
+  "artwork": [
+    {
+      "file": "blinding-lights.webp",
+      "track": "Blinding Lights",
+      "artist": "The Weeknd",
+      "album": "After Hours",
+      "trackId": 1499378607,
+      "collectionId": 1499378108,
+      "lookupUrl": "https://itunes.apple.com/lookup?id=1499378607&country=US",
+      "trackUrl": "https://music.apple.com/us/album/blinding-lights/1499378108?i=1499378607&uo=4",
+      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/6f/bc/e6/6fbce6c4-c38c-72d8-4fd0-66cfff32f679/20UMGIM12176.rgb.jpg/256x256bb.jpg"
+    },
+    {
+      "file": "racks.webp",
+      "track": "Racks",
+      "artist": "slayr",
+      "album": "Half Blood (BloodLuxe)",
+      "trackId": 6767035915,
+      "collectionId": 1896352425,
+      "lookupUrl": "https://itunes.apple.com/lookup?id=6767035915&country=US",
+      "trackUrl": "https://music.apple.com/us/album/racks/1896352425?i=6767035915&uo=4",
+      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/1e/cb/0a/1ecb0a79-13e4-54e7-ebad-39b1449218ec/196874376362.jpg/256x256bb.jpg"
+    },
+    {
+      "file": "geronimo.webp",
+      "track": "Geronimo!",
+      "artist": "DPR LIVE",
+      "album": "Is Anybody Out There?",
+      "trackId": 1500730612,
+      "collectionId": 1500730610,
+      "lookupUrl": "https://itunes.apple.com/lookup?id=1500730612&country=US",
+      "trackUrl": "https://music.apple.com/us/album/geronimo/1500730610?i=1500730612&uo=4",
+      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/26/c0/70/26c07043-5964-5063-fb15-75e2142b6f00/applecover.jpg/256x256bb.jpg"
+    }
+  ]
+}
