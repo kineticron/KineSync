@@ -355,4 +355,31 @@ mod tests {
             .replace("\"background_end\":9000", "\"background_end\":5000");
         assert!(TrackPacket::parse(invalid.as_bytes()).is_err());
     }
+
+    #[test]
+    fn background_voice_end_must_cover_its_words() {
+        let stale = br#"{"schema":6,"generation":1,"track_id":"modeled-bg-tail","lines":[
+            {"start":1000,"end":2000,"background_end":4000,
+             "atoms":[{"text":"main","start":1000,"end":2000}],
+             "backgrounds":[{"start":2000,"end":3800,"text":"echo tail",
+               "words":[
+                 {"text":"echo","offset":0,"start":2000,"end":3000,"joined":false,"gap_after":true,
+                  "group":null,"graphemes":["e","c","h","o"]},
+                 {"text":"tail","offset":5,"start":3000,"end":4000,"joined":false,"gap_after":false,
+                  "group":null,"graphemes":["t","a","i","l"]}
+               ],"cjk_breaks":[],"opposite":false,"duet":false}]}]}"#;
+        assert_eq!(
+            TrackPacket::parse(stale).err().as_deref(),
+            Some("Invalid prepared word text, grapheme mapping or timing")
+        );
+
+        let mut corrected: serde_json::Value = serde_json::from_slice(stale).unwrap();
+        corrected["lines"][0]["backgrounds"][0]["end"] = 4000.into();
+        let packet = TrackPacket::parse(&serde_json::to_vec(&corrected).unwrap()).unwrap();
+        let line = &packet.lines[0];
+        assert_eq!(line.end, 2000.0);
+        assert_eq!(line.background_end, Some(4000.0));
+        assert_eq!(line.backgrounds[0].interval(), (2000.0, 4000.0));
+        assert_eq!(line.backgrounds[0].words[1].end, 4000.0);
+    }
 }

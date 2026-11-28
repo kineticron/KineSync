@@ -12,7 +12,13 @@ export type { RustCredits };
  *  its per-speaker blocks, every other source uses the line's background
  *  syllables as one block. Rust renders them under the parent row voice. */
 function backgroundBlocks(line: LyricLine, style: NativeLyricsStyle) {
-  if (style === 'spicy' && line.spicyBackgrounds?.length) return line.spicyBackgrounds;
+  if (style === 'spicy' && line.spicyBackgrounds?.length) {
+    // Some source blocks end before their last syllable. Widen only the packet interval.
+    return line.spicyBackgrounds.map(block => ({
+      ...block,
+      lineEndTime: block.syllables.reduce((end, syllable) => Math.max(end, syllable.endTime), block.lineEndTime),
+    }));
+  }
   const syllables = line.backgroundSyllables;
   if (!syllables?.length) return [];
   return [{ syllables,
