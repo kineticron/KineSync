@@ -5,6 +5,9 @@ import { rendererMedia } from './renderer-media'
 import { phoneOutline, phoneWalls } from './renderer-phone-shape'
 
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? '/KineSync'
+const nominalFrameMs = 1000 / 60
+// The turn's easing amplifies a 0.04 progress step to at most 16.1° of yaw.
+const maxProgressPerFrame = 0.04
 const renderers = ['spicy', 'amll'] as const
 const hasRecordings = renderers.some((renderer) => {
   const { mp4, webm } = rendererMedia[renderer]
@@ -160,9 +163,14 @@ export function RendererPhoneFlip() {
     function animate(time: number) {
       frame = 0
       if (!visible || document.hidden) return
-      const dt = Math.max(0, time - (lastFrameTime ?? time))
+      const dt = Math.min(
+        nominalFrameMs,
+        Math.max(0, time - (lastFrameTime ?? time))
+      )
       const remaining = targetProgress - renderedProgress
-      renderedProgress += remaining * (1 - Math.exp(-dt / 55))
+      const step = remaining * (1 - Math.exp(-dt / 55))
+      const limit = (maxProgressPerFrame * dt) / nominalFrameMs
+      renderedProgress += Math.max(-limit, Math.min(limit, step))
       if (
         reducedMotion.matches ||
         Math.abs(targetProgress - renderedProgress) < 0.0005
@@ -200,10 +208,10 @@ export function RendererPhoneFlip() {
       if (!visible) return
       const stickyTop = Number.parseFloat(getComputedStyle(stage).top) || 0
       const trackRect = track.getBoundingClientRect()
-      scrollStart = trackRect.top + window.scrollY - stickyTop
+      scrollStart = trackRect.top + window.scrollY
       scrollDistance = Math.max(
         1,
-        trackRect.height - stage.getBoundingClientRect().height
+        trackRect.height - stage.getBoundingClientRect().height - stickyTop
       )
       onScroll()
     }
@@ -214,7 +222,7 @@ export function RendererPhoneFlip() {
       visible = entry.isIntersecting
       if (visible) {
         measure()
-        renderedProgress = targetProgress
+        if (lastProgress === -1) renderedProgress = targetProgress
         resizeObserver.observe(track)
         resizeObserver.observe(document.documentElement)
         window.addEventListener('scroll', onScroll, { passive: true })

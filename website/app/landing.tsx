@@ -1,7 +1,13 @@
 'use client'
 
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { motion, MotionConfig, useInView, useReducedMotion } from 'motion/react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties
+} from 'react'
+import { motion, MotionConfig, useInView } from 'motion/react'
 import {
   ArrowDown,
   ArrowRight,
@@ -25,11 +31,26 @@ const repo = 'https://github.com/Kineticron/KineSync'
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? '/KineSync'
 const spring = { type: 'spring' as const, damping: 18, stiffness: 240 }
 const duration = 25000
+const reducedMotionQuery = '(prefers-reduced-motion: reduce)'
+
+function subscribeToReducedMotion(onChange: () => void) {
+  const preference = window.matchMedia(reducedMotionQuery)
+  preference.addEventListener('change', onChange)
+  return () => preference.removeEventListener('change', onChange)
+}
+
+function useReducedMotionPreference() {
+  return useSyncExternalStore(
+    subscribeToReducedMotion,
+    () => window.matchMedia(reducedMotionQuery).matches,
+    () => false
+  )
+}
 
 function ProjectStats() {
   const deck = useRef<HTMLDivElement>(null)
   const visible = useInView(deck)
-  const reduce = useReducedMotion()
+  const reduce = useReducedMotionPreference()
   const snapshotDate = new Date(projectStats.updatedAt).toLocaleDateString(
     'en-US',
     {
@@ -261,7 +282,7 @@ function LyricsDemo() {
   const stage = useRef<HTMLDivElement>(null)
   const inView = useInView(stage, { margin: '100px' })
   const hasEntered = useInView(stage, { margin: '100px', once: true })
-  const reduced = useReducedMotion()
+  const reduced = useReducedMotionPreference()
   const running = playing && visible && inView && !reduced
   const send = (message: Record<string, unknown>) =>
     (

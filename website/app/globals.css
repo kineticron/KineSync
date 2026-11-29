@@ -754,6 +754,7 @@ h3 {
   display: grid;
   place-items: center;
   perspective: calc(var(--phone-width) * 5.75);
+  perspective-origin: center;
   pointer-events: none;
 }
 .renderer-flip-light {
@@ -939,6 +940,7 @@ h3 {
   /* Overlap adjacent tangents along their length to cover subpixel seams. */
   width: calc(var(--wall-length) + var(--phone-unit) * 0.24);
   height: var(--phone-depth);
+  overflow: hidden;
   transform: translate(-50%, -50%) rotateZ(var(--wall-angle)) rotateX(90deg);
   background: linear-gradient(
     180deg,
@@ -952,7 +954,6 @@ h3 {
   );
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
-  transform-style: preserve-3d;
 }
 .renderer-flip-wall-left::before,
 .renderer-flip-wall-left::after,
@@ -966,8 +967,7 @@ h3 {
   background: linear-gradient(90deg, #777368, #55534e 65%, #393834);
   box-shadow:
     inset 0 0 0 calc(var(--phone-unit) * 0.22) #e8e0ce50,
-    0 0 0 calc(var(--phone-unit) * 0.18) #181819a6;
-  transform: translateZ(calc(var(--phone-unit) * 0.36));
+    inset 0 0 0 calc(var(--phone-unit) * 0.42) #181819a6;
 }
 .renderer-flip-wall-left::before {
   right: 20%;

@@ -46,10 +46,21 @@ test('the exported flip pairs each renderer with its matched recording and lazy 
     assert.match(poster, /\balt=""/)
     assert.match(poster, /\bloading="lazy"/)
     assert.ok(poster.includes(`/${media}.webp"`), renderer)
-    const { format, width, height } = await sharp(
-      resolve('out', `${media}.webp`)
-    ).metadata()
+    const artwork = sharp(resolve('out', `${media}.webp`))
+    const { format, width, height } = await artwork.metadata()
     assert.deepEqual([format, width, height], ['webp', 720, 1566], renderer)
+    const pixels = await artwork
+      .extract({ left: 430, top: 1061, width: 39, height: 38 })
+      .removeAlpha()
+      .raw()
+      .toBuffer()
+    for (let i = 0; i < pixels.length; i += 3) {
+      const [red, green, blue] = pixels.subarray(i, i + 3)
+      assert.ok(
+        !(red > 180 && red - Math.max(green, blue) > 110),
+        `${renderer} poster contains the recorded red indicator`
+      )
+    }
 
     const video = face.match(/<video\b[\s\S]*?<\/video>/)?.[0]
     assert.ok(video, renderer)
@@ -80,7 +91,9 @@ test('the decorative perspective layer lets clicks reach the playback control', 
 
 function mountRendererFlip({
   unloadedAmll = false,
-  reducedMotion = false
+  reducedMotion = false,
+  stickyTop = 0,
+  trackHeight = 200
 } = {}) {
   const video = (currentTime, ready = true) => ({
     HAVE_NOTHING: 0,
@@ -130,7 +143,7 @@ function mountRendererFlip({
       current: {
         getBoundingClientRect() {
           layoutReads++
-          return { top, height: 200 }
+          return { top, height: trackHeight }
         }
       }
     },
@@ -177,7 +190,7 @@ function mountRendererFlip({
       addEventListener: (name, listener) => events.set(name, listener),
       removeEventListener: (name) => events.delete(name)
     },
-    getComputedStyle: () => ({ top: '0px' }),
+    getComputedStyle: () => ({ top: `${stickyTop}px` }),
     performance: { now: () => time },
     requestAnimationFrame(callback) {
       frame = callback
@@ -225,6 +238,10 @@ function mountRendererFlip({
     advanceFrame,
     updateIntersection,
     turn: () => Number.parseFloat(styles.get('--phone-turn')),
+    physicalYaw: () =>
+      stage.dataset.frontFace === 'amll'
+        ? 180
+        : Number.parseFloat(styles.get('--phone-turn')),
     rotation: () => [
       Number(styles.get('--phone-grazing')) * 4,
       Number.parseFloat(styles.get('--phone-turn')),
@@ -238,26 +255,56 @@ function mountRendererFlip({
 test('the flip dampens scroll by elapsed time, settles, and cancels offscreen', () => {
   const faster = mountRendererFlip()
   const slower = mountRendererFlip()
+  faster.scrollTo(-25)
+  slower.scrollTo(-25)
+  const startingYaw = faster.turn()
   const reads = faster.layoutReads()
   faster.scrollTo(-100, false)
   slower.scrollTo(-100, false)
-  assert.equal(faster.turn(), 0)
-  faster.advanceFrame(10)
-  assert.ok(faster.turn() > 0 && faster.turn() < 180)
-  faster.advanceFrame(10)
-  slower.advanceFrame(20)
+  assert.equal(faster.turn(), startingYaw)
+  faster.advanceFrame(8)
+  assert.ok(faster.turn() > startingYaw && faster.turn() < 180)
+  faster.advanceFrame(8)
+  slower.advanceFrame(16)
   assert.ok(Math.abs(faster.turn() - slower.turn()) < 0.00001)
   assert.equal(faster.layoutReads(), reads)
 
   faster.scrollTo(-100)
   assert.equal(faster.turn(), 0)
   assert.equal(faster.framePending(), false)
-  faster.scrollTo(0, false)
-  faster.advanceFrame()
-  assert.ok(faster.turn() > 0 && faster.turn() < 180)
+  faster.scrollTo(-50, false)
   assert.equal(faster.framePending(), true)
   faster.updateIntersection(false)
   assert.equal(faster.framePending(), false)
+})
+
+test('slow frames never advance more than 18 degrees in either direction', () => {
+  const flip = mountRendererFlip()
+  for (const [target, expected] of [
+    [-100, 180],
+    [0, 0]
+  ]) {
+    flip.scrollTo(target, false)
+    for (let i = 0; flip.framePending() && i < 60; i++) {
+      const before = flip.physicalYaw()
+      flip.advanceFrame([55, 70, 142][i % 3])
+      assert.ok(Math.abs(flip.physicalYaw() - before) <= 18)
+    }
+    assert.equal(flip.physicalYaw(), expected)
+    assert.equal(flip.framePending(), false)
+  }
+})
+
+test('the top of the scroll track is upright regardless of the sticky header offset', () => {
+  for (const stickyTop of [96, 76]) {
+    const flip = mountRendererFlip({ stickyTop, trackHeight: 630 })
+    assert.deepEqual(flip.rotation(), [0, 0, 0])
+    flip.scrollTo(stickyTop - 530)
+    assert.equal(flip.physicalYaw(), 180)
+    flip.scrollTo(0)
+    assert.deepEqual(flip.rotation(), [0, 0, 0])
+    assert.equal(flip.stage.dataset.frontFace, 'spicy')
+  }
 })
 
 test('settled endpoints are straight and face the selected renderer', () => {
@@ -431,6 +478,18 @@ test('the face offsets and perimeter wall span the same iPhone 16 Pro depth', ()
   )
 })
 
+test('side controls stay clipped to the backface-hidden chassis wall', () => {
+  assert.match(
+    css,
+    /\.renderer-flip-wall\s*\{[^}]*overflow:\s*hidden;[^}]*-webkit-backface-visibility:\s*hidden;[^}]*backface-visibility:\s*hidden;/
+  )
+  const controls = css.match(
+    /\.renderer-flip-wall-right::before\s*\{([^}]+)\}/
+  )?.[1]
+  assert.ok(controls)
+  assert.doesNotMatch(controls, /(?:translate|transform)\s*:/)
+})
+
 test('each side joins consecutive points on the concentric chassis outline', () => {
   const { phoneOutline, phoneWalls } = phoneShape
   const body = phoneOutline['--phone-outline']
@@ -476,6 +535,16 @@ test('the preview masks the recording status band on both phone faces', () => {
     css,
     /\.renderer-flip-status\s*\{[^}]*height:\s*8\.5%;[^}]*linear-gradient\([^}]*74%/
   )
+})
+
+test('the landing renderer demo uses the same motion preference during SSR and hydration', () => {
+  const landing = readFileSync(resolve('app/landing.tsx'), 'utf8')
+  assert.doesNotMatch(html, /<p class="reduced-note">/)
+  assert.match(
+    landing,
+    /useSyncExternalStore\(\s*subscribeToReducedMotion,\s*\(\) => window\.matchMedia\(reducedMotionQuery\)\.matches,\s*\(\) => false\s*\)/
+  )
+  assert.match(landing, /const reduced = useReducedMotionPreference\(\)/)
 })
 
 test('the AMLL face counter-rotates and reduced motion crossfades flat screens', () => {
