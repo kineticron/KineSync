@@ -408,7 +408,7 @@ test('the iPhone 16 Pro model gives both faces an equal bezel and an exact portr
     return block.split('}')[0].replace(/\s+/g, '')
   }
 
-  const model = rule('.renderer-flip')
+  const model = rule('.renderer-flip,\n.screenshot-showcase')
   assert.ok(model.includes('--phone-body-width:71.5;'))
   assert.ok(model.includes('--phone-body-height:149.6;'))
   assert.ok(model.includes('--phone-screen-width:1206;'))

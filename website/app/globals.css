@@ -670,7 +670,8 @@ h3 {
   color: var(--muted);
   margin: 20px 0 0;
 }
-.renderer-flip {
+.renderer-flip,
+.screenshot-showcase {
   /* iPhone 16 Pro body (mm) and native portrait display (px).
      https://support.apple.com/en-us/121031 */
   --phone-body-width: 71.5;
@@ -678,6 +679,8 @@ h3 {
   --phone-body-depth: 8.25;
   --phone-screen-width: 1206;
   --phone-screen-height: 2622;
+}
+.renderer-flip {
   --renderer-sticky-top: 96px;
   --renderer-stage-height: min(
     680px,
@@ -978,6 +981,153 @@ h3 {
 }
 .renderer-flip-stage[data-renderer='spicy'] [data-label='spicy'] {
   border-color: #edc69b;
+}
+.screenshot-showcase {
+  padding-block: 52px 80px;
+}
+.screenshot-showcase .section-copy {
+  align-items: baseline;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--edge);
+}
+.screenshot-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 56px clamp(16px, 4vw, 52px);
+}
+.screenshot-shot {
+  margin: 0;
+  min-width: 0;
+  text-align: center;
+}
+.screenshot-device {
+  position: relative;
+  container-type: inline-size;
+  isolation: isolate;
+  width: min(86%, 224px);
+  margin-inline: auto;
+  aspect-ratio: var(--phone-body-width) / var(--phone-body-height);
+  perspective: 1100px;
+}
+.screenshot-device::before {
+  position: absolute;
+  inset: 4% -9% -5%;
+  z-index: -1;
+  background: radial-gradient(ellipse at 50% 66%, #07070dc9, transparent 70%);
+  content: '';
+}
+.screenshot-device .renderer-flip-phone {
+  --phone-width: 100cqw;
+  --phone-height: calc(
+    var(--phone-width) * var(--phone-body-height) / var(--phone-body-width)
+  );
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) rotateY(var(--showcase-yaw, 0deg));
+  will-change: auto;
+}
+.screenshot-device .renderer-flip-chassis {
+  display: block;
+}
+.screenshot-device .renderer-flip-phone .renderer-flip-face {
+  transform: translateZ(var(--phone-half-depth));
+}
+.screenshot-device .renderer-flip-screen::before,
+.screenshot-device .renderer-flip-screen::after {
+  content: none;
+}
+.screenshot-shot:first-child {
+  --showcase-yaw: 7deg;
+}
+.screenshot-shot:nth-child(3) {
+  --showcase-yaw: -7deg;
+}
+.screenshot-shot figcaption {
+  margin-top: 18px;
+}
+.screenshot-shot figcaption strong,
+.screenshot-shot figcaption span {
+  display: block;
+}
+.screenshot-shot figcaption strong {
+  font-size: 16px;
+  font-weight: 650;
+}
+.screenshot-shot figcaption span {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.screenshot-shot-landscape {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+  gap: clamp(24px, 5vw, 66px);
+  align-items: center;
+  padding-top: 38px;
+  border-top: 1px solid var(--edge);
+  text-align: left;
+}
+.screenshot-shot-landscape .screenshot-device {
+  width: min(100%, 720px);
+  aspect-ratio: var(--phone-body-height) / var(--phone-body-width);
+}
+.screenshot-shot-landscape .screenshot-device::before {
+  inset-inline: 0;
+}
+.screenshot-shot-landscape .renderer-flip-phone {
+  --phone-width: calc(
+    100cqw * var(--phone-body-width) / var(--phone-body-height)
+  );
+  transform: translate(-50%, -50%) rotateZ(-90deg);
+}
+.screenshot-shot-landscape .renderer-flip-screen img {
+  inset: 50% auto auto 50%;
+  width: calc(100% * var(--phone-screen-height) / var(--phone-screen-width));
+  max-width: none;
+  height: calc(100% * var(--phone-screen-width) / var(--phone-screen-height));
+  transform: translate(-50%, -50%) rotateZ(90deg);
+}
+.screenshot-shot-landscape figcaption {
+  margin-top: 0;
+}
+@media (max-width: 700px) {
+  .screenshot-showcase.section {
+    padding-block: 45px 55px;
+  }
+  .screenshot-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 44px;
+  }
+  .screenshot-device {
+    width: min(70%, 224px);
+  }
+  .screenshot-shot-landscape {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+    padding-top: 28px;
+    text-align: center;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .screenshot-shot {
+      animation: screenshot-arrive linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 42%;
+    }
+  }
+}
+@keyframes screenshot-arrive {
+  from {
+    opacity: 0.45;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 .ownership {
   display: grid;

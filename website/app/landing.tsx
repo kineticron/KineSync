@@ -25,6 +25,7 @@ import {
 import lyrics from './demo-lyrics.json'
 import projectStats from './project-stats.json'
 import { RendererPhoneFlip } from './renderer-phone-flip'
+import { ScreenshotShowcase } from './screenshot-showcase'
 import spicyScale from './spicy-scale.json'
 
 const repo = 'https://github.com/Kineticron/KineSync'
@@ -709,6 +710,7 @@ export default function Landing() {
             </a>
           </div>
         </section>
+        <ScreenshotShowcase />
         <section className="open-section section">
           <div className="open-copy">
             <GitHubIcon size={36} />
