@@ -328,9 +328,6 @@ export function RendererPhoneFlip() {
                           )}
                         </video>
                       )}
-                      <div className="renderer-flip-status">
-                        <span className="renderer-flip-camera" />
-                      </div>
                     </div>
                   </div>
                 )

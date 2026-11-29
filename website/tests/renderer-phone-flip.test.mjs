@@ -529,12 +529,8 @@ test('each side joins consecutive points on the concentric chassis outline', () 
   }
 })
 
-test('the preview masks the recording status band on both phone faces', () => {
-  assert.equal([...html.matchAll(/class="renderer-flip-status"/g)].length, 2)
-  assert.match(
-    css,
-    /\.renderer-flip-status\s*\{[^}]*height:\s*8\.5%;[^}]*linear-gradient\([^}]*74%/
-  )
+test('the phone faces show the recording as-is without a status band overlay', () => {
+  assert.equal([...html.matchAll(/class="renderer-flip-status"/g)].length, 0)
 })
 
 test('the landing renderer demo uses the same motion preference during SSR and hydration', () => {
