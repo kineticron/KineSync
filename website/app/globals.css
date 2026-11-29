@@ -796,6 +796,7 @@ h3 {
 .renderer-flip-phone {
   --phone-unit: calc(var(--phone-width) / var(--phone-body-width));
   --phone-radius: calc(var(--phone-unit) * 11.5);
+  --phone-glass-radius: calc(var(--phone-radius) - var(--phone-bezel));
   --phone-depth: calc(var(--phone-unit) * var(--phone-body-depth));
   --phone-half-depth: calc(var(--phone-depth) / 2);
   /* Solve (bodyWidth - 2b) / (bodyHeight - 2b) = screenWidth / screenHeight. */
@@ -810,6 +811,7 @@ h3 {
   position: relative;
   width: var(--phone-width);
   aspect-ratio: var(--phone-body-width) / var(--phone-body-height);
+  will-change: transform;
   transform-style: preserve-3d;
   transform: rotateZ(calc(var(--phone-lean, 1) * -6deg))
     rotateX(calc(var(--phone-grazing, 0) * 4deg))
@@ -821,7 +823,7 @@ h3 {
   display: grid;
   place-items: center;
   padding: var(--phone-bezel);
-  border-radius: var(--phone-radius);
+  clip-path: var(--phone-outline);
   background: linear-gradient(
     137deg,
     #928e84,
@@ -848,7 +850,7 @@ h3 {
   width: 100%;
   aspect-ratio: var(--phone-screen-width) / var(--phone-screen-height);
   overflow: hidden;
-  border-radius: calc(var(--phone-radius) - var(--phone-bezel));
+  clip-path: var(--phone-glass-outline);
   background: #09090e;
 }
 .renderer-flip-screen img,
@@ -858,6 +860,9 @@ h3 {
   width: 100%;
   height: 100%;
   object-fit: contain;
+}
+.renderer-flip-screen video {
+  transform: translateZ(0);
 }
 .renderer-flip-screen::before {
   position: absolute;
@@ -878,14 +883,19 @@ h3 {
   position: absolute;
   inset: 0;
   content: '';
-  border-radius: inherit;
   box-shadow:
     inset 0 0 0 1px #ffffff2b,
     inset 0 0 10px #05050b6b;
 }
-.renderer-flip-camera {
+.renderer-flip-status {
   position: absolute;
   z-index: 2;
+  inset: 0 0 auto;
+  height: 8.5%;
+  background: linear-gradient(180deg, #26222c, #362b36 74%, #362b3600);
+}
+.renderer-flip-camera {
+  position: absolute;
   top: calc(var(--phone-unit) * 2);
   inset-inline: 0;
   margin-inline: auto;
@@ -910,43 +920,35 @@ h3 {
     #09090d 65%
   );
 }
-.renderer-flip-rail {
+.renderer-flip-wall {
   position: absolute;
-  top: calc(var(--phone-radius) * 0.62);
-  bottom: calc(var(--phone-radius) * 0.62);
-  width: var(--phone-depth);
-  border-radius: calc(var(--phone-unit) * 1.2);
-  background:
-    linear-gradient(180deg, #f6e3c148, transparent 15% 82%, #08080adc),
-    linear-gradient(
-      90deg,
-      #161618,
-      #c3bfb0 10%,
-      #6b6861 19%,
-      #4b4a47 31%,
-      #676762 70%,
-      #8d8a81 92%,
-      #262628
-    );
-  box-shadow: inset 0 0 0 calc(var(--phone-unit) * 0.21) #c3bcab65;
+  left: var(--wall-x);
+  top: var(--wall-y);
+  /* Overlap adjacent tangents along their length to cover subpixel seams. */
+  width: calc(var(--wall-length) + var(--phone-unit) * 0.24);
+  height: var(--phone-depth);
+  transform: translate(-50%, -50%) rotateZ(var(--wall-angle)) rotateX(90deg);
+  background: linear-gradient(
+    180deg,
+    #4b4841,
+    #b1a99a 12%,
+    #6b6760 26%,
+    #514e49 48%,
+    #6b6760 73%,
+    #a39c8f 88%,
+    #44413a
+  );
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
   transform-style: preserve-3d;
 }
-.renderer-flip-rail-left {
-  left: calc(-1 * var(--phone-half-depth));
-  transform: rotateY(-90deg);
-}
-.renderer-flip-rail-right {
-  right: calc(-1 * var(--phone-half-depth));
-  transform: rotateY(90deg);
-}
-.renderer-flip-rail::before,
-.renderer-flip-rail-left::after {
+.renderer-flip-wall-left::before,
+.renderer-flip-wall-left::after,
+.renderer-flip-wall-right::before {
   position: absolute;
-  left: 18%;
-  width: 64%;
-  height: 8%;
+  top: 18%;
+  width: 8%;
+  height: 64%;
   content: '';
   border-radius: calc(var(--phone-unit) * 0.75);
   background: linear-gradient(90deg, #777368, #55534e 65%, #393834);
@@ -955,15 +957,15 @@ h3 {
     0 0 0 calc(var(--phone-unit) * 0.18) #181819a6;
   transform: translateZ(calc(var(--phone-unit) * 0.36));
 }
-.renderer-flip-rail-left::before {
-  top: 20%;
+.renderer-flip-wall-left::before {
+  right: 20%;
 }
-.renderer-flip-rail-left::after {
-  top: 30%;
+.renderer-flip-wall-left::after {
+  right: 30%;
 }
-.renderer-flip-rail-right::before {
-  top: 26%;
-  height: 13%;
+.renderer-flip-wall-right::before {
+  left: 26%;
+  width: 13%;
 }
 .renderer-flip-caption {
   display: flex;
@@ -1720,10 +1722,13 @@ h3 {
   .renderer-flip-screen::before {
     display: none;
   }
-  .renderer-flip-rail,
+  .renderer-flip-wall,
   .renderer-flip-screen video,
   .renderer-flip-playback {
     display: none;
+  }
+  .renderer-flip-phone {
+    will-change: auto;
   }
 }
 @media (prefers-contrast: more) {

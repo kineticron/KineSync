@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { rendererMedia } from './renderer-media'
+import { phoneOutline, phoneWalls } from './renderer-phone-shape'
 
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? '/KineSync'
 const renderers = ['spicy', 'amll'] as const
@@ -38,8 +39,11 @@ export function RendererPhoneFlip() {
     }
     let visible = false
     let frame = 0
-    let stickyTop = 0
-    let stageHeight = 0
+    let lastFrameTime: number | undefined
+    let scrollStart = 0
+    let scrollDistance = 1
+    let targetProgress = 0
+    let renderedProgress = 0
     let lastProgress = -1
     let status: Playback = 'idle'
     let selectedVideo: HTMLVideoElement | null = null
@@ -80,16 +84,12 @@ export function RendererPhoneFlip() {
       )
     }
 
-    const update = () => {
+    const update = (progress: number) => {
       if (!visible || document.hidden) {
         suspendVideo()
         return
       }
 
-      const { top, height } = track.getBoundingClientRect()
-      const progress = clamp(
-        (stickyTop - top) / Math.max(1, height - stageHeight)
-      )
       const active = progress < 0.5 ? 'spicy' : 'amll'
       if (progress !== lastProgress) {
         const turn = clamp((progress - 0.08) / 0.84)
@@ -146,10 +146,36 @@ export function RendererPhoneFlip() {
 
     function requestUpdate() {
       if (!visible || document.hidden || frame) return
-      frame = requestAnimationFrame(() => {
-        frame = 0
-        update()
-      })
+      lastFrameTime ??= performance.now()
+      frame = requestAnimationFrame(animate)
+    }
+
+    function animate(time: number) {
+      frame = 0
+      if (!visible || document.hidden) return
+      const dt = Math.max(0, time - (lastFrameTime ?? time))
+      const remaining = targetProgress - renderedProgress
+      renderedProgress += remaining * (1 - Math.exp(-dt / 55))
+      if (
+        reducedMotion.matches ||
+        Math.abs(targetProgress - renderedProgress) < 0.0005
+      ) {
+        renderedProgress = targetProgress
+      }
+      update(renderedProgress)
+      lastFrameTime = renderedProgress === targetProgress ? undefined : time
+      if (lastFrameTime !== undefined) requestUpdate()
+    }
+
+    function stopUpdates() {
+      cancelAnimationFrame(frame)
+      frame = 0
+      lastFrameTime = undefined
+    }
+
+    function onScroll() {
+      targetProgress = clamp((window.scrollY - scrollStart) / scrollDistance)
+      requestUpdate()
     }
 
     togglePlayback.current = () => {
@@ -159,35 +185,49 @@ export function RendererPhoneFlip() {
       } else if (visible && !document.hidden && !reducedMotion.matches) {
         updatePlayback('idle')
         // Keep play() inside the click so it has the browser's user activation.
-        update()
+        update(renderedProgress)
       }
     }
 
     const measure = () => {
-      stickyTop = Number.parseFloat(getComputedStyle(stage).top) || 0
-      stageHeight = stage.getBoundingClientRect().height
-      requestUpdate()
+      if (!visible) return
+      const stickyTop = Number.parseFloat(getComputedStyle(stage).top) || 0
+      const trackRect = track.getBoundingClientRect()
+      scrollStart = trackRect.top + window.scrollY - stickyTop
+      scrollDistance = Math.max(
+        1,
+        trackRect.height - stage.getBoundingClientRect().height
+      )
+      onScroll()
     }
+    const resizeObserver = new ResizeObserver(measure)
 
     const observer = new IntersectionObserver(([entry]) => {
       if (visible === entry.isIntersecting) return
       visible = entry.isIntersecting
       if (visible) {
         measure()
-        window.addEventListener('scroll', requestUpdate, { passive: true })
+        renderedProgress = targetProgress
+        resizeObserver.observe(track)
+        resizeObserver.observe(document.documentElement)
+        window.addEventListener('scroll', onScroll, { passive: true })
         window.addEventListener('resize', measure)
       } else {
-        window.removeEventListener('scroll', requestUpdate)
+        resizeObserver.disconnect()
+        window.removeEventListener('scroll', onScroll)
         window.removeEventListener('resize', measure)
-        cancelAnimationFrame(frame)
-        frame = 0
+        stopUpdates()
         suspendVideo()
       }
     })
 
     function onVisibilityChange() {
-      if (document.hidden) suspendVideo()
-      else requestUpdate()
+      if (document.hidden) {
+        stopUpdates()
+        suspendVideo()
+      } else if (visible) {
+        measure()
+      }
     }
 
     observer.observe(stage)
@@ -196,8 +236,9 @@ export function RendererPhoneFlip() {
     return () => {
       togglePlayback.current = null
       observer.disconnect()
-      cancelAnimationFrame(frame)
-      window.removeEventListener('scroll', requestUpdate)
+      resizeObserver.disconnect()
+      stopUpdates()
+      window.removeEventListener('scroll', onScroll)
       window.removeEventListener('resize', measure)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       reducedMotion.removeEventListener('change', requestUpdate)
@@ -225,9 +266,18 @@ export function RendererPhoneFlip() {
         >
           <div className="renderer-flip-perspective" aria-hidden="true">
             <div className="renderer-flip-light" />
-            <div className="renderer-flip-phone" ref={phoneRef}>
-              <div className="renderer-flip-rail renderer-flip-rail-left" />
-              <div className="renderer-flip-rail renderer-flip-rail-right" />
+            <div
+              className="renderer-flip-phone"
+              ref={phoneRef}
+              style={phoneOutline}
+            >
+              {phoneWalls.map(({ side, style }, index) => (
+                <div
+                  className={`renderer-flip-wall renderer-flip-wall-${side}`}
+                  style={style}
+                  key={index}
+                />
+              ))}
               {renderers.map((renderer) => {
                 const { poster, mp4, webm } = rendererMedia[renderer]
                 return (
@@ -260,7 +310,9 @@ export function RendererPhoneFlip() {
                           )}
                         </video>
                       )}
-                      <span className="renderer-flip-camera" />
+                      <div className="renderer-flip-status">
+                        <span className="renderer-flip-camera" />
+                      </div>
                     </div>
                   </div>
                 )

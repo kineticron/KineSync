@@ -9,6 +9,24 @@ import ts from 'typescript'
 const html = readFileSync(resolve('out/index.html'), 'utf8')
 const css = readFileSync(resolve('app/globals.css'), 'utf8')
 
+function loadTypeScript(file, globals = {}) {
+  const { outputText } = ts.transpileModule(
+    readFileSync(resolve('app', file), 'utf8'),
+    {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.ReactJSX,
+        target: ts.ScriptTarget.ES2020
+      }
+    }
+  )
+  const exports = {}
+  runInNewContext(outputText, { ...globals, exports })
+  return exports
+}
+
+const phoneShape = loadTypeScript('renderer-phone-shape.ts')
+
 test('the exported flip pairs each renderer with its matched recording and lazy poster', async () => {
   const section = html.match(
     /<section[^>]*aria-labelledby="renderer-flip-title"[^>]*>[\s\S]*?<\/section>/
@@ -99,14 +117,23 @@ function mountRendererFlip({
   })
   const spicy = video(0, !reducedMotion)
   const amll = unloadedAmll ? video(0, false) : video(8.1665)
+  const styles = new Map()
   let top = 0
+  let layoutReads = 0
   const stage = {
     dataset: { renderer: 'spicy' },
-    style: { setProperty() {} },
+    style: { setProperty: (name, value) => styles.set(name, value) },
     getBoundingClientRect: () => ({ height: 100 })
   }
   const refs = [
-    { current: { getBoundingClientRect: () => ({ top, height: 200 }) } },
+    {
+      current: {
+        getBoundingClientRect() {
+          layoutReads++
+          return { top, height: 200 }
+        }
+      }
+    },
     { current: stage },
     {
       current: {
@@ -116,7 +143,9 @@ function mountRendererFlip({
     { current: null }
   ]
   const events = new Map()
-  let runFrame
+  let frame
+  let time = 0
+  let updateIntersection
   let clickPlayback
   const renderElement = (type, props) => {
     if (type === 'button') clickPlayback = props.onClick
@@ -128,6 +157,7 @@ function mountRendererFlip({
       useEffect: (effect) => effect()
     },
     'react/jsx-runtime': { jsx: renderElement, jsxs: renderElement },
+    './renderer-phone-shape': phoneShape,
     './renderer-media': {
       rendererMedia: {
         spicy: { mp4: '/spicy.mp4', poster: '/spicy.webp' },
@@ -135,50 +165,95 @@ function mountRendererFlip({
       }
     }
   }
-  const { outputText } = ts.transpileModule(
-    readFileSync(resolve('app/renderer-phone-flip.tsx'), 'utf8'),
-    {
-      compilerOptions: {
-        module: ts.ModuleKind.CommonJS,
-        jsx: ts.JsxEmit.ReactJSX,
-        target: ts.ScriptTarget.ES2020
-      }
-    }
-  )
-  const exports = {}
-  runInNewContext(outputText, {
-    exports,
+  const { RendererPhoneFlip } = loadTypeScript('renderer-phone-flip.tsx', {
     require: (name) => modules[name],
     process: { env: {} },
-    document: { hidden: false, addEventListener() {} },
+    document: { hidden: false, documentElement: {}, addEventListener() {} },
     window: {
+      get scrollY() {
+        return -top
+      },
       matchMedia: () => ({ matches: reducedMotion, addEventListener() {} }),
-      addEventListener: (name, listener) => events.set(name, listener)
+      addEventListener: (name, listener) => events.set(name, listener),
+      removeEventListener: (name) => events.delete(name)
     },
     getComputedStyle: () => ({ top: '0px' }),
+    performance: { now: () => time },
     requestAnimationFrame(callback) {
-      runFrame = callback
+      frame = callback
       return 1
+    },
+    cancelAnimationFrame() {
+      frame = undefined
+    },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
     },
     IntersectionObserver: class {
       constructor(callback) {
-        this.callback = callback
+        updateIntersection = (isIntersecting) => callback([{ isIntersecting }])
       }
       observe() {
-        this.callback([{ isIntersecting: true }])
+        updateIntersection(true)
       }
     }
   })
-  exports.RendererPhoneFlip()
-  runFrame()
+  RendererPhoneFlip()
 
-  function scrollTo(trackTop) {
+  function advanceFrame(elapsed = 1000 / 60) {
+    time += elapsed
+    const callback = frame
+    frame = undefined
+    callback?.(time)
+  }
+  advanceFrame()
+
+  function scrollTo(trackTop, settle = true) {
     top = trackTop
     events.get('scroll')()
-    runFrame()
+    if (!settle) return
+    for (let i = 0; frame && i < 60; i++) advanceFrame()
+    assert.equal(frame, undefined, 'the animation should settle')
   }
-  return { spicy, amll, stage, clickPlayback, scrollTo }
+  return {
+    spicy,
+    amll,
+    stage,
+    clickPlayback,
+    scrollTo,
+    advanceFrame,
+    updateIntersection,
+    turn: () => Number.parseFloat(styles.get('--phone-turn')),
+    layoutReads: () => layoutReads,
+    framePending: () => Boolean(frame)
+  }
 }
+
+test('the flip dampens scroll by elapsed time, settles, and cancels offscreen', () => {
+  const faster = mountRendererFlip()
+  const slower = mountRendererFlip()
+  const reads = faster.layoutReads()
+  faster.scrollTo(-100, false)
+  slower.scrollTo(-100, false)
+  assert.equal(faster.turn(), 0)
+  faster.advanceFrame(10)
+  assert.ok(faster.turn() > 0 && faster.turn() < 180)
+  faster.advanceFrame(10)
+  slower.advanceFrame(20)
+  assert.ok(Math.abs(faster.turn() - slower.turn()) < 0.00001)
+  assert.equal(faster.layoutReads(), reads)
+
+  faster.scrollTo(-100)
+  assert.equal(faster.turn(), 180)
+  assert.equal(faster.framePending(), false)
+  faster.scrollTo(0, false)
+  faster.advanceFrame()
+  assert.ok(faster.turn() > 0 && faster.turn() < 180)
+  assert.equal(faster.framePending(), true)
+  faster.updateIntersection(false)
+  assert.equal(faster.framePending(), false)
+})
 
 test('flipping while paused transfers the playhead before the next Play click', () => {
   const { spicy, amll, stage, clickPlayback, scrollTo } = mountRendererFlip()
@@ -283,17 +358,19 @@ test('the iPhone 16 Pro model gives both faces an equal bezel and an exact portr
     )
   )
   assert.ok(
-    screen.includes(
-      'border-radius:calc(var(--phone-radius)-var(--phone-bezel));'
+    body.includes(
+      '--phone-glass-radius:calc(var(--phone-radius)-var(--phone-bezel));'
     )
   )
+  assert.ok(face.includes('clip-path:var(--phone-outline);'))
+  assert.ok(screen.includes('clip-path:var(--phone-glass-outline);'))
   assert.match(
     css,
     /\.renderer-flip-screen img,\s*\.renderer-flip-screen video\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;[^}]*object-fit:\s*contain;/
   )
 })
 
-test('the face offsets and side rails scale from the iPhone 16 Pro depth', () => {
+test('the face offsets and perimeter wall span the same iPhone 16 Pro depth', () => {
   assert.match(css, /--phone-body-depth:\s*8\.25;/)
   assert.match(
     css,
@@ -313,7 +390,54 @@ test('the face offsets and side rails scale from the iPhone 16 Pro depth', () =>
   )
   assert.match(
     css,
-    /\.renderer-flip-rail\s*\{[^}]*width:\s*var\(--phone-depth\);/
+    /\.renderer-flip-wall\s*\{[^}]*height:\s*var\(--phone-depth\);[^}]*rotateZ\(var\(--wall-angle\)\) rotateX\(90deg\);/
+  )
+})
+
+test('each side joins consecutive points on the concentric chassis outline', () => {
+  const { phoneOutline, phoneWalls } = phoneShape
+  const body = phoneOutline['--phone-outline']
+  assert.equal(
+    phoneOutline['--phone-glass-outline'],
+    body.replaceAll('--phone-radius', '--phone-glass-radius')
+  )
+  const radius = 11.5
+  const width = 71.5
+  const height = 149.6
+  const inset = /calc\((0% \+|100% -) var\(--phone-radius\) \* ([\d.]+)\)/g
+  function coordinate(expression, size) {
+    if (expression.endsWith('%')) return (parseFloat(expression) / 100) * size
+    const [, edge, amount] = [...expression.matchAll(inset)][0]
+    return edge === '100% -' ? size - radius * amount : radius * amount
+  }
+  const points = [...body.matchAll(inset)].map(([expression], index) =>
+    coordinate(expression, index % 2 ? height : width)
+  )
+  assert.equal(points.length, 2 * phoneWalls.length)
+  assert.equal(phoneWalls.filter(({ side }) => side !== 'corner').length, 4)
+  for (const [i, { style }] of phoneWalls.entries()) {
+    const next = ((i + 1) % phoneWalls.length) * 2
+    const x = coordinate(style['--wall-x'], width)
+    const y = coordinate(style['--wall-y'], height)
+    const angle = (parseFloat(style['--wall-angle']) * Math.PI) / 180
+    const length = style['--wall-length']
+    const scale = length.match(/\* ([\d.]+)\)$/)?.[1]
+    const half =
+      (scale
+        ? radius * Number(scale)
+        : (length.includes('--phone-height') ? height : width) - 2 * radius) / 2
+    assert.ok(Math.abs(x - half * Math.cos(angle) - points[i * 2]) < 0.001)
+    assert.ok(Math.abs(y - half * Math.sin(angle) - points[i * 2 + 1]) < 0.001)
+    assert.ok(Math.abs(x + half * Math.cos(angle) - points[next]) < 0.001)
+    assert.ok(Math.abs(y + half * Math.sin(angle) - points[next + 1]) < 0.001)
+  }
+})
+
+test('the preview masks the recording status band on both phone faces', () => {
+  assert.equal([...html.matchAll(/class="renderer-flip-status"/g)].length, 2)
+  assert.match(
+    css,
+    /\.renderer-flip-status\s*\{[^}]*height:\s*8\.5%;[^}]*linear-gradient\([^}]*74%/
   )
 })
 
