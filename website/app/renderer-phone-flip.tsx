@@ -94,15 +94,22 @@ export function RendererPhoneFlip() {
       if (progress !== lastProgress) {
         const turn = clamp((progress - 0.08) / 0.84)
         const easedTurn = turn ** 3 * (10 + turn * (-15 + 6 * turn))
+        const landed = turn === 1
         // Derive the light and shadow from the same angle as the chassis.
         const angle = easedTurn * Math.PI
-        stage.style.setProperty('--phone-turn', `${easedTurn * 180}deg`)
+        const grazing = landed ? 0 : Math.sin(angle)
+        // Rebase the sides after the half turn so both resting poses use zero rotation.
+        const frontFace = landed ? 'amll' : 'spicy'
+        if (stage.dataset.frontFace !== frontFace) {
+          stage.dataset.frontFace = frontFace
+        }
         stage.style.setProperty(
-          '--phone-lean',
-          String(Math.max(0, 1 - easedTurn * 2) ** 2)
+          '--phone-turn',
+          `${landed ? 0 : easedTurn * 180}deg`
         )
+        stage.style.setProperty('--phone-lean', String(grazing ** 2))
         stage.style.setProperty('--phone-facing', Math.cos(angle).toFixed(4))
-        stage.style.setProperty('--phone-grazing', Math.sin(angle).toFixed(4))
+        stage.style.setProperty('--phone-grazing', grazing.toFixed(4))
         stage.style.setProperty('--phone-light-mix', String(easedTurn))
         stage.style.setProperty(
           '--phone-fade',
@@ -262,6 +269,7 @@ export function RendererPhoneFlip() {
         <div
           className="renderer-flip-stage"
           data-renderer="spicy"
+          data-front-face="spicy"
           ref={stageRef}
         >
           <div className="renderer-flip-perspective" aria-hidden="true">
@@ -271,13 +279,15 @@ export function RendererPhoneFlip() {
               ref={phoneRef}
               style={phoneOutline}
             >
-              {phoneWalls.map(({ side, style }, index) => (
-                <div
-                  className={`renderer-flip-wall renderer-flip-wall-${side}`}
-                  style={style}
-                  key={index}
-                />
-              ))}
+              <div className="renderer-flip-chassis">
+                {phoneWalls.map(({ side, style }, index) => (
+                  <div
+                    className={`renderer-flip-wall renderer-flip-wall-${side}`}
+                    style={style}
+                    key={index}
+                  />
+                ))}
+              </div>
               {renderers.map((renderer) => {
                 const { poster, mp4, webm } = rendererMedia[renderer]
                 return (

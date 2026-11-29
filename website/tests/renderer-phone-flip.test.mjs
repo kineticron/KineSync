@@ -225,6 +225,11 @@ function mountRendererFlip({
     advanceFrame,
     updateIntersection,
     turn: () => Number.parseFloat(styles.get('--phone-turn')),
+    rotation: () => [
+      Number(styles.get('--phone-grazing')) * 4,
+      Number.parseFloat(styles.get('--phone-turn')),
+      -6 * Number(styles.get('--phone-lean')) + 0
+    ],
     layoutReads: () => layoutReads,
     framePending: () => Boolean(frame)
   }
@@ -245,7 +250,7 @@ test('the flip dampens scroll by elapsed time, settles, and cancels offscreen', 
   assert.equal(faster.layoutReads(), reads)
 
   faster.scrollTo(-100)
-  assert.equal(faster.turn(), 180)
+  assert.equal(faster.turn(), 0)
   assert.equal(faster.framePending(), false)
   faster.scrollTo(0, false)
   faster.advanceFrame()
@@ -253,6 +258,38 @@ test('the flip dampens scroll by elapsed time, settles, and cancels offscreen', 
   assert.equal(faster.framePending(), true)
   faster.updateIntersection(false)
   assert.equal(faster.framePending(), false)
+})
+
+test('settled endpoints are straight and face the selected renderer', () => {
+  for (const reducedMotion of [false, true]) {
+    const { stage, rotation, scrollTo } = mountRendererFlip({ reducedMotion })
+    assert.deepEqual(rotation(), [0, 0, 0])
+    assert.equal(stage.dataset.frontFace, 'spicy')
+    if (!reducedMotion) {
+      scrollTo(-50)
+      const [pitch, yaw, lean] = rotation()
+      assert.ok(pitch > 0 && yaw > 0 && lean < 0)
+    }
+    scrollTo(-100)
+    assert.deepEqual(rotation(), [0, 0, 0])
+    assert.equal(stage.dataset.frontFace, 'amll')
+    assert.equal(stage.dataset.renderer, 'amll')
+    scrollTo(0)
+    assert.deepEqual(rotation(), [0, 0, 0])
+    assert.equal(stage.dataset.frontFace, 'spicy')
+  }
+  assert.match(
+    css,
+    /transform:\s*rotateZ\(calc\(var\(--phone-lean, 0\) \* -6deg\)\)\s+rotateX\(calc\(var\(--phone-grazing, 0\) \* 4deg\)\)\s+rotateY\(var\(--phone-turn, 0deg\)\);/
+  )
+  assert.match(
+    css,
+    /\.renderer-flip-stage\[data-front-face='amll'\]\s*\{\s*--phone-spicy-side:\s*180deg;\s*--phone-amll-side:\s*0deg;/
+  )
+  assert.match(
+    css,
+    /\.renderer-flip-chassis\s*\{[^}]*transform:\s*rotateY\(var\(--phone-spicy-side, 0deg\)\);/
+  )
 })
 
 test('flipping while paused transfers the playhead before the next Play click', () => {
@@ -382,11 +419,11 @@ test('the face offsets and perimeter wall span the same iPhone 16 Pro depth', ()
   )
   assert.match(
     css,
-    /\.renderer-flip-face-spicy\s*\{\s*transform:\s*translateZ\(var\(--phone-half-depth\)\);/
+    /\.renderer-flip-face-spicy\s*\{\s*transform:\s*rotateY\(var\(--phone-spicy-side, 0deg\)\)\s+translateZ\(var\(--phone-half-depth\)\);/
   )
   assert.match(
     css,
-    /\.renderer-flip-face-amll\s*\{\s*transform:\s*rotateY\(180deg\) translateZ\(var\(--phone-half-depth\)\);/
+    /\.renderer-flip-face-amll\s*\{\s*transform:\s*rotateY\(var\(--phone-amll-side, 180deg\)\)\s+translateZ\(var\(--phone-half-depth\)\);/
   )
   assert.match(
     css,
@@ -452,7 +489,7 @@ test('the AMLL face counter-rotates and reduced motion crossfades flat screens',
   )
   assert.match(
     css,
-    /\.renderer-flip-face-amll\s*\{[^}]*transform:\s*rotateY\(180deg\)/
+    /\.renderer-flip-face-amll\s*\{[^}]*transform:\s*rotateY\(var\(--phone-amll-side, 180deg\)\)/
   )
   const reduced = css.split('@media (prefers-reduced-motion: reduce)')[1]
   assert.ok(reduced)

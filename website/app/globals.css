@@ -745,6 +745,10 @@ h3 {
   grid-template-rows: minmax(0, 1fr) auto;
   padding-block: 5px 8px;
 }
+.renderer-flip-stage[data-front-face='amll'] {
+  --phone-spicy-side: 180deg;
+  --phone-amll-side: 0deg;
+}
 .renderer-flip-perspective {
   position: relative;
   display: grid;
@@ -787,7 +791,7 @@ h3 {
     radial-gradient(ellipse at 50% 46%, #010105d9 0%, transparent 44%),
     radial-gradient(ellipse at 54% 59%, #010105ad 0%, transparent 68%);
   transform: translate(
-      calc(-50% + var(--phone-width) * var(--phone-lean, 1) * 0.1),
+      calc(-50% + var(--phone-width) * var(--phone-lean, 0) * 0.1),
       -50%
     )
     scaleX(calc(0.46 + var(--projected-width) * 0.54));
@@ -813,7 +817,7 @@ h3 {
   aspect-ratio: var(--phone-body-width) / var(--phone-body-height);
   will-change: transform;
   transform-style: preserve-3d;
-  transform: rotateZ(calc(var(--phone-lean, 1) * -6deg))
+  transform: rotateZ(calc(var(--phone-lean, 0) * -6deg))
     rotateX(calc(var(--phone-grazing, 0) * 4deg))
     rotateY(var(--phone-turn, 0deg));
 }
@@ -840,10 +844,12 @@ h3 {
   backface-visibility: hidden;
 }
 .renderer-flip-face-spicy {
-  transform: translateZ(var(--phone-half-depth));
+  transform: rotateY(var(--phone-spicy-side, 0deg))
+    translateZ(var(--phone-half-depth));
 }
 .renderer-flip-face-amll {
-  transform: rotateY(180deg) translateZ(var(--phone-half-depth));
+  transform: rotateY(var(--phone-amll-side, 180deg))
+    translateZ(var(--phone-half-depth));
 }
 .renderer-flip-screen {
   position: relative;
@@ -919,6 +925,12 @@ h3 {
     #171c2d 33%,
     #09090d 65%
   );
+}
+.renderer-flip-chassis {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+  transform: rotateY(var(--phone-spicy-side, 0deg));
 }
 .renderer-flip-wall {
   position: absolute;
@@ -1722,7 +1734,7 @@ h3 {
   .renderer-flip-screen::before {
     display: none;
   }
-  .renderer-flip-wall,
+  .renderer-flip-chassis,
   .renderer-flip-screen video,
   .renderer-flip-playback {
     display: none;
