@@ -5,15 +5,17 @@ type RendererMedia = {
   webm?: string
 }
 
-// TODO: Add Rishit's portrait recordings and matching posters for Spicy and AMLL.
-// Use the same song and playback position in both captures.
 export const rendererMedia: Record<'spicy' | 'amll', RendererMedia> = {
   spicy: {
     label: 'Spicy',
-    poster: '/previews/player.webp'
+    poster: '/previews/renderers/promise-spicy.webp',
+    mp4: '/previews/renderers/promise-spicy.mp4',
+    webm: '/previews/renderers/promise-spicy.webm'
   },
   amll: {
     label: 'AMLL',
-    poster: '/previews/artwork.webp'
+    poster: '/previews/renderers/promise-amll.webp',
+    mp4: '/previews/renderers/promise-amll.mp4',
+    webm: '/previews/renderers/promise-amll.webm'
   }
 }

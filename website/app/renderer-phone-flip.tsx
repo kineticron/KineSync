@@ -42,6 +42,7 @@ export function RendererPhoneFlip() {
     let stageHeight = 0
     let lastProgress = -1
     let status: Playback = 'idle'
+    let selectedVideo: HTMLVideoElement | null = null
     let attempt: { video: HTMLVideoElement } | null = null
 
     function updatePlayback(next: Playback) {
@@ -111,19 +112,36 @@ export function RendererPhoneFlip() {
         lastProgress = progress
       }
 
-      if (status === 'paused' || status === 'blocked') return
       const next = reducedMotion.matches ? null : videos[active]
       if (!next) {
         suspendVideo()
         return
       }
-      if (next === attempt?.video) return
-      const position = attempt?.video.currentTime
-      stopVideo()
-      if (position !== undefined) {
-        next.currentTime = next.duration ? position % next.duration : position
+      // The selected recording owns the playhead even while playback is paused.
+      if (next !== selectedVideo) {
+        const position = selectedVideo?.currentTime
+        stopVideo()
+        if (position !== undefined) {
+          if (
+            status === 'paused' &&
+            next.readyState === next.HAVE_NOTHING &&
+            next.preload === 'none'
+          ) {
+            next.preload = 'auto'
+            if (next.networkState !== next.NETWORK_LOADING) next.load()
+          }
+          // Before metadata, currentTime stores the latest seek for the browser to apply.
+          next.currentTime = next.duration ? position % next.duration : position
+        }
+        selectedVideo = next
       }
-      startVideo(next)
+      if (
+        status !== 'paused' &&
+        status !== 'blocked' &&
+        next !== attempt?.video
+      ) {
+        startVideo(next)
+      }
     }
 
     function requestUpdate() {
@@ -195,9 +213,9 @@ export function RendererPhoneFlip() {
       <div className="renderer-flip-copy">
         <h2 id="renderer-flip-title">Two ways to feel the lyrics.</h2>
         <p>Scroll to switch from Spicy to AMLL.</p>
-        {!hasRecordings && (
-          <p className="renderer-flip-note">Placeholder app captures</p>
-        )}
+        <p className="renderer-flip-note">
+          Matched app recordings from the same lyric passage.
+        </p>
       </div>
       <div className="renderer-flip-track" ref={trackRef}>
         <div

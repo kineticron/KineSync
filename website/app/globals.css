@@ -750,6 +750,7 @@ h3 {
   display: grid;
   place-items: center;
   perspective: calc(var(--phone-width) * 5.75);
+  pointer-events: none;
 }
 .renderer-flip-light {
   --light-mix: var(--phone-light-mix, 0);
