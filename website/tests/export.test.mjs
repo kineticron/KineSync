@@ -70,3 +70,19 @@ test('initial images stay within the landing page asset budget', () => {
   assert.ok(jsBytes < 1_500_000, `JavaScript total: ${jsBytes} bytes`)
   console.log(`Static JavaScript budget: ${jsBytes} bytes before compression`)
 })
+
+test('download section includes only mobile releases and all four benefits', () => {
+  assert.match(html, /KineSync-Android\.apk/)
+  assert.match(html, /KineSync-iOS-unsigned\.ipa/)
+  assert.doesNotMatch(
+    html,
+    /KineSync-Desktop|Download Desktop Bridge|View source/
+  )
+  for (const message of [
+    '100% free',
+    'No Spotify Premium',
+    'Save and export your lyrics',
+    'Fully open source'
+  ])
+    assert.ok(html.includes(message), message)
+})

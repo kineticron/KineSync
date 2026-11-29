@@ -3,7 +3,6 @@
 import {
   useEffect,
   useRef,
-  useState,
   useSyncExternalStore,
   type CSSProperties
 } from 'react'
@@ -13,7 +12,6 @@ import {
   ArrowRight,
   Download,
   FileDown,
-  Pause,
   Play,
   Smartphone,
   Check,
@@ -22,16 +20,14 @@ import {
   Scale,
   Activity
 } from 'lucide-react'
-import lyrics from './demo-lyrics.json'
 import projectStats from './project-stats.json'
 import { RendererPhoneFlip } from './renderer-phone-flip'
-import { ScreenshotShowcase } from './screenshot-showcase'
+import { PhoneScreenshot } from './phone-screenshot'
 import spicyScale from './spicy-scale.json'
 
 const repo = 'https://github.com/Kineticron/KineSync'
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? '/KineSync'
 const spring = { type: 'spring' as const, damping: 18, stiffness: 240 }
-const duration = 25000
 const reducedMotionQuery = '(prefers-reduced-motion: reduce)'
 
 function subscribeToReducedMotion(onChange: () => void) {
@@ -268,219 +264,6 @@ function LyricText({
   )
 }
 
-type NativeWindow = Window & {
-  KineSyncLyrics?: { receive: (message: Record<string, unknown>) => void }
-}
-
-function LyricsDemo() {
-  const [engine, setEngine] = useState<'spicy' | 'amll'>('spicy')
-  const [playing, setPlaying] = useState(false)
-  const [ready, setReady] = useState(false)
-  const [visible, setVisible] = useState(true)
-  const [position, setPosition] = useState(0)
-  const positionRef = useRef(0)
-  const frame = useRef<HTMLIFrameElement>(null)
-  const stage = useRef<HTMLDivElement>(null)
-  const inView = useInView(stage, { margin: '100px' })
-  const hasEntered = useInView(stage, { margin: '100px', once: true })
-  const reduced = useReducedMotionPreference()
-  const running = playing && visible && inView && !reduced
-  const send = (message: Record<string, unknown>) =>
-    (
-      frame.current?.contentWindow as NativeWindow | null
-    )?.KineSyncLyrics?.receive(message)
-  const options = () => ({
-    type: 'options',
-    tapToSeekEnabled: true,
-    fontScale: 0.85,
-    showTranslatedText: true,
-    autoFollowEnabled: true
-  })
-  function seek(value: number) {
-    positionRef.current = Math.max(0, Math.min(duration - 1, value))
-    setPosition(positionRef.current)
-    send({ ...options(), resumeAutoFollowSignal: Date.now() })
-    send({
-      type: 'sync',
-      positionMs: positionRef.current,
-      isPlaying: running,
-      force: true,
-      durationMs: duration
-    })
-  }
-  function initialize() {
-    const child = frame.current?.contentWindow as NativeWindow | null
-    if (!child?.KineSyncLyrics) return
-    send(options())
-    send({
-      type: 'setLyrics',
-      lines: lyrics,
-      timingMode: reduced ? 'static' : 'karaoke',
-      positionMs: positionRef.current,
-      durationMs: duration,
-      isPlaying: false,
-      tapToSeekEnabled: true,
-      fontScale: 0.85,
-      showTranslatedText: true
-    })
-    send({ type: 'visibility', active: inView && visible })
-    send({
-      type: 'sync',
-      positionMs: positionRef.current,
-      isPlaying: running,
-      durationMs: duration
-    })
-    setReady(true)
-  }
-  useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      if (
-        event.origin !== window.location.origin ||
-        event.source !== frame.current?.contentWindow ||
-        event.data?.kind !== 'kinesync-preview'
-      )
-        return
-      const message = event.data.payload
-      if (
-        message?.type === 'linePress' &&
-        Number.isInteger(message.index) &&
-        lyrics[message.index]
-      )
-        seek(lyrics[message.index].lineStartTime)
-    }
-    window.addEventListener('message', onMessage)
-    return () => window.removeEventListener('message', onMessage)
-    // Refresh the seek callback when playback/visibility changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running])
-  useEffect(() => {
-    if (frame.current && ready) initialize()
-    // Recreate the native presentation when the OS motion preference changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reduced])
-  useEffect(() => {
-    const onVisibility = () => setVisible(!document.hidden)
-    document.addEventListener('visibilitychange', onVisibility)
-    onVisibility()
-    return () => document.removeEventListener('visibilitychange', onVisibility)
-  }, [])
-  useEffect(() => {
-    const child = frame.current?.contentWindow as NativeWindow | null
-    child?.KineSyncLyrics?.receive({
-      type: 'visibility',
-      active: inView && visible
-    })
-    child?.KineSyncLyrics?.receive({
-      type: 'sync',
-      positionMs: positionRef.current,
-      isPlaying: running,
-      durationMs: duration
-    })
-    if (!running || !ready) return
-    let last = performance.now()
-    const timer = window.setInterval(() => {
-      const now = performance.now()
-      positionRef.current = (positionRef.current + now - last) % duration
-      last = now
-      setPosition(positionRef.current)
-      child?.KineSyncLyrics?.receive({
-        type: 'sync',
-        positionMs: positionRef.current,
-        isPlaying: true,
-        durationMs: duration
-      })
-    }, 200)
-    return () => window.clearInterval(timer)
-  }, [running, ready, inView, visible, engine])
-  return (
-    <div className="renderer-demo glass" ref={stage}>
-      <div className="demo-toolbar">
-        <span>Make it your own</span>
-        <div className="segmented" aria-label="Lyrics renderer">
-          {(['spicy', 'amll'] as const).map((item) => (
-            <button
-              key={item}
-              aria-pressed={engine === item}
-              onClick={() => {
-                if (engine !== item) {
-                  setReady(false)
-                  setEngine(item)
-                }
-              }}
-            >
-              {engine === item && (
-                <motion.span
-                  className="selection"
-                  layoutId="renderer-selection"
-                  transition={spring}
-                />
-              )}
-              <span>{item === 'spicy' ? 'Spicy' : 'AMLL'}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="demo-player">
-        <div className="demo-artwork">
-          <img
-            src={`${basePath}/previews/artwork.webp`}
-            alt="Provisional capture of KineSync’s album artwork view"
-            loading="lazy"
-            width="480"
-            height="1000"
-          />
-          <span className="asset-caption">Captured in KineSync</span>
-        </div>
-        <div className="renderer-pane">
-          {hasEntered && (
-            <iframe
-              key={engine}
-              ref={frame}
-              title={`${engine === 'spicy' ? 'Spicy' : 'AMLL'} interactive lyrics preview`}
-              src={`${basePath}/previews/${engine}.html`}
-              onLoad={initialize}
-            />
-          )}
-          <noscript>
-            <p>{lyrics[0].syllables.map((word) => word.text).join('')}</p>
-          </noscript>
-        </div>
-      </div>
-      <div className="demo-controls">
-        <button
-          className="round-button"
-          aria-label={running ? 'Pause lyrics preview' : 'Play lyrics preview'}
-          onClick={() => setPlaying(!playing)}
-          disabled={!!reduced}
-        >
-          {running ? <Pause size={19} /> : <Play size={19} />}
-        </button>
-        <label className="scrubber">
-          <span className="sr-only">Preview position</span>
-          <input
-            type="range"
-            min="0"
-            max={duration - 1}
-            value={position}
-            disabled={!!reduced}
-            onChange={(event) => seek(Number(event.target.value))}
-          />
-        </label>
-        <span className="demo-time">
-          0:{String(Math.floor(position / 1000)).padStart(2, '0')}
-        </span>
-        <span className="sample-note">Onboarding demo · No audio</span>
-      </div>
-      {reduced && (
-        <p className="reduced-note">
-          Animations are paused to match your preference. Switch styles or
-          scroll through the lyrics.
-        </p>
-      )}
-    </div>
-  )
-}
-
 const downloads = [
   {
     name: 'iOS',
@@ -517,7 +300,7 @@ export default function Landing() {
       <header className="header glass">
         <Brand />
         <nav aria-label="Main navigation">
-          <a href="#experience">Experience</a>
+          <a href="#renderer-preview">Renderer preview</a>
           <a href="#your-files">Your lyrics</a>
           <a href="#download">Download</a>
         </nav>
@@ -570,8 +353,8 @@ export default function Landing() {
               >
                 Get KineSync <ArrowDown size={18} />
               </motion.a>
-              <a className="quiet-link" href="#experience">
-                Try the experience <Play size={15} />
+              <a className="quiet-link" href="#renderer-preview">
+                Watch the style switch <Play size={15} />
               </a>
             </div>
             <p className="platform-note">
@@ -580,23 +363,7 @@ export default function Landing() {
           </div>
           <div className="hero-stage">
             <div className="stage-light" />
-            <figure className="phone-capture">
-              <img
-                src={`${basePath}/previews/player.webp`}
-                alt="Actual KineSync lyrics player captured from the app running in BlueStacks"
-                width="720"
-                height="1280"
-                fetchPriority="high"
-              />
-              <figcaption>From the app. Every word in motion.</figcaption>
-            </figure>
-            <div className="floating-note glass">
-              <Check size={17} />
-              <div>
-                Keep the words you love.
-                <small>Save. Export. Make them yours.</small>
-              </div>
-            </div>
+            <PhoneScreenshot shot="spicy" className="hero-capture" />
           </div>
         </section>
         <div className="benefits" aria-label="Why KineSync">
@@ -617,24 +384,22 @@ export default function Landing() {
             <span>Explore every line of code</span>
           </div>
         </div>
-        <section id="experience" className="experience section">
-          <div className="section-copy">
-            <h2>
-              Lyrics with a<br />
-              life of their own.
-            </h2>
+        <div id="renderer-preview">
+          <RendererPhoneFlip />
+        </div>
+        <section
+          className="translation-feature section"
+          aria-labelledby="translation-title"
+        >
+          <div>
+            <h2 id="translation-title">Read along in translation.</h2>
             <p>
-              The glow of a word. The lift of a chorus. Choose Spicy or AMLL and
-              watch the lyrics move with the music.
+              When a translation is available, read it beneath the original
+              lyrics.
             </p>
           </div>
-          <LyricsDemo />
-          <p className="section-footnote">
-            The same lyric engines that run inside KineSync. Tap a line, press
-            play, or switch your style.
-          </p>
+          <PhoneScreenshot shot="translations" />
         </section>
-        <RendererPhoneFlip />
         <section id="your-files" className="ownership section">
           <div className="vault-preview glass">
             <div className="vault-header">
@@ -710,7 +475,6 @@ export default function Landing() {
             </a>
           </div>
         </section>
-        <ScreenshotShowcase />
         <section className="open-section section">
           <div className="open-copy">
             <GitHubIcon size={36} />
@@ -743,6 +507,7 @@ export default function Landing() {
             </h2>
             <p>One app. Both platforms. All yours.</p>
           </div>
+          <PhoneScreenshot shot="landscape" className="download-capture" />
           <div className="download-options">
             {downloads.map((item) => (
               <article className="download-card glass" key={item.name}>
@@ -809,6 +574,7 @@ export default function Landing() {
               </details>
             ))}
           </div>
+          <PhoneScreenshot shot="amll" className="faq-capture" />
         </section>
       </main>
       <footer className="footer">

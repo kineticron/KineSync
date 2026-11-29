@@ -32,13 +32,11 @@ The GitHub Pages workflow builds and checks the static export before deploying. 
 
 ## Design and accessibility
 
-The website uses the native onboarding palette and frosted glass surfaces. [Design references](design/REFERENCES.md) document inspiration from Apple Music, Apple iOS, Raycast, the frontend-design skill, and guides to avoiding generic AI design for every major element and motion treatment. The hero is a provisional capture from the running BlueStacks app, the artwork view comes from the repository's app previews. The vault has a labeled layout placeholder pending curated assets.
+The website uses the native onboarding palette and frosted glass surfaces. [Design references](design/REFERENCES.md) document inspiration from Apple Music, Apple iOS, Raycast, the frontend-design skill, and guides to avoiding generic AI design for every major element and motion treatment. The landing page uses real iPhone captures for the player, translated lyrics, landscape mode, and the FAQ illustration. The hero and social card show the Spicy player. The vault has a labeled layout preview.
 
-The interactive preview uses checked-in Spicy and AMLL browser snapshots from an earlier version of the mobile app. The current mobile app renders both styles in Rust. Pages builds use the saved HTML and images in `public/previews/` and the demo lyrics in `app/demo-lyrics.json`.
+The scroll-driven renderer comparison plays two matched iPhone recordings from `public/previews/renderers/`. The screenshots and comparison share the same iPhone 16 Pro chassis profile. Reduced motion uses a still-image crossfade, and playback pauses when the comparison leaves the viewport or the tab is hidden.
 
-The website tests verify the demo and HTML hashes in `public/previews/manifest.json`, check the preview JavaScript syntax, and compare the exported HTML with the checked-in files. If the demo or HTML is updated, update its SHA-256 entry in the manifest too.
-
-Animations respect reduced motion, and the lyric timer stops when the preview leaves the viewport or the tab is hidden. Interactive controls have accessible names, keyboard focus indicators, and explicit pressed states. FAQ answers use native disclosures. Core content and download links are rendered into the HTML for search engines and browsers without JavaScript.
+The website tests verify the static export, screenshot dimensions and captions, and renderer comparison behavior. Core content and download links are rendered into the HTML. FAQ answers use native disclosures.
 
 Fonts are served locally. No analytics, tracking scripts, or external font requests are included.
 

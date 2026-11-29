@@ -116,17 +116,6 @@ input:focus-visible {
   background: #a7a6cb;
   color: #090a11;
 }
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
 .skip-link {
   position: fixed;
   left: 20px;
@@ -447,55 +436,6 @@ h3 {
     );
   filter: blur(48px);
 }
-.phone-capture {
-  width: 300px;
-  margin: 0;
-  transform: rotate(4deg);
-  border-radius: 39px;
-  position: relative;
-  background: #0c0c12;
-  border: 7px solid #252630;
-  box-shadow:
-    0 0 0 1px #545566,
-    0 50px 85px #0008;
-  overflow: visible;
-}
-.phone-capture > img {
-  width: 100%;
-  height: auto;
-  border-radius: 31px;
-}
-.phone-capture figcaption {
-  position: absolute;
-  bottom: -50px;
-  text-align: center;
-  width: 100%;
-  color: var(--muted);
-  font-size: 12px;
-  transform: rotate(-4deg);
-}
-.floating-note {
-  position: absolute;
-  bottom: 72px;
-  left: -14px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 16px 20px;
-  border-radius: 20px;
-  font-size: 14px;
-  color: var(--mint);
-  box-shadow: 0 16px 48px #0006;
-}
-.floating-note div {
-  color: var(--text);
-}
-.floating-note small {
-  display: block;
-  color: var(--muted);
-  font-size: 11px;
-  margin-top: 2px;
-}
 .benefits {
   max-width: var(--page-width);
   margin: 0 auto;
@@ -522,156 +462,11 @@ h3 {
   margin: 0 auto;
   padding: 115px 24px;
 }
-.section-copy {
-  display: flex;
-  justify-content: space-between;
-  align-items: end;
-  gap: 55px;
-  margin-bottom: 40px;
-}
-.section-copy h2 {
-  margin: 0;
-}
-.section-copy p {
-  max-width: 370px;
-  color: var(--muted);
-  font-size: 17px;
-  margin-bottom: 5px;
-}
-.renderer-demo {
-  overflow: hidden;
-  border-radius: 32px;
-}
-.demo-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 22px 30px;
-  font-size: 14px;
-  color: var(--muted);
-  border-bottom: 1px solid var(--edge);
-}
-.segmented {
-  display: flex;
-  padding: 4px;
-  border-radius: 30px;
-  background: rgba(0, 0, 0, 0.25);
-  border: 1px solid var(--edge);
-}
-.segmented button {
-  position: relative;
-  border-radius: 24px;
-  padding: 9px 22px;
-  background: none;
-  color: var(--muted);
-  font-size: 13px;
-  min-width: 84px;
-}
-.segmented button > span:last-child {
-  position: relative;
-  z-index: 1;
-}
-.segmented button[aria-pressed='true'] {
-  color: var(--text);
-}
-.selection {
-  position: absolute;
-  inset: 0;
-  background: rgba(194, 233, 251, 0.14);
-  border: 1px solid rgba(194, 233, 251, 0.16);
-  border-radius: 24px;
-  box-shadow: 0 2px 6px #0004;
-}
-.demo-player {
-  display: grid;
-  grid-template-columns: 36% 64%;
-  min-height: 520px;
-}
-.demo-artwork {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 36px;
-  border-right: 1px solid var(--edge);
-  position: relative;
-}
-.demo-artwork img {
-  height: 390px;
-  width: auto;
-  border-radius: 24px;
-  border: 1px solid var(--edge);
-  object-fit: cover;
-}
-.asset-caption {
-  margin-top: 15px;
-  font-size: 11px;
-  color: var(--muted);
-}
-.renderer-pane {
-  min-width: 0;
-  position: relative;
-  overflow: hidden;
-}
-.renderer-pane iframe {
-  display: block;
-  width: 100%;
-  height: 100%;
-  min-height: 520px;
-  border: 0;
-  background: transparent;
-}
-.demo-controls {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  padding: 20px 30px;
-  border-top: 1px solid var(--edge);
-}
-.round-button {
-  width: 42px;
-  height: 42px;
-  flex-shrink: 0;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: #ffffff16;
-}
-.scrubber {
-  flex: 1;
-  display: flex;
-}
-.scrubber input {
-  width: 100%;
-  accent-color: var(--ice);
-  cursor: pointer;
-  height: 24px;
-}
-.demo-time {
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-  color: var(--muted);
-  min-width: 30px;
-}
-.sample-note {
-  font-size: 11px;
-  color: var(--muted);
-  margin-left: 20px;
-}
-.reduced-note {
-  font-size: 12px;
-  color: var(--muted);
-  padding: 0 30px 20px;
-  margin: 0;
-}
-.section-footnote {
-  text-align: center;
-  font-size: 12px;
-  color: var(--muted);
-  margin: 20px 0 0;
+#renderer-preview {
+  overflow-x: clip;
 }
 .renderer-flip,
-.screenshot-showcase {
+.screenshot-shot {
   /* iPhone 16 Pro body (mm) and native portrait display (px).
      https://support.apple.com/en-us/121031 */
   --phone-body-width: 71.5;
@@ -982,19 +777,6 @@ h3 {
 .renderer-flip-stage[data-renderer='spicy'] [data-label='spicy'] {
   border-color: #edc69b;
 }
-.screenshot-showcase {
-  padding-block: 52px 80px;
-}
-.screenshot-showcase .section-copy {
-  align-items: baseline;
-  padding-bottom: 24px;
-  border-bottom: 1px solid var(--edge);
-}
-.screenshot-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 56px clamp(16px, 4vw, 52px);
-}
 .screenshot-shot {
   margin: 0;
   min-width: 0;
@@ -1037,10 +819,29 @@ h3 {
 .screenshot-device .renderer-flip-screen::after {
   content: none;
 }
-.screenshot-shot:first-child {
+.hero-capture {
   --showcase-yaw: 7deg;
+  width: min(76%, 286px);
 }
-.screenshot-shot:nth-child(3) {
+.hero-capture .screenshot-device {
+  width: 100%;
+}
+.translation-feature.section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 32px;
+  padding-block: 24px 64px;
+}
+.translation-feature h2 {
+  max-width: 12ch;
+}
+.translation-feature p {
+  max-width: 35ch;
+  margin: 0;
+  color: var(--muted);
+}
+.translation-feature .screenshot-shot {
   --showcase-yaw: -7deg;
 }
 .screenshot-shot figcaption {
@@ -1059,15 +860,19 @@ h3 {
   color: var(--muted);
   font-size: 13px;
 }
-.screenshot-shot-landscape {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
-  gap: clamp(24px, 5vw, 66px);
-  align-items: center;
-  padding-top: 38px;
-  border-top: 1px solid var(--edge);
-  text-align: left;
+.download-capture {
+  max-width: 640px;
+  margin: 0 auto 48px;
+}
+.faq-section .faq-capture {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+  width: min(100%, 240px);
+}
+.faq-section .faq-list {
+  grid-column: 2;
+  grid-row: 1 / span 2;
 }
 .screenshot-shot-landscape .screenshot-device {
   width: min(100%, 720px);
@@ -1089,30 +894,24 @@ h3 {
   height: calc(100% * var(--phone-screen-width) / var(--phone-screen-height));
   transform: translate(-50%, -50%) rotateZ(90deg);
 }
-.screenshot-shot-landscape figcaption {
-  margin-top: 0;
-}
 @media (max-width: 700px) {
-  .screenshot-showcase.section {
-    padding-block: 45px 55px;
+  .hero-capture {
+    width: min(75%, 238px);
   }
-  .screenshot-grid {
+  .translation-feature.section {
     grid-template-columns: minmax(0, 1fr);
-    gap: 44px;
+    padding-block: 28px 50px;
   }
-  .screenshot-device {
-    width: min(70%, 224px);
+  .translation-feature .screenshot-device {
+    width: min(68%, 210px);
   }
-  .screenshot-shot-landscape {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 18px;
-    padding-top: 28px;
-    text-align: center;
+  .faq-section .faq-capture {
+    margin: 36px auto 0;
   }
 }
 @media (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: view()) {
-    .screenshot-shot {
+    .screenshot-shot:not(.hero-capture) {
       animation: screenshot-arrive linear both;
       animation-timeline: view();
       animation-range: entry 0% entry 42%;
@@ -1413,7 +1212,8 @@ h3 {
 .faq-section {
   display: grid;
   grid-template-columns: 1fr 1.5fr;
-  gap: 90px;
+  gap: 24px 90px;
+  align-items: start;
   padding-top: 60px;
 }
 .faq-section h2 {
@@ -1493,9 +1293,6 @@ h3 {
   .hero {
     min-height: 880px;
   }
-  .phone-capture {
-    width: 325px;
-  }
 }
 @media (max-width: 1000px) {
   .header {
@@ -1510,19 +1307,11 @@ h3 {
     font-size: 60px;
     letter-spacing: -3px;
   }
-  .phone-capture {
-    width: 260px;
-  }
   .hero-description {
     font-size: 17px;
   }
   .hero-actions {
     gap: 20px;
-  }
-  .floating-note {
-    left: 0;
-    bottom: 45px;
-    padding: 12px 15px;
   }
   .benefits {
     padding-left: 36px;
@@ -1547,15 +1336,6 @@ h3 {
   }
   .faq-section {
     gap: 40px;
-  }
-  .demo-artwork {
-    padding: 25px;
-  }
-  .demo-artwork img {
-    height: 345px;
-  }
-  .sample-note {
-    margin-left: 0;
   }
 }
 @media (max-width: 700px) {
@@ -1624,24 +1404,6 @@ h3 {
   .platform-note {
     margin-top: 20px;
   }
-  .hero-stage {
-    padding: 0 0 30px;
-  }
-  .phone-capture {
-    width: 255px;
-    transform: rotate(3deg);
-  }
-  .phone-capture figcaption {
-    transform: rotate(-3deg);
-    bottom: -44px;
-    font-size: 11px;
-  }
-  .floating-note {
-    left: 0;
-    bottom: 75px;
-    font-size: 12px;
-    max-width: 250px;
-  }
   .benefits {
     grid-template-columns: 1fr 1fr;
     padding: 25px;
@@ -1669,51 +1431,6 @@ h3 {
   h2 {
     font-size: 39px;
     letter-spacing: -1.6px;
-  }
-  .section-copy {
-    display: block;
-    margin-bottom: 28px;
-  }
-  .section-copy p {
-    font-size: 15px;
-    max-width: 100%;
-    margin: 22px 0 0;
-  }
-  .renderer-demo {
-    border-radius: 23px;
-  }
-  .demo-toolbar {
-    padding: 15px;
-    gap: 12px;
-    font-size: 11px;
-  }
-  .segmented button {
-    padding: 8px 14px;
-    min-width: 65px;
-    font-size: 12px;
-  }
-  .demo-player {
-    display: block;
-    min-height: 430px;
-  }
-  .demo-artwork {
-    display: none;
-  }
-  .renderer-pane iframe {
-    height: 440px;
-    min-height: 440px;
-  }
-  .demo-controls {
-    padding: 15px;
-    gap: 10px;
-  }
-  .sample-note {
-    display: none;
-  }
-  .section-footnote {
-    font-size: 11px;
-    max-width: 280px;
-    margin: 18px auto 0;
   }
   .ownership {
     display: flex;
@@ -1830,9 +1547,6 @@ h3 {
   *::after {
     animation: none !important;
     transition: none !important;
-  }
-  .phone-capture {
-    transform: none;
   }
   .renderer-flip-phone,
   .renderer-flip-phone .renderer-flip-face {

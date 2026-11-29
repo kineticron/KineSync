@@ -408,7 +408,7 @@ test('the iPhone 16 Pro model gives both faces an equal bezel and an exact portr
     return block.split('}')[0].replace(/\s+/g, '')
   }
 
-  const model = rule('.renderer-flip,\n.screenshot-showcase')
+  const model = rule('.renderer-flip,\n.screenshot-shot')
   assert.ok(model.includes('--phone-body-width:71.5;'))
   assert.ok(model.includes('--phone-body-height:149.6;'))
   assert.ok(model.includes('--phone-screen-width:1206;'))
@@ -533,14 +533,13 @@ test('the phone faces show the recording as-is without a status band overlay', (
   assert.equal([...html.matchAll(/class="renderer-flip-status"/g)].length, 0)
 })
 
-test('the landing renderer demo uses the same motion preference during SSR and hydration', () => {
+test('project statistics use the same motion preference during SSR and hydration', () => {
   const landing = readFileSync(resolve('app/landing.tsx'), 'utf8')
-  assert.doesNotMatch(html, /<p class="reduced-note">/)
   assert.match(
     landing,
     /useSyncExternalStore\(\s*subscribeToReducedMotion,\s*\(\) => window\.matchMedia\(reducedMotionQuery\)\.matches,\s*\(\) => false\s*\)/
   )
-  assert.match(landing, /const reduced = useReducedMotionPreference\(\)/)
+  assert.match(landing, /const reduce = useReducedMotionPreference\(\)/)
 })
 
 test('the AMLL face counter-rotates and reduced motion crossfades flat screens', () => {

@@ -1,6 +1,6 @@
 # KineSync website design direction
 
-The website should feel like stepping into the mobile app. The product, rather than an invented illustration, carries the page. Use generous type and spacing, the onboarding palette, layered translucent controls, and the real lyric renderers. Provisional images are explicitly replaceable when the asset folder arrives.
+The website should feel like stepping into the mobile app. The product, rather than an invented illustration, carries the page. Use generous type and spacing, the onboarding palette, layered translucent controls, and the real lyric renderers. Real iPhone captures illustrate the player throughout the landing page.
 
 ## Research and design skill
 
@@ -16,15 +16,15 @@ These are published, professionally designed website references. They inform hie
 | --- | --- | --- |
 | Navigation and GitHub action | [Apple iOS product page](https://www.apple.com/os/ios/) local navigation; [Raycast](https://www.raycast.com/) concise product navigation | Compact sticky frosted navigation, restrained link count, actual GitHub mark and explicit GitHub label. |
 | Hero and headline | [Apple Music](https://www.apple.com/apple-music/) Listening Experience and Sing device presentations | Left-aligned three-line headline, actual app capture as the main visual, simple free/Premium message, one download action. No fictional player UI. |
-| Screenshot composition | [Apple iOS](https://www.apple.com/os/ios/) device-led product storytelling | Slightly angled app capture with a quiet lavender/mint light field. Image is a real BlueStacks capture, provisionally awaiting curated assets. |
+| Screenshot composition | [Apple iOS](https://www.apple.com/os/ios/) device-led product storytelling | Slightly angled app capture with a quiet lavender/mint light field. The hero uses a portrait iPhone 16 Pro capture of the Spicy player. |
 | Benefits row | [Raycast](https://www.raycast.com/) concise benefit hierarchy | Four plain statements: free, files, platforms, open source. No decorative statistics or repeated glass tiles. |
-| Experience / renderer switch | [Apple Music Sing](https://www.apple.com/apple-music/) lyrics presentation and [Spicy Lyrics](https://spicylyrics.org/) product identity | An interactive stage using the saved Spicy and AMLL browser previews. Segmented control, playback, seek and tap-a-line interactions. |
-| Vault section | [Apple iOS](https://www.apple.com/os/ios/) app feature presentations | Alternating image/copy layout, individual song TTML files and export as the concrete benefit. The placeholder shows Blinding Lights, Sloppy Joe and GERONIMO!. Current vault illustration is a labeled layout placeholder. |
+| Experience / renderer switch | [Apple Music Sing](https://www.apple.com/apple-music/) lyrics presentation and [Spicy Lyrics](https://spicylyrics.org/) product identity | A scroll-driven iPhone stage switches between matched Spicy and AMLL app recordings. |
+| Vault section | [Apple iOS](https://www.apple.com/os/ios/) app feature presentations | Alternating image/copy layout, individual song TTML files and export as the concrete benefit. The placeholder shows Blinding Lights, Racks and GERONIMO!. Current vault illustration is a labeled layout placeholder. |
 | Open-source section | [Raycast](https://www.raycast.com/) community and extension ecosystem presentation | Short invitation and four floating frosted app windows for stars, contributors, GPL license and recent release rhythm. Raycast supplies the floating-window composition; GitHub supplies the actual figures. Direct repository/contribution/issue links. |
 | Downloads | [Apple Music](https://www.apple.com/apple-music/) platform and acquisition sections | Two equally visible download choices, iOS and Android only. Installation conditions and guide links sit with each download. |
 | FAQ and footer | [Apple Music](https://www.apple.com/apple-music/) question section and [Apple iOS](https://www.apple.com/os/ios/) quiet footer hierarchy | Native disclosures, concise concrete answers, low-emphasis support/navigation. |
 | Glass materials | [Apple iOS](https://www.apple.com/os/ios/) glass navigation; [Apple materials guidance](https://developer.apple.com/design/human-interface-guidelines/materials) | Blur, saturation, translucent tint, thin highlight edge, readable text. Solid fallback and increased-contrast alternative. |
-| Motion | [Apple iOS](https://www.apple.com/os/ios/) staged product presentation, [Apple motion guidance](https://developer.apple.com/design/human-interface-guidelines/motion), native onboarding | Masked line-by-line hero reveal; springy button press and renderer selection; smooth anchor scrolling. Reuse native damping 18/stiffness 240. Spicy and AMLL retain their actual word fill, blur and spring scrolling. |
+| Motion | [Apple iOS](https://www.apple.com/os/ios/) staged product presentation, [Apple motion guidance](https://developer.apple.com/design/human-interface-guidelines/motion), native onboarding | Masked line-by-line hero reveal; springy button press and a scroll-driven renderer switch; smooth anchor scrolling. Reuse native damping 18/stiffness 240. Spicy and AMLL retain their actual word fill, blur and spring scrolling. |
 
 ## Palette and tokens
 
@@ -41,31 +41,16 @@ The online palette is [itmeo WebGradients](https://webgradients.com/), already u
 
 Type: platform system sans first, matching the app's SF Pro/system stack, with locally hosted DM Sans fallback. Large tightly spaced headings, readable body copy, no all-caps decorative labels. Layout: left-aligned app-led hero; wide interactive experience; alternating vault and community sections; centered two-platform download. Glass is used for controls and preview surfaces, not every paragraph.
 
-## Provisional assets and replacement plan
+## Website imagery and review
 
-| Slot | Current source | Intended replacement |
-| --- | --- | --- |
-| `public/previews/player.webp` | `design/emulator-reference.png`, captured from the active BlueStacks app on 9 October 2026 | Curated portrait player capture, ideally showing translated and timed lyrics. Keep real renderer/UI intact. |
-| `public/previews/artwork.webp` | Album view cropped from `Previews/KineSyncPortraits.png` | Clean artwork/player screenshot or short actual app video. |
-| Vault panel | Explicitly labeled HTML layout placeholder | Real vault capture demonstrating local files and export. |
-| App identity | `ExpoLyrics/assets/images/R.png`, as configured in `app.json` | Keep the actual icon, never the earlier invented orange K. |
+The four captures in `public/previews/` come from an iPhone 16 Pro. The hero and social card show “Do For Love” in Spicy. The translation feature shows “GERONIMO!”, the download section shows “YES IT IS” in landscape, and the FAQ shows “GAGA” in AMLL. The screenshots keep their native display ratio and visible system indicators. The site uses a shared rounded chassis outline for the stills and renderer flip.
 
-The checked-in HTML snapshots are self-contained, so Pages builds require only website dependencies. The frames load on entering the viewport and suspend when hidden or offscreen. Preview playback starts only on request. Reduced motion uses the browser previews' static lyrics mode and disables playback and scrubbing while preserving style controls and scrolling. There is no demo audio.
+The vault uses a labeled layout preview for local files and export. The identity uses the actual app icon from `ExpoLyrics/assets/images/R.png`. Earlier design review images are retained as historical reference.
 
-The saved hosts declare a dark color scheme for transparent frame compositing. A message adapter connects each snapshot's callbacks to the parent, which checks both origin and frame identity. These snapshots preserve the earlier browser renderers. The current mobile renderer uses Rust.
-
-Validation: production export, TypeScript, formatting and ten export/demo/statistics tests pass. Browser review at 390px, 768px and 1280px found no horizontal page overflow. Both engines render; play/pause, keyboard scrub, Spicy/AMLL word taps, style switching, mobile installation links and FAQ disclosure were checked. Desktop and mobile review captures are saved alongside this document. The reduced-motion branch uses native static rendering; OS preference emulation was not available in the browser tool.
-
-## Review checklist
-
-- Validate at narrow phone, tablet and desktop widths; no horizontal page overflow.
-- Inspect both native engines; play/pause, seek, tap-to-seek, and switch styles during playback.
-- Check reduced motion, visible keyboard focus, FAQ disclosure and both platform links.
-- Verify the static Pages export and all subpath assets.
-- Replace provisional imagery after the asset folder arrives; retain this source map.
-
-The website's checked-in `app/demo-lyrics.json` is a copy of the original onboarding lyrics from `ExpoLyrics/lib/onboarding-demo-lyrics.ts`, including timing, French translations, background vocals and opposite alignment. If the website demo is refreshed from onboarding, update its hash in `public/previews/manifest.json`.
-
+- Check narrow phone, tablet and desktop widths for horizontal overflow.
+- Inspect renderer playback, style switching, and reduced motion.
+- Check visible keyboard focus, FAQ disclosure, and both platform links.
+- Verify the static Pages export and its assets under the base path.
 
 ## Glass backgrounds and project statistics
 
