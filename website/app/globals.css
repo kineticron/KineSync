@@ -82,13 +82,11 @@ a {
   color: inherit;
   text-decoration: none;
 }
-button,
-input {
+button {
   font: inherit;
 }
 button,
 a,
-input,
 summary {
   -webkit-tap-highlight-color: transparent;
 }
@@ -101,14 +99,9 @@ img {
   display: block;
   max-width: 100%;
 }
-button:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
 a:focus-visible,
 button:focus-visible,
-summary:focus-visible,
-input:focus-visible {
+summary:focus-visible {
   outline: 3px solid var(--ice);
   outline-offset: 5px;
 }
