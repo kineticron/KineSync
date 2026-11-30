@@ -2,11 +2,81 @@ import CoreText
 import ExpoModulesCore
 import QuartzCore
 import UIKit
+import WebKit
 import KineSyncLyrics
 
 public final class KineSyncRustLyricsModule: Module {
+  private static let spotifyTokenURL = URL(string: "https://open.spotify.com/api/token")!
+
+  private static func isSpotifyAuthCookie(_ cookie: HTTPCookie) -> Bool {
+    let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    return ["sp_dc", "sp_key"].contains(cookie.name) &&
+      ["spotify.com", "open.spotify.com", "accounts.spotify.com"].contains(domain)
+  }
+
+  private static func matchesSpotifyTokenURL(_ cookie: HTTPCookie, now: Date) -> Bool {
+    let url = spotifyTokenURL
+    guard cookie.name == "sp_dc", let host = url.host,
+          !cookie.isSecure || url.scheme == "https",
+          cookie.expiresDate.map({ $0 > now }) ?? true else { return false }
+    let domain = cookie.domain.lowercased()
+    guard host == domain || (domain.hasPrefix(".") && (host == String(domain.dropFirst()) || host.hasSuffix(domain))) else {
+      return false
+    }
+    let path = cookie.path
+    return url.path == path || (url.path.hasPrefix(path) && (path.hasSuffix("/") || url.path.dropFirst(path.count).first == "/"))
+  }
+
   public func definition() -> ModuleDefinition {
     Name("KineSyncRustLyrics")
+    AsyncFunction("spotifyLoginCookie") { (promise: Promise) in
+      WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+        let now = Date()
+        let matching = cookies.filter { Self.matchesSpotifyTokenURL($0, now: now) }
+        // Prefer longer paths, then creation order when Foundation supplies it.
+        let creationKey = HTTPCookiePropertyKey(rawValue: "Created")
+        let cookie = matching.enumerated().min { lhs, rhs in
+          if lhs.element.path.count != rhs.element.path.count {
+            return lhs.element.path.count > rhs.element.path.count
+          }
+          if let left = lhs.element.properties?[creationKey] as? NSNumber,
+             let right = rhs.element.properties?[creationKey] as? NSNumber,
+             left.doubleValue != right.doubleValue {
+            return left.doubleValue < right.doubleValue
+          }
+          return lhs.offset < rhs.offset
+        }
+        promise.resolve(cookie?.element.value)
+      }
+    }.runOnQueue(.main)
+    AsyncFunction("clearSpotifyLoginCookie") { (promise: Promise) in
+      let webKit = WKWebsiteDataStore.default().httpCookieStore
+      let shared = HTTPCookieStorage.shared
+      func clearSharedCookies() {
+        for cookie in shared.cookies ?? [] where Self.isSpotifyAuthCookie(cookie) {
+          shared.deleteCookie(cookie)
+        }
+      }
+      clearSharedCookies()
+      webKit.getAllCookies { cookies in
+        let group = DispatchGroup()
+        for cookie in cookies where Self.isSpotifyAuthCookie(cookie) {
+          group.enter()
+          webKit.delete(cookie) { group.leave() }
+        }
+        group.notify(queue: .main) {
+          clearSharedCookies()
+          webKit.getAllCookies { remaining in
+            if remaining.contains(where: Self.isSpotifyAuthCookie) ||
+                (shared.cookies ?? []).contains(where: Self.isSpotifyAuthCookie) {
+              promise.reject("ERR_SPOTIFY_COOKIE_CLEAR", "Spotify login cookies could not be cleared.")
+            } else {
+              promise.resolve(nil)
+            }
+          }
+        }
+      }
+    }.runOnQueue(.main)
     Function("abiVersion") { kr_abi_version() }
     Function("monotonicMs") { CACurrentMediaTime() * 1000 }
     #if DEBUG

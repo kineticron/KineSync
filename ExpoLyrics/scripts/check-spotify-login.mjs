@@ -55,7 +55,7 @@ const jsxRuntime = { jsx, jsxs: jsx };
 const loadComponent = (file, modules) => {
   const source = fs.readFileSync(file, 'utf8');
   const context = {
-    exports: {},
+    exports: {}, AbortController,
     require: name => { assert(name in modules, name); return modules[name]; },
   };
   vm.runInNewContext(ts.transpileModule(source, {
@@ -64,53 +64,161 @@ const loadComponent = (file, modules) => {
   return context.exports;
 };
 const modules = {
-  react: { useRef: current => ({ current }), useState: initial => { const id = index++; return [initial, value => changes.push({ id, value })]; } },
+  react: { useEffect() {}, useRef: current => ({ current }), useState: initial => { const id = index++; return [initial, value => changes.push({ id, value })]; } },
   'react/jsx-runtime': jsxRuntime,
   'react-native': { Platform: { OS: 'ios' }, View: 'View', Text: 'Text', Pressable: 'Pressable', StyleSheet: { create: value => value } },
   'react-native-webview': { WebView: 'WebView' },
   '@/components/ui/native-touchable': { NativeTouchable: 'Pressable' },
   '@/lib/spotify-browser': { isAllowedSpotifyLoginNavigation: loginAllowed, isTrustedSpotifyWebViewMessageUrl: trusted, spotifyAuthProbeScript, SPOTIFY_WEBVIEW_ORIGIN_WHITELIST: ['https://*'] },
 };
-const { SpotifyLoginWebView } = loadComponent('components/spotify-login-webview.tsx', modules);
-let delivered = 0;
-const handler = () => { delivered++; };
-const tree = SpotifyLoginWebView({ onMessage: handler });
+const cookieCheckUrl = 'https://open.spotify.com/api/server-time';
+const verifications = [];
+const persistedBearers = [];
+let preparation;
+let preparationCalls = 0;
+let resolveVerification;
+modules['@/lib/spotify-detector/session'] = {
+  SPOTIFY_COOKIE_CHECK_URL: cookieCheckUrl,
+  fetchSpotifyBearer: (signal, force, interactive) => {
+    verifications.push({ signal, force, interactive });
+    return new Promise(resolve => { resolveVerification = resolve; });
+  },
+};
+const loginState = { loginCommitting: false };
+const loginStore = Object.assign(selector => selector(loginState), { getState: () => loginState });
+modules['@/store/spotify-session-store'] = {
+  useSpotifySessionStore: loginStore,
+  prepareSpotifyLogin: () => {
+    preparationCalls++;
+    return new Promise((resolve, reject) => { preparation = { resolve, reject }; });
+  },
+  finishSpotifyLogin: async (revision, bearer, signal) => {
+    assert.equal(revision, 42);
+    if (signal.aborted) return false;
+    persistedBearers.push(bearer);
+    return true;
+  },
+};
+const componentPath = 'components/spotify-login-webview.tsx';
 const flatten = node => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat().flatMap(flatten)];
-const nodes = flatten(tree);
-const webview = nodes.find(node => node.type === 'WebView');
-assert(webview);
-assert.equal(webview.props.userAgent, undefined, 'Login must use its actual browser identity');
-assert.equal(webview.props.sharedCookiesEnabled, true);
+const flush = () => new Promise(resolve => setImmediate(resolve));
+let delivered = 0;
+const handler = event => {
+  if (modules['react-native'].Platform.OS !== 'web') {
+    assert.equal(event.nativeEvent.url, cookieCheckUrl);
+    assert.deepEqual(JSON.parse(event.nativeEvent.data), { type: 'signedIn', signedIn: true });
+  }
+  delivered++;
+};
+function mountLogin(Component) {
+  const states = [], refs = [];
+  let stateIndex, refIndex, lastGeneration, cleanup;
+  modules.react.useState = initial => {
+    const key = stateIndex++;
+    if (!(key in states)) states[key] = initial;
+    return [states[key], value => {
+      changes.push({ id: key, value });
+      states[key] = typeof value === 'function' ? value(states[key]) : value;
+    }];
+  };
+  modules.react.useRef = value => refs[refIndex++] ??= { current: value };
+  modules.react.useEffect = (effect, [generation]) => {
+    if (lastGeneration === generation) return;
+    lastGeneration = generation;
+    cleanup?.();
+    cleanup = effect();
+  };
+  const render = () => {
+    stateIndex = 0;
+    refIndex = 0;
+    return flatten(Component({ onMessage: handler }));
+  };
+  render.unmount = () => cleanup?.();
+  return render;
+}
+for (const platform of ['ios', 'android']) {
+  modules['react-native'].Platform.OS = platform;
+  index = 0;
+  const { SpotifyLoginWebView } = loadComponent(componentPath, modules);
+  const render = mountLogin(SpotifyLoginWebView);
+  const callsBefore = preparationCalls;
+  assert(!render().some(node => node.type === 'WebView'), 'no login document loads before cleanup');
+  assert.equal(preparationCalls, callsBefore + 1);
+  preparation.resolve(42);
+  await flush();
+  const nodes = render();
+  const webview = nodes.find(node => node.type === 'WebView');
+  assert.equal(webview.props.userAgent, undefined, 'Accounts uses its native identity for challenges');
+  assert.equal(webview.props.sharedCookiesEnabled, true);
+  assert.equal(webview.props.injectedJavaScript, undefined);
+  assert.equal(new URL(webview.props.source.uri).searchParams.get('continue'), cookieCheckUrl);
+  const before = delivered;
+  const requestsBefore = verifications.length;
+  const challenge = 'https://challenge.spotify.com/c/www/verify';
+  assert(webview.props.onShouldStartLoadWithRequest({ url: challenge, isTopFrame: true }));
+  webview.props.onMessage({ nativeEvent: { url: cookieCheckUrl, data: '{"type":"signedIn","signedIn":true}' } });
+  for (const url of [challenge, 'https://open.spotify.com.evil.invalid/api/server-time',
+    'https://open.spotify.com@evil.invalid/api/server-time', 'https://open.spotify.com/api/server-time?other=1']) {
+    webview.props.onLoad({ nativeEvent: { url } });
+  }
+  assert.equal(verifications.length, requestsBefore);
+  const load = () => webview.props.onLoad({ nativeEvent: { url: cookieCheckUrl } });
+  load();
+  load();
+  assert.equal(verifications.length, requestsBefore + 1);
+  assert.equal(delivered, before, 'redirect and cookie presence cannot complete sign-in');
+  resolveVerification(null);
+  await flush();
+  assert.equal(delivered, before, 'anonymous bearer cannot complete sign-in');
+  assert(changes.some(change => change.id === 1 && change.value === true));
+
+  const retry = nodes.find(node => node.type === 'Pressable');
+  assert(retry, 'Retry is available during an unreported stall');
+  load();
+  retry.props.onPress();
+  assert.equal(verifications.at(-1).signal.aborted, true);
+  resolveVerification({ token: 'discarded-fixture', expiresAt: 123 });
+  await flush();
+  assert.equal(delivered, before, 'retry retires the old bearer response');
+  assert(changes.some(change => change.id === 0 && typeof change.value === 'function' && change.value(0) === 1));
+  assert(!render().some(node => node.type === 'WebView'));
+  preparation.reject(new Error('cookie deletion failed'));
+  await flush();
+  assert(!render().some(node => node.type === 'WebView'), 'cleanup failure leaves the login gated');
+  render().find(node => node.type === 'Pressable').props.onPress();
+  render();
+  preparation.resolve(42);
+  await flush();
+  render().find(node => node.type === 'WebView').props.onLoad({ nativeEvent: { url: cookieCheckUrl } });
+  assert.equal(verifications.at(-1).interactive, true);
+  resolveVerification({ token: 'validated-fixture', expiresAt: 123 });
+  await flush();
+  assert.equal(delivered, before + 1);
+  assert.equal(persistedBearers.at(-1).token, 'validated-fixture');
+  webview.props.onContentProcessDidTerminate();
+}
+
+modules['react-native'].Platform.OS = 'web';
+index = 0;
+const { SpotifyLoginWebView } = loadComponent(componentPath, modules);
+const renderWeb = mountLogin(SpotifyLoginWebView);
+renderWeb();
+preparation.resolve(42);
+await flush();
+const webview = renderWeb().find(node => node.type === 'WebView');
+assert.equal(webview.props.injectedJavaScript, spotifyAuthProbeScript);
+const beforeWeb = delivered;
 webview.props.onMessage({ nativeEvent: { url: 'https://open.spotify.com/' } });
-assert.equal(delivered, 1);
+assert.equal(delivered, beforeWeb + 1);
 assert(webview.props.onShouldStartLoadWithRequest({ url: 'https://challenge.spotify.com/c/www/verify', isTopFrame: true }));
 webview.props.onMessage({ nativeEvent: { url: '' } });
-assert.equal(delivered, 1, 'Challenge pages must not post tokens even when iOS omits the URL');
+assert.equal(delivered, beforeWeb + 1, 'challenge messages with omitted URLs cannot supply credentials');
+webview.props.onMessage({ nativeEvent: { url: 'https://example.com/' } });
+assert.equal(delivered, beforeWeb + 1, 'untrusted origins cannot supply credentials');
 webview.props.onNavigationStateChange({ url: 'https://open.spotify.com/' });
-webview.props.onMessage({ nativeEvent: { url: '' } });
-assert.equal(delivered, 2, 'Trusted player messages with an omitted URL must still work');
-webview.props.onContentProcessDidTerminate();
-assert(changes.some(change => change.id === 1 && change.value === true));
-const retry = nodes.find(node => node.type === 'Pressable');
-assert(retry, 'Retry must also be available for an unreported stall');
-retry.props.onPress();
-assert(changes.some(change => change.id === 0 && typeof change.value === 'function' && change.value(0) === 1));
-modules['react-native'].Platform.OS = 'android';
-index = 0;
-const androidWebView = flatten(SpotifyLoginWebView({ onMessage: handler })).find(node => node.type === 'WebView');
-assert.equal(androidWebView.props.userAgent, undefined, 'Android Accounts keeps its native identity for challenges');
-assert.equal(androidWebView.props.onShouldStartLoadWithRequest({ url: 'https://open.spotify.com/', isTopFrame: true }), false,
-  'Android must remount the desktop player before the unsupported mobile player loads');
-assert(changes.some(change => change.id === 2 && change.value === true), 'Player navigation starts the desktop capture phase');
-assert(androidWebView.props.onShouldStartLoadWithRequest({ url: 'https://challenge.spotify.com/c/www/verify', isTopFrame: true }),
-  'Accounts challenges remain native on Android');
-index = 0;
-modules.react.useState = initial => [index++ === 2 ? true : initial, () => {}];
-const desktopPlayer = flatten(SpotifyLoginWebView({ onMessage: handler })).find(node => node.type === 'WebView');
-assert.equal(desktopPlayer.props.source.uri, 'https://open.spotify.com/');
-assert.match(desktopPlayer.props.userAgent, /Windows NT.*Chrome\/137/);
-assert.equal(desktopPlayer.props.contentMode, 'desktop');
-assert.equal(desktopPlayer.props.sharedCookiesEnabled, true);
+webview.props.onMessage({ nativeEvent: { url: '', data: '{"type":"signedIn","signedIn":true}' } });
+await flush();
+assert.equal(delivered, beforeWeb + 2, 'trusted browser messages can omit their URL');
 
 const { SpotifyLoginModal } = loadComponent('components/spotify-login-modal.tsx', {
   'react/jsx-runtime': jsxRuntime,
@@ -120,6 +228,10 @@ const { SpotifyLoginModal } = loadComponent('components/spotify-login-modal.tsx'
   '@react-native-vector-icons/ionicons': { default: 'Ionicons' },
   '@/components/ui/motion-pressable': { MotionPressable: 'MotionPressable' },
   './spotify-login-webview': { SpotifyLoginWebView },
+  '@/store/spotify-session-store': {
+    useSpotifySessionStore: loginStore,
+    cancelSpotifyLogin: () => !loginState.loginCommitting,
+  },
 });
 let closeCount = 0;
 const onClose = () => { closeCount++; };
@@ -128,7 +240,6 @@ assert.equal(modal.type, 'Modal');
 assert.equal(modal.props.visible, true);
 assert.equal(SpotifyLoginModal({ visible: false, onClose, onMessage: handler }).props.visible, false);
 assert.deepEqual(Array.from(modal.props.supportedOrientations), ['portrait', 'landscape-left', 'landscape-right']);
-assert.equal(modal.props.onRequestClose, onClose);
 const gestureRoot = modal.props.children;
 assert.equal(gestureRoot.type, 'GestureHandlerRootView');
 assert.equal(gestureRoot.props.style.flex, 1);
@@ -146,11 +257,46 @@ assert(closeButton, 'The close button must be inside the safe-area header');
 assert.equal(closeButton.props.accessibilityRole, 'button');
 assert.equal(closeButton.props.accessibilityLabel, 'Close Spotify sign in');
 assert(closeButton.props.style.width >= 44 && closeButton.props.style.height >= 44);
-assert.equal(closeButton.props.onPress, onClose);
+loginState.loginCommitting = true;
+const locked = SpotifyLoginModal({ visible: true, onClose, onMessage: handler });
+const lockedClose = flatten(locked).find(node => node.type === 'MotionPressable');
+assert.equal(lockedClose.props.disabled, true);
+assert.equal(renderWeb().find(node => node.type === 'Pressable').props.disabled, true);
+const beforeLockedRetry = preparationCalls;
+renderWeb().find(node => node.type === 'Pressable').props.onPress();
+assert.equal(preparationCalls, beforeLockedRetry);
+modal.props.onRequestClose();
+closeButton.props.onPress();
+assert.equal(closeCount, 0, 'stale button and native close callbacks respect the live commit lock');
+loginState.loginCommitting = false;
 modal.props.onRequestClose();
 closeButton.props.onPress();
 assert.equal(closeCount, 2);
 assert.equal(modalWebView.type, SpotifyLoginWebView);
 assert.equal(modalWebView.props.onMessage, handler);
 
-console.log('Spotify login checks passed: modal safe-area wiring, challenge frames, native browser identity, player-only probes, confirmed sign-in, and process recovery.');
+// Hold a native verification across programmatic teardown. Once the store
+// reports a commit lock, the WebView cleanup must leave its signal alone.
+modules['react-native'].Platform.OS = 'ios';
+const lockedNative = mountLogin(loadComponent(componentPath, modules).SpotifyLoginWebView);
+lockedNative();
+preparation.resolve(42);
+await flush();
+lockedNative().find(node => node.type === 'WebView').props.onLoad({ nativeEvent: { url: cookieCheckUrl } });
+const lockedVerification = verifications.at(-1);
+loginState.loginCommitting = true;
+lockedNative.unmount();
+assert.equal(lockedVerification.signal.aborted, false);
+loginState.loginCommitting = false;
+resolveVerification({ token: 'committed-fixture', expiresAt: 123 });
+await flush();
+
+for (const file of ['app/(tabs)/explore.tsx', 'components/onboarding/onboarding-screen.tsx']) {
+  const parent = fs.readFileSync(file, 'utf8');
+  assert.match(parent, /const closeSpotifyLogin = useCallback\(\(\) => \{\s*if \(cancelSpotifyLogin\(\)\) setLoginOpen\(false\)/);
+  assert.match(parent, /<SpotifyLoginModal[\s\S]*?onClose=\{closeSpotifyLogin\}/);
+}
+const onboardingSource = fs.readFileSync('components/onboarding/onboarding-screen.tsx', 'utf8');
+assert.match(onboardingSource, /const selectPlaybackMode = useCallback[^\n]*\n\s*if \(!cancelSpotifyLogin\(\)\) return;/);
+
+console.log('Spotify login checks passed: modal safe-area wiring, challenge frames, native browser identity, native bearer verification, browser message validation, and process recovery.');

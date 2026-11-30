@@ -5,18 +5,19 @@ import { StyleSheet, Text } from 'react-native';
 import { ScrollView } from 'react-native-gesture-handler';
 import Animated, { FadeInDown, ReduceMotion } from 'react-native-reanimated';
 
+import type { SpotifySessionStatus } from '@/store/spotify-session-store';
 import { MotionPressable } from '@/components/ui/motion-pressable';
 
 const entrance = FadeInDown.duration(380).reduceMotion(ReduceMotion.System);
 
-export const ListeningEmptyState = memo(function ListeningEmptyState({ mobile, connected, signedIn, onConnect, onSignIn }: {
+export const ListeningEmptyState = memo(function ListeningEmptyState({ mobile, connected, spotifySession, onConnect, onSignIn }: {
   mobile: boolean;
   connected: boolean;
-  signedIn: boolean;
+  spotifySession: SpotifySessionStatus;
   onConnect: () => void;
   onSignIn: () => void;
 }) {
-  const needsLogin = mobile && !signedIn;
+  const needsLogin = mobile && spotifySession === 'signedOut';
   const needsBridge = !mobile && !connected;
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
@@ -24,7 +25,7 @@ export const ListeningEmptyState = memo(function ListeningEmptyState({ mobile, c
         <BlurView pointerEvents="none" intensity={30} tint="dark" style={StyleSheet.absoluteFill} />
         <Ionicons name={needsBridge ? 'desktop-outline' : needsLogin ? 'person-outline' : 'musical-notes-outline'} size={28} color="#FFFFFF" />
         <Text style={styles.title}>
-          {needsBridge ? 'Desktop Bridge is not connected' : needsLogin ? 'No Spotify Login' : 'Play a song on Spotify'}
+          {needsBridge ? 'Desktop Bridge is not connected' : needsLogin ? 'No Spotify Login' : mobile && spotifySession === 'connecting' ? 'Connecting to Spotify' : 'Play a song on Spotify'}
         </Text>
         {(needsLogin || needsBridge) && (
           <MotionPressable

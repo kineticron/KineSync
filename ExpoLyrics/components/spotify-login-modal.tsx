@@ -5,6 +5,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 import { MotionPressable } from '@/components/ui/motion-pressable';
+import { cancelSpotifyLogin, useSpotifySessionStore } from '@/store/spotify-session-store';
 import { SpotifyLoginWebView } from './spotify-login-webview';
 
 type SpotifyLoginModalProps = Pick<ComponentProps<typeof SpotifyLoginWebView>, 'onMessage'> & {
@@ -13,11 +14,15 @@ type SpotifyLoginModalProps = Pick<ComponentProps<typeof SpotifyLoginWebView>, '
 };
 
 export function SpotifyLoginModal({ visible, onClose, onMessage }: SpotifyLoginModalProps) {
+  const committing = useSpotifySessionStore(state => state.loginCommitting);
+  const requestClose = () => {
+    if (cancelSpotifyLogin()) onClose();
+  };
   return (
     <Modal
       animationType="slide"
       visible={visible}
-      onRequestClose={onClose}
+      onRequestClose={requestClose}
       supportedOrientations={['portrait', 'landscape-left', 'landscape-right']}
     >
       <GestureHandlerRootView style={styles.root}>
@@ -28,7 +33,8 @@ export function SpotifyLoginModal({ visible, onClose, onMessage }: SpotifyLoginM
               <MotionPressable
                 accessibilityRole="button"
                 accessibilityLabel="Close Spotify sign in"
-                onPress={onClose}
+                disabled={committing}
+                onPress={requestClose}
                 style={styles.closeButton}
               >
                 <Ionicons name="close" size={21} color="#FFFFFF" />

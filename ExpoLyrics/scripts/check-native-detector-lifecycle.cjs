@@ -27,8 +27,16 @@ const timingCalls = [], timingShares = [];
 let controlError, rejectLaunch = false;
 class SpotifyPlaybackUnavailableError extends Error {}
 class SpotifyControlRejectedError extends Error {}
-const captures = [];
-const hooks = [], effects = [], listeners = new Set(), packets = [], injected = [], commands = [], searches = [];
+const captures = [], acquisitions = [], routeLookups = [], savedBearers = [], sessionFailures = [];
+function request(log, signal) {
+  let resolve, reject;
+  const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
+  log.push({ signal, resolve, reject });
+  return pending;
+}
+class SpotifySessionRateLimit extends Error {}
+const endpoints = { spclient: 'https://edge-spclient.spotify.com', dealer: 'wss://edge-dealer.g2.spotify.com/' };
+const hooks = [], effects = [], listeners = new Set(), packets = [], commands = [], searches = [];
 const scheduled = new Map(), metadataCalls = [];
 let now = 0, nextTimerId = 0, nextMetadata;
 function advance(ms) {
@@ -58,7 +66,10 @@ const sampleFor = (track, fields = {}) => ({
 });
 let cursor = 0, dirty = false, actions, instance;
 let tour = { active: false, pending: false };
-const session = { signedIn: true, loggedOut: false, setSignedIn(value) { this.signedIn = value; } };
+const session = {
+  signedIn: false, status: 'connecting', loginVersion: 0, hydrated: false, loggedOut: false,
+  setSignedIn(value) { this.signedIn = value; this.status = value ? 'signedIn' : 'signedOut'; },
+};
 const playback = { playbackMode: 'mobile', connectionStatus: 'disconnected', currentTrack: null,
   ingestPacket(packet, source) { assert.equal(source, 'mobile'); packets.push(packet); const changed = this.currentTrack?.id !== packet.trackId;
     this.currentTrack = { id: packet.trackId, title: packet.title, artist: packet.artist }; return { trackChanged: changed }; }, setLyricsStatusMessage() {} };
@@ -88,7 +99,10 @@ class Detector {
   constructor(callbacks) { this.callbacks = callbacks; instance = this; }
   setEnabled(value) { this.enabled = value; }
   capture(raw, origin, id) { captures.push({ raw, origin, id }); return true; }
+  completeHttpSession(id, result) { captures.push({ id, result }); }
+  failHttpSession(id, retryAfter) { sessionFailures.push({ id, retryAfter }); }
   refresh() {}
+  restartAfterLogin() { this.restarted = (this.restarted ?? 0) + 1; }
   async metadata(uri) {
     metadataCalls.push(uri);
     const response = nextMetadata;
@@ -139,6 +153,12 @@ const mocks = {
   'expo-router': { router: { push() {} } },
   '@/lib/optimistic-playback': optimisticPlayback,
   '@/lib/spotify-detector/client': { SpotifyDetector: Detector, SpotifyControlRejectedError, SpotifyPlaybackUnavailableError }, '@/lib/spotify-detector/bootstrap': { bootstrap: 'capture', bootstrapAndroidObserver: 'android-observer' },
+  '@/lib/spotify-detector/session': {
+    fetchSpotifyBearer: signal => request(acquisitions, signal),
+    resolveSpotifyRoutes: signal => request(routeLookups, signal),
+    saveSpotifyBearer: async bearer => { savedBearers.push(bearer); },
+    SpotifySessionRateLimit,
+  },
   '@/lib/spotify-detector/development-timing-log': developmentTiming,
   '@/lib/spotify-detector/packet': { detectorPacket: s => { publishedSamples.push(s); return ({ trackId: s.uri, positionMs: s.positionMs, title: s.title || '', artworkUrl: s.artworkUrl || '', artist: s.artist || '', album: s.album || '' }); } },
   '@/lib/spotify-detector/timing-diagnostics': { startTimingCapture: () => timingCalls.push('start'), clearTimingCapture: () => timingCalls.push('clear'), timingSnapshot: () => ({ active: false, records: [] }) },
@@ -161,7 +181,7 @@ const mocks = {
 };
 const context = { exports: {}, require: name => { assert(name in mocks, name); return mocks[name]; },
   __DEV__: development, console: { debug() {} },
-  Date, setTimeout: (fn, delay) => {
+  AbortController, Date, setTimeout: (fn, delay) => {
     const id = ++nextTimerId;
     scheduled.set(id, { fn, at: now + delay });
     return id;
@@ -178,51 +198,63 @@ function render() {
     while (effects.length) effects.shift()(); assert(++cycles < 15, 'render must settle'); } while (dirty);
   return tree;
 }
-const findNode = (node, matches) => !node || typeof node !== 'object' ? null : matches(node) ? node :
-  React.Children.toArray(node.props?.children).map(child => findNode(child, matches)).find(Boolean);
-const find = node => findNode(node, child => child.type === 'WebView');
 (async () => {
 render();
-let web = find(tree); assert(web, 'cold launch bootstraps shared login cookies');
-web.props.ref.current = { injectJavaScript: script => injected.push(script) };
-assert.equal(web.props.sharedCookiesEnabled, true);
-assert.equal(web.props.userAgent.includes('Chrome/'), platform === 'android');
-assert.equal(web.props.injectedJavaScriptBeforeContentLoaded.includes('android-observer'), platform === 'android');
-if (platform === 'android') assert.equal(tree.props.style[1].opacity, 0.01, 'Chromium bootstrap stays in the viewport');
-assert.equal(instance.enabled, true);
-// A document with no installed capture hook still takes the cold path.
-const oldDocument = web;
-instance.callbacks.sessionNeeded(1); render(); web = find(tree);
-assert.notEqual(web.key, oldDocument.key, 'cold capture changes the actual WebView key');
-const beforeOldDocument = captures.length;
-oldDocument.props.onMessage({ nativeEvent: { data: '{"type":"notice"}', url: 'https://open.spotify.com/' } });
-assert.equal(captures.length, beforeOldDocument, 'obsolete document callbacks cannot capture credentials');
-const message = (view, value) => view.props.onMessage({
-  nativeEvent: { data: JSON.stringify(value), url: 'https://open.spotify.com/' },
-});
-web.props.ref.current = { injectJavaScript: script => injected.push(script) };
-message(web, { type: 'notice', message: 'Network capture installed.' });
-assert.equal(captures.at(-1).id, 1, 'the newly mounted document delivers the cold capture');
-instance.callbacks.sessionFinished(1);
-const warmKey = web.key;
-instance.callbacks.sessionNeeded(2); render(); web = find(tree);
-assert.equal(web.key, warmKey, 'warm renewal keeps the loaded document');
-assert.match(injected.at(-1), /__startDetectorCapture\(2\)/);
-const beforeWarm = captures.length;
-message(web, { type: 'credentials', captureId: 1, token: 'obsolete' });
-message(web, { type: 'credentials', token: 'untagged' });
-assert.equal(captures.length, beforeWarm, 'warm acquisition accepts only its own capture ID');
-message(web, { type: 'credentials', captureId: 2, token: 'fresh' });
-assert.equal(captures.at(-1).id, 2);
-instance.callbacks.sessionFinished(2);
-assert.match(injected.at(-1), /__cancelDetectorCapture\(2\)/);
-instance.callbacks.sessionNeeded(3);
-message(web, { type: 'session', state: 'unavailable', captureId: 3 });
-render(); web = find(tree);
-assert.notEqual(web.key, warmKey, 'failed warm probe falls back to a new document');
-instance.callbacks.sessionFinished(3);
-message(web, { type: 'playback', positionMs: 9999 });
-assert.equal(packets.length, 0, 'browser playback is never mixed with native detector timing');
+if (!baselineHost) {
+  assert.equal(tree, null, 'cold native startup renders no playback WebView');
+  assert.equal(instance.enabled, false, 'detector waits for persisted logout and bearer hydration');
+  session.hydrated = true;
+  render();
+  assert.equal(instance.enabled, true);
+
+  instance.callbacks.sessionNeeded(1);
+  assert.equal(acquisitions.length, 1);
+  assert.equal(routeLookups.length, 1, 'route lookup starts before the first bearer resolves');
+  assert.equal(acquisitions[0].signal, routeLookups[0].signal);
+  assert.equal(session.status, 'connecting');
+  advance(3000);
+  routeLookups[0].resolve(endpoints);
+  await flush();
+  assert.equal(captures.length, 0, 'a route alone cannot authenticate the session');
+  advance(4000);
+  instance.callbacks.sessionFinished(1);
+  assert.equal(acquisitions[0].signal.aborted, true);
+
+  instance.callbacks.sessionNeeded(2);
+  acquisitions[0].resolve({ token: 'obsolete-fixture', expiresAt: 90_000 });
+  await flush();
+  assert.equal(captures.length, 0);
+  assert.equal(savedBearers.length, 0, 'a retired bearer cannot update the cache');
+  assert.equal(session.status, 'connecting');
+
+  acquisitions[1].reject(new Error('simulated network timeout'));
+  await flush();
+  assert.equal(sessionFailures.at(-1).id, 2);
+  assert.equal(session.status, 'connecting', 'transient timeout preserves connecting');
+  instance.callbacks.sessionFinished(2);
+
+  const started = now;
+  instance.callbacks.sessionNeeded(3);
+  advance(3000);
+  routeLookups[2].resolve(endpoints);
+  await flush();
+  assert.equal(captures.length, 0);
+  advance(4000);
+  const bearer = { token: 'verified-fixture', expiresAt: 90_000 };
+  acquisitions[2].resolve(bearer);
+  await flush();
+  assert.equal(now - started, 7000, 'acquisition follows the slower parallel request');
+  assert.equal(captures.at(-1).id, 3);
+  assert.equal(captures.at(-1).result.spclient, endpoints.spclient);
+  assert.equal(captures.at(-1).result.token, bearer.token);
+  assert.equal(savedBearers.at(-1), bearer);
+  assert.equal(session.status, 'signedIn');
+  instance.callbacks.sessionFinished(3);
+  session.loginVersion++;
+  render();
+  assert.equal(instance.restarted, 1);
+}
+assert.equal(packets.length, 0, 'session acquisition cannot publish playback');
 const receipt = Object.freeze({ wallMs: Date.now(), monotonicMs: performance.now() });
 const evidence = developmentTiming.developmentTimingAnchor({ playerPath: '$.player_state', serverPath: '$',
   positionField: 'position_as_of_timestamp', position: 1000, player: receipt.wallMs - 100, server: receipt.wallMs,
@@ -253,8 +285,7 @@ assert.deepEqual(metadataCalls, [firstSample.uri]);
 console.log(`Mock sample-to-lyrics-dispatch (${baselineHost ? 'baseline host' : 'optimized host'}, metadata held 4000 ms): ${benchmarkMs} ms.`);
 if (baselineHost) return;
 instance.callbacks.ready();
-render(); assert(find(tree), 'a verified foreground session keeps its capture page warm');
-assert.equal(tree.props.pointerEvents, 'none');
+render(); assert.equal(tree, null, 'verified foreground playback renders no WebView');
 assert.equal(packets.length, 2, 'sample and asynchronous metadata publication');
 await flush();
 assert.equal(publishedSamples.at(-1).developmentTiming, evidence, 'actual metadata publication preserves anchor');
@@ -283,7 +314,7 @@ if (development) {
 }
 assert.ok(transport, 'the actual component registers its playback transport');
 ref.current.togglePlayPause();
-assert.equal(commands.at(-1).type, 'play', 'the warm, hidden browser delegates controls to native');
+assert.equal(commands.at(-1).type, 'play', 'the detector sends transport commands directly');
 assert.equal(commands.at(-1).playing, false, 'the native command carries the desired play state');
 instance.observe({ playing: false });
 await flush();
@@ -314,13 +345,15 @@ assert.equal(commands.at(-1).type, 'previous');
 assert.equal(commandQueue.getSnapshot().seekPending, false, 'track change invalidates the queued seek');
 instance.observe({ trackId: 'A' });
 await flush();
-ref.current.openBrowser(); render(); web = find(tree); assert(web, 'browser remains available on demand');
-assert.equal(Boolean(findNode(tree, child => child.type === 'Button' && child.props.title === 'Diagnostics')), development);
-web.props.ref.current = { injectJavaScript: script => injected.push(script) };
-web.props.onMessage({ nativeEvent: { data: '{"type":"ready"}', url: 'https://open.spotify.com/' } });
-assert.equal(JSON.parse(injected.at(-1)).enabled, false, 'browser playback polling is disabled');
+ref.current.openBrowser();
+assert.equal(openedUrls.at(-1), 'https://open.spotify.com/');
+rejectLaunch = true;
+ref.current.openBrowser();
+await flush();
+rejectLaunch = false;
+assert.equal(render(), null, 'opening Spotify uses the system URL handler');
 ref.current.togglePlayPause();
-assert.equal(commands.at(-1).type, 'play', 'mounted browser does not receive transport commands');
+assert.equal(commands.at(-1).type, 'play', 'opening Spotify leaves transport with the native detector');
 instance.observe({ playing: false });
 await flush();
 instance.callbacks.sample({ uri: 'spotify:track:missing-artist', title: 'Unknown track', artist: '', artworkUrl: 'https://i.scdn.co/image/stale', positionMs: 1000 });
@@ -455,13 +488,20 @@ if (development) {
 } else assert.equal(developmentLogs.length, 0);
 const finishLogout = queueLifecycleSample('logout');
 const packetsBeforeLogout = packets.length;
-session.loggedOut = true; actions.logout(); render(); web = find(tree);
-assert.equal(web.props.source.uri, 'https://accounts.spotify.com/logout', 'logout clears browser cookies even after unmount');
-instance.callbacks.authenticated('late-token', 123);
+instance.callbacks.sessionNeeded(4);
+const loggedOutAcquisition = acquisitions.at(-1);
+const loggedOutRoutes = routeLookups.at(-1);
+const savedBeforeLogout = savedBearers.length;
+session.loggedOut = true;
+actions.logout();
+assert.equal(loggedOutAcquisition.signal.aborted, true);
+assert.equal(render(), null, 'logout does not mount a browser');
+loggedOutAcquisition.resolve({ token: 'post-logout-fixture', expiresAt: 90_000 });
+loggedOutRoutes.resolve(endpoints);
 instance.callbacks.sample({ uri: 'spotify:track:test', positionMs: 3000 });
-assert.equal(packets.length, packetsBeforeLogout, 'logout suppresses late auth/state callbacks');
+assert.equal(packets.length, packetsBeforeLogout, 'logout suppresses late state callbacks');
 await finishLogout();
-web.props.onLoadEnd(); render(); assert.equal(tree, null, 'logout browser is temporary');
+assert.equal(savedBearers.length, savedBeforeLogout, 'logout cannot persist a late bearer');
 session.loggedOut = false;
 render();
 const finishUnmount = queueLifecycleSample('unmount');
@@ -474,5 +514,5 @@ queuedOnUnmount.fn();
 await finishUnmount();
 instance.callbacks.sample({ uri: 'spotify:track:test', positionMs: 4000 });
 assert.equal(packets.length, packetsBeforeUnmount, 'unmounted detector cannot write playback');
-console.log(`Native detector lifecycle checks passed (${platform}): shared login, warm capture, single state source, native controls, tour/background cleanup and logout.`);
+console.log(`Native detector lifecycle checks passed (${platform}): parallel HTTP session, stale response rejection, single state source, native controls, tour/background cleanup and logout.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

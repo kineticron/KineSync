@@ -5,6 +5,26 @@ import { Platform } from "react-native";
 const MOBILE_LYRICS_SETTINGS_KEY = "kinesync_mobile_lyrics_settings";
 const MOBILE_LYRICS_SECURE_KEY = "kinesync_mobile_lyrics_secure_v1";
 
+export const SPOTIFY_LOGOUT_KEY = "kinesync_spotify_logged_out";
+export const SPOTIFY_VERIFIED_BEARER_KEY = "kinesync.spotify.verified-bearer";
+export const SPOTIFY_LOGOUT_TOMBSTONE = "logged-out";
+let spotifyCredentialsBlocked: boolean | undefined;
+let initialSpotifyBarrier: Promise<boolean> | undefined;
+
+export function setSpotifyCredentialBarrier(blocked: boolean) {
+  spotifyCredentialsBlocked = blocked;
+}
+
+export function readSpotifyCredentialBarrier() {
+  if (spotifyCredentialsBlocked !== undefined) return Promise.resolve(spotifyCredentialsBlocked);
+  return initialSpotifyBarrier ??= Promise.all([
+    AsyncStorage.getItem(SPOTIFY_LOGOUT_KEY),
+    Platform.OS === "web" ? null : SecureStore.getItemAsync(SPOTIFY_VERIFIED_BEARER_KEY),
+  ]).then(([marker, record]) => marker === "true" || record === SPOTIFY_LOGOUT_TOMBSTONE)
+    .catch(() => true)
+    .then(blocked => spotifyCredentialsBlocked ??= blocked);
+}
+
 export type MobileLyricsSettings = {
   spicyLyricsPublishableKey: string;
   spotifyWebToken: string;
@@ -85,8 +105,14 @@ function normalizeSettings(value: Partial<MobileLyricsSettings> | null | undefin
   };
 }
 
+function visibleSpotifySettings<T extends MobileLyricsSettings>(settings: T): T {
+  return spotifyCredentialsBlocked === false || !settings.spotifyWebToken
+    ? settings
+    : { ...settings, spotifyWebToken: "", spotifyWebTokenExpiresAt: 0 };
+}
+
 export function getCachedMobileLyricsSettings(): MobileLyricsSettings {
-  return cachedSettings;
+  return visibleSpotifySettings(cachedSettings);
 }
 
 async function loadMobileLyricsSettings(): Promise<MobileLyricsSettings> {
@@ -123,10 +149,15 @@ async function loadMobileLyricsSettings(): Promise<MobileLyricsSettings> {
   return cachedSettings;
 }
 
-export function getMobileLyricsSettings(): Promise<MobileLyricsSettings> {
+function getRawMobileLyricsSettings(): Promise<MobileLyricsSettings> {
   if (loaded) return Promise.resolve(cachedSettings);
   if (!initialLoad) initialLoad = loadMobileLyricsSettings().finally(() => { initialLoad = null; });
   return initialLoad;
+}
+
+export async function getMobileLyricsSettings(): Promise<MobileLyricsSettings> {
+  const [settings] = await Promise.all([getRawMobileLyricsSettings(), readSpotifyCredentialBarrier()]);
+  return visibleSpotifySettings(settings);
 }
 
 export async function saveMobileLyricsSettings(
@@ -138,7 +169,7 @@ export async function saveMobileLyricsSettings(
   // Serialize both merge and persistence, not just the final disk write. Cold
   // readers share initialLoad so a late load cannot overwrite a newer mutation.
   const write = settingsWrites.then(async () => {
-    await getMobileLyricsSettings();
+    await getRawMobileLyricsSettings();
     const current = cachedSettings;
     pendingSettings = { ...pendingSettings, ...settings,
       musixmatchAnonymousRejectedTokenHashes: [...new Set([
@@ -178,5 +209,5 @@ export async function saveMobileLyricsSettings(
     return { ...cachedSettings, persistence: "durable" as const };
   });
   settingsWrites = write.then(() => {}, () => {});
-  return write;
+  return write.then(result => visibleSpotifySettings(result));
 }

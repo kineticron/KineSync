@@ -436,6 +436,7 @@ export default function HomeScreen() {
   const currentTrack = tour.active ? TOUR_TRACK : liveTrack;
   const connectionStatus = usePlaybackStore((s) => s.connectionStatus);
   const playbackMode = usePlaybackStore((s) => s.playbackMode);
+  const spotifySessionStatus = useSpotifySessionStore(s => s.status);
   const spotifySignedIn = useSpotifySessionStore((s) => s.signedIn);
   const showEmptyState = !tour.active && (!currentTrack || (playbackMode === 'mobile' && !spotifySignedIn) || (playbackMode === 'desktop' && connectionStatus !== 'connected'));
   const errorMessage = usePlaybackStore((s) => s.errorMessage);
@@ -1567,7 +1568,7 @@ export default function HomeScreen() {
               style={_stableStyle4}
             >
               {showEmptyState ? (
-                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} signedIn={spotifySignedIn} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
+                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
               ) : lyricsRenderer}
             </SafeAreaView>
           ) : null}
@@ -1785,7 +1786,7 @@ export default function HomeScreen() {
               style={[styles.lyricsContentInner, lyricsChromeOpacityStyle]}
             >
               {showEmptyState ? (
-                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} signedIn={spotifySignedIn} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
+                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
               ) : lyricsRenderer}
             </Reanimated.View>
           </Reanimated.View>

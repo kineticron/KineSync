@@ -28,7 +28,7 @@ class Clock {
   }
 }
 function seeded(seed) { let value = seed >>> 0; return () => { value = (Math.imul(value, 1664525) + 1013904223) >>> 0; return value / 2 ** 32; }; }
-function setup(random = () => 0.5) {
+function setup(random = () => 0.5, httpSession = false) {
   const clock=new Clock(), sockets=[], requests=[], health=[], samples=[];
   let needed=0, captureId, response = { status: 200, body: state() };
   class Socket {
@@ -48,7 +48,7 @@ function setup(random = () => 0.5) {
       return { status:r.status, ok:r.status>=200&&r.status<300, headers:new Headers(r.headers),
         arrayBuffer:async()=> r.bodyPromise ? await r.bodyPromise : new TextEncoder().encode(JSON.stringify(r.body??{})).buffer };
     }};
-  const d=new SpotifyDetector({sample:s=>samples.push(s),status(){},sessionNeeded:id=>{captureId=id;needed++;},authenticated(){},ready(){},health:h=>health.push(h)},runtime);
+  const d=new SpotifyDetector({httpSession,sample:s=>samples.push(s),status(){},sessionNeeded:id=>{captureId=id;needed++;},authenticated(){},ready(){},health:h=>health.push(h)},runtime);
   const capture=(e,id=captureId)=>d.capture(JSON.stringify(e),'https://open.spotify.com/',id);
   const credentials=(token='valid',clientToken)=>capture({type:'credentials',authenticated:true,token,clientToken,expiresAt:clock.wall+3600000});
   const recapture=(token='renewed',clientToken)=> {
@@ -69,6 +69,122 @@ async function check(name,fn){
  catch(error) { if(!baseline)throw error;baselineFailures++;console.log(`FAIL ${name}: ${error.message}`); }
 }
 async function allDisabled(h){const n=h.posts().length;for(const type of ['toggle','next','previous','seek'])await assert.rejects(h.d.control({type,positionMs:20}));assert.equal(h.posts().length,n);}
+for (const stage of ['headers', 'body']) await check(`native HTTP transport command deadline stays fixed after reconnects (${stage})`, async () => {
+ const h = setup(undefined, true);
+ const pending = deferred();
+ try {
+  h.start();
+  h.sockets[0].onerror();
+  h.recapture();
+  assert.equal(h.d.health.attempt, 1);
+  await h.clock.advance(5001);
+  assert.equal(h.d.socket, h.sockets[1], 'native observation can outlive the original five seconds');
+  await h.identify();
+  h.response = (_url, options) => options.method === 'POST'
+   ? stage === 'headers' ? pending.promise : { status: 200, bodyPromise: pending.promise }
+   : { status: 200, body: state() };
+  const rejected = assert.rejects(h.d.control({ type: 'next' }), /outcome unknown/);
+  await h.clock.advance(4999);
+  assert.equal(h.posts().length, 1);
+  assert.equal(h.posts()[0].signal.aborted, false);
+  await h.clock.advance(1);
+  await rejected;
+  assert.equal(h.posts()[0].signal.aborted, true);
+  assert.equal(h.posts().length, 1, 'uncertain commands are never retransmitted');
+ } finally { h.d.clear(); }
+});
+
+await check('native HTTP acquisition honors Retry-After and rejects obsolete session completion', async () => {
+ const h = setup(undefined, true);
+ try {
+  h.d.setEnabled(true);
+  const retired = h.captureId;
+  h.d.failHttpSession(retired, { headers: new Headers({ 'retry-after': '17' }) });
+  assert.equal(h.d.health.phase, 'rateLimited');
+  assert.equal(h.d.health.retryNotBeforeWall - h.clock.wall, 17_000);
+  const session = { token: 'fixture', expiresAt: h.clock.wall + 3600_000,
+   dealer: 'wss://edge-dealer.g2.spotify.com/', spclient: 'https://edge-spclient.spotify.com' };
+  h.d.completeHttpSession(retired, session);
+  await h.clock.advance(16_999);
+  assert.equal(h.sockets.length, 0);
+  assert.equal(h.captureId, retired);
+  await h.clock.advance(1);
+  assert.notEqual(h.captureId, retired);
+  h.d.completeHttpSession(retired, null);
+  assert.equal(h.d.health.phase, 'renewingSession');
+  h.d.completeHttpSession(h.captureId, session);
+  await h.identify();
+  assert(h.d.health.controlsEnabled);
+ } finally { h.d.clear(); }
+});
+
+await check('native persisted bearer registration 403 retires it and tries one fresh acquisition', async () => {
+ const h = setup(undefined, true);
+ const bearer = { token: 'persisted-fixture', expiresAt: h.clock.wall + 3600_000,
+  dealer: 'wss://edge-dealer.g2.spotify.com/', spclient: 'https://edge-spclient.spotify.com', fromCache: true };
+ let retired = 0;
+ h.d.callbacks.bearerRejected = () => { retired++; };
+ try {
+  h.d.setEnabled(true);
+  h.d.completeHttpSession(h.captureId, bearer);
+  h.response = { status: 403 };
+  const old = await h.identify();
+  assert.equal(old.readyState, 3);
+  assert.equal(retired, 1);
+  assert.equal(h.needed, 2);
+  h.d.completeHttpSession(h.captureId, { ...bearer, token: 'fresh-fixture', fromCache: false });
+  await h.identify();
+  assert.equal(h.d.health.phase, 'denied');
+  assert.equal(retired, 2);
+  await h.clock.advance(120_000);
+  assert.equal(h.needed, 2, 'fresh rejection terminates the credential retry');
+  assert.equal(h.sockets.length, 2);
+ } finally { h.d.clear(); }
+});
+
+for (const cachedStatus of [401, 403]) await check(`native fresh observer 401 preserves verified web session after cached ${cachedStatus}`, async () => {
+ const h = setup(undefined, true);
+ const bearer = { token: 'persisted-fixture', expiresAt: h.clock.wall + 3600_000,
+  dealer: 'wss://edge-dealer.g2.spotify.com/', spclient: 'https://edge-spclient.spotify.com' };
+ try {
+  h.d.setEnabled(true);
+  h.d.completeHttpSession(h.captureId, { ...bearer, fromCache: true });
+  h.response = { status: cachedStatus };
+  await h.identify();
+  assert.equal(h.needed, 2);
+  h.d.completeHttpSession(h.captureId, { ...bearer, token: 'fresh-verified-fixture', fromCache: false });
+  h.response = { status: 401 };
+  await h.identify();
+  assert.equal(h.d.health.phase, 'denied');
+  assert.equal(h.d.health.lastError.httpStatus, 401);
+  assert(!h.health.some(health => health.phase === 'signInRequired'));
+  await h.clock.advance(120_000);
+  assert.equal(h.needed, 2, 'the verified fresh rejection does not loop');
+ } finally { h.d.clear(); }
+});
+
+for (const phase of ['pending', 'backoff', 'rateLimited']) await check(`validated login replaces old native acquisition (${phase})`, async () => {
+ const h = setup(undefined, true);
+ try {
+  h.d.setEnabled(true);
+  if (phase === 'backoff') {
+   h.d.failHttpSession(h.captureId);
+   h.d.failHttpSession(h.captureId);
+   assert.equal(h.d.health.phase, 'retryWait');
+  } else if (phase === 'rateLimited') {
+   h.d.failHttpSession(h.captureId, { headers: new Headers({ 'retry-after': '3' }) });
+  }
+  const needed = h.needed;
+  h.d.restartAfterLogin();
+  if (phase === 'rateLimited') {
+   assert.equal(h.needed, needed);
+   await h.clock.advance(3000);
+  }
+  assert.equal(h.needed, needed + 1);
+  assert.equal(h.d.health.phase, 'renewingSession');
+ } finally { h.d.clear(); }
+});
+
 for (const boundary of ['retryWait', 'renewingSession', 'sessionNeeded']) await check(`lifetime: ${boundary} callback can dispose without leaving timers`, async () => {
  const h = setup();
  try {

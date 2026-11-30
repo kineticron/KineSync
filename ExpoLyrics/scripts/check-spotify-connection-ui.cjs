@@ -180,3 +180,31 @@ assert(storeSource.includes('kinesync_spotify_status_bar'), 'playback-store.ts m
 assert(storeSource.includes('showSpotifyStatusBar: false'), 'playback-store.ts must default showSpotifyStatusBar to false');
 
 console.log('Spotify connection UI passed: actual component across all phases, empty lyrics/closed browser independent, bridge/tour exclusion, default hidden, healthy connected hidden, unhealthy enabled visible, disabled hidden, and Settings page toggle.');
+
+const emptyExports = {};
+const emptyMocks = {
+  '@react-native-vector-icons/ionicons': { default: 'Icon' },
+  'expo-blur': { BlurView: 'BlurView' },
+  react: { memo: component => component },
+  'react/jsx-runtime': mocks['react/jsx-runtime'],
+  'react-native': { StyleSheet: { create: value => value }, Text: 'Text' },
+  'react-native-gesture-handler': { ScrollView: 'ScrollView' },
+  'react-native-reanimated': {
+    default: { View: 'AnimatedView' }, ReduceMotion: { System: 'system' },
+    FadeInDown: { duration: () => ({ reduceMotion: () => ({}) }) },
+  },
+  '@/components/ui/motion-pressable': { MotionPressable: 'MotionPressable' },
+};
+vm.runInNewContext(compile('components/lyrics/listening-empty-state.tsx'), {
+  exports: emptyExports,
+  require: name => { assert(name in emptyMocks, name); return emptyMocks[name]; },
+});
+for (const [status, message, login] of [
+  ['connecting', 'Connecting to Spotify', false],
+  ['signedIn', 'Play a song on Spotify', false],
+  ['signedOut', 'No Spotify Login', true],
+]) {
+  const tree = emptyExports.ListeningEmptyState({ mobile: true, connected: false, spotifySession: status });
+  assert(text(tree).includes(message));
+  assert.equal(text(tree).includes('Log In'), login);
+}

@@ -1,62 +1,42 @@
 import { useSpotifyConnectionStore } from '@/store/spotify-connection-store';
 import { subscribeSpotifyReachability } from '@/lib/spotify-detector/reachability';
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, Button, Platform, Share, StyleSheet, Text, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { WebView } from 'react-native-webview';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from 'react';
+import { Alert, AppState, Linking, Share } from 'react-native';
 import { router } from 'expo-router';
 import { SpotifyControlRejectedError, SpotifyDetector, SpotifyPlaybackUnavailableError } from '@/lib/spotify-detector/client';
 import {
   registerPlaybackCommandTransport, schedulePlaybackCommandRefresh, submitPlaybackCommand,
 } from '@/lib/optimistic-playback';
 import type { PlaybackCommand } from '@/lib/playback-command-queue';
-import { bootstrap, bootstrapAndroidObserver } from '@/lib/spotify-detector/bootstrap';
+import { fetchSpotifyBearer, resolveSpotifyRoutes, saveSpotifyBearer, SpotifySessionRateLimit } from '@/lib/spotify-detector/session';
 import { logDevelopmentLifecycle, logDevelopmentTiming } from '@/lib/spotify-detector/development-timing-log';
 import { detectorPacket } from '@/lib/spotify-detector/packet';
 import { clearTimingCapture, startTimingCapture, timingSnapshot } from '@/lib/spotify-detector/timing-diagnostics';
 import type { Sample, TrackMetadata } from '@/lib/spotify-detector/protocol';
-import { installBrowserControlPreludeScript, installBrowserControlScript, spotifyAuthProbeScript,
-  isAllowedSpotifyWebViewNavigation, isTrustedSpotifyWebViewMessageUrl,
-  makeBrowserCommandScript, parseBrowserEvent, SPOTIFY_WEBVIEW_ORIGIN_WHITELIST } from '@/lib/spotify-browser';
 import { registerSpotifyPlayerActions } from '@/lib/spotify-player-actions';
-import { saveMobileLyricsSettings } from '@/lib/mobile-lyrics-settings';
 import { refreshLyricsForCurrentTrack } from '@/lib/lyrics-sync';
 import { usePlaybackStore } from '@/store/playback-store';
 import { useSpotifySessionStore } from '@/store/spotify-session-store';
 import { usePlayerTourStore } from '@/store/player-tour-store';
 import type { SpotifyBrowserFallbackHandle } from './spotify-browser-fallback';
 import { registerNativeRendererReadyResync } from './native/native-renderer-ready-refresh';
-import { emitNativeClockDiagnostic, nativeClockCaptureActive, NATIVE_CLOCK_HTTP_TRACE_SCRIPT } from '@/lib/native-clock-diagnostics';
-
-const PLAYER_URL = 'https://open.spotify.com/';
-
-const CAPTURE_SCRIPT = `${bootstrap}\n${Platform.OS === 'android' ? bootstrapAndroidObserver : ''}\n${NATIVE_CLOCK_HTTP_TRACE_SCRIPT}`;
-const CONTROL_SCRIPT = `${spotifyAuthProbeScript}\n${installBrowserControlPreludeScript}\n${installBrowserControlScript}\n${makeBrowserCommandScript({ type: 'setMonitoring', enabled: false })}`;
-const USER_AGENT = Platform.OS === 'android'
-  ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36'
-  : 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+import { emitNativeClockDiagnostic, nativeClockCaptureActive } from '@/lib/native-clock-diagnostics';
 
 function hasUsableTitle(title: string) {
   const trimmed = title.trim();
   return !!trimmed && !/^unknown track$/i.test(trimmed);
 }
 
-/** Native mobile-only: WebView bootstraps/renews login, Dealer owns detection.
- * Controls and metadata use the captured spclient session directly. */
+/** Dealer owns detection. Controls and metadata use the native HTTP session. */
 export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(function SpotifyNativeDetector(_props, ref) {
   const mobile = usePlaybackStore(s => s.playbackMode === 'mobile' && s.connectionStatus !== 'connected');
   const loggedOut = useSpotifySessionStore(s => s.loggedOut);
-  const bootstrapAllowed = useSpotifyConnectionStore(s => !['rateLimited', 'offline', 'suspended', 'retryWait', 'denied'].includes(s.health.phase));
-  const [browserOpen, setBrowserOpen] = useState(false);
-  const [browserGeneration, setBrowserGeneration] = useState(0);
-  const [loggingOut, setLoggingOut] = useState(false);
-  const [status, setStatus] = useState('Connecting your Spotify session…');
-  const web = useRef<WebView<object>>(null);
+  const loginVersion = useSpotifySessionStore(s => s.loginVersion);
+  const handledLogin = useRef(loginVersion);
+  const hydrated = useSpotifySessionStore(s => s.hydrated);
   const mounted = useRef(false);
-  const documentUrl = useRef(PLAYER_URL);
-  const browserRun = useRef(0);
-  const warmDocument = useRef<number | null>(null);
-  const captureRequest = useRef<{ id: number; warm: boolean } | null>(null);
+  const sessionRequest = useRef<{ id: number; controller: AbortController } | null>(null);
+  const bearerRejected = useRef(false);
   const lastSample = useRef<Sample | null>(null);
   const lyricsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lyricsDispatchedRun = useRef(-1);
@@ -64,16 +44,24 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
   const enrichmentRun = useRef(0);
   const metadataPending = useRef('');
   const metadataAttempts = useRef(new Map<string, number>());
-  const diagnostics = useRef({ samples: 0, sourceTimestampMs: 0, receivedAtMs: 0, device: '', status: '' });
-  const callbacks = useRef({ sample: (_s: Sample) => {}, status: (_s: string) => {}, sessionNeeded: (_id: number) => {}, sessionFinished: (_id: number) => {}, authenticated: (_token: string, _expires: number) => {} });
+  const callbacks = useRef({ sample: (_s: Sample) => {}, status: (_s: string) => {}, sessionNeeded: (_id: number) => {}, sessionFinished: (_id: number) => {} });
   const detectorRef = useRef<SpotifyDetector | null>(null);
   if (!detectorRef.current) detectorRef.current = new SpotifyDetector({
+    httpSession: true,
     health: health => {
       useSpotifyConnectionStore.setState({ health });
+      if (health.phase === 'signInRequired' && health.reason === 'sessionChallenge' && !useSpotifySessionStore.getState().loggedOut) {
+        useSpotifySessionStore.getState().setSignedIn(false);
+        void saveSpotifyBearer(null).catch(() => {});
+      }
       schedulePlaybackCommandRefresh();
     },
     sample: s => callbacks.current.sample(s), status: s => callbacks.current.status(s),
-    sessionNeeded: id => callbacks.current.sessionNeeded(id), sessionFinished: id => callbacks.current.sessionFinished(id), authenticated: (t, e) => callbacks.current.authenticated(t, e),
+    sessionNeeded: id => callbacks.current.sessionNeeded(id), sessionFinished: id => callbacks.current.sessionFinished(id), authenticated: () => {},
+    bearerRejected: () => {
+      bearerRejected.current = true;
+      void saveSpotifyBearer(null).catch(() => {});
+    },
     ready: () => {},
   });
   const detector = detectorRef.current;
@@ -149,7 +137,6 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       }).catch(error => {
         if (ownsSample()) {
           const message = error instanceof Error ? error.message : 'Spotify metadata lookup failed.';
-          diagnostics.current.status = message;
           if (!usePlaybackStore.getState().currentTrack?.artist) store.setLyricsStatusMessage(`${message} Reconnect Spotify to retry artist lookup.`);
         }
       }).finally(() => {
@@ -157,56 +144,56 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       });
     }
   };
-  const remount = useCallback(() => {
-    metadataAttempts.current.clear();
-    warmDocument.current = null;
-    if (captureRequest.current) captureRequest.current.warm = false;
-    browserRun.current++; setBrowserGeneration(browserRun.current);
-    documentUrl.current = PLAYER_URL;
-    setLoggingOut(false);
-  }, []);
   callbacks.current = {
     sample: s => {
       if (!canIngest()) return;
       lastSample.current = s;
-      diagnostics.current = { ...diagnostics.current, samples: diagnostics.current.samples + 1,
-        sourceTimestampMs: s.positionTimestampMs ?? 0, receivedAtMs: s.receivedAt, device: s.device };
       publish(s);
-      setStatus(`Spotify detector active · ${s.device || 'Spotify device'}`);
     },
     status: s => {
-      if (mounted.current) {
-        diagnostics.current.status = s; setStatus(s);
-        if (__DEV__) console.debug('[Spotify detector]', s);
-      }
+      if (mounted.current && __DEV__) console.debug('[Spotify detector]', s);
     },
     sessionNeeded: id => {
       if (!mounted.current || useSpotifySessionStore.getState().loggedOut) return;
-      const warm = warmDocument.current === browserRun.current && web.current !== null;
-      captureRequest.current = { id, warm };
-      if (!warm) { remount(); return; }
-      web.current?.injectJavaScript(`(function () {
-        if (location.origin !== 'https://open.spotify.com') return;
-        if (window.__startDetectorCapture) window.__startDetectorCapture(${id});
-        else window.ReactNativeWebView.postMessage(JSON.stringify({type:'session', state:'unavailable', captureId:${id}}));
-      })(); true;`);
+      sessionRequest.current?.controller.abort();
+      const controller = new AbortController();
+      sessionRequest.current = { id, controller };
+      const { signal } = controller;
+      const ownsRequest = () => !signal.aborted && sessionRequest.current?.id === id &&
+        !useSpotifySessionStore.getState().loggedOut;
+      void (async () => {
+        try {
+          const routes = resolveSpotifyRoutes(signal);
+          // The token verdict can finish the acquisition before route discovery.
+          void routes.catch(() => {});
+          const bearer = await fetchSpotifyBearer(signal, bearerRejected.current);
+          if (!ownsRequest()) return;
+          if (!bearer) {
+            detector.completeHttpSession(id, null);
+            return;
+          }
+          bearerRejected.current = false;
+          useSpotifySessionStore.getState().setSignedIn(true);
+          if (!bearer.fromCache) void saveSpotifyBearer(bearer).catch(() => {});
+          const endpoints = await routes;
+          if (ownsRequest()) detector.completeHttpSession(id, { ...bearer, ...endpoints });
+        } catch (error) {
+          if (ownsRequest()) detector.failHttpSession(id, error instanceof SpotifySessionRateLimit ? error.response : undefined);
+        }
+      })();
     },
     sessionFinished: id => {
-      const request = captureRequest.current;
-      if (request?.id !== id) return;
-      captureRequest.current = null;
-      web.current?.injectJavaScript(`window.__cancelDetectorCapture && window.__cancelDetectorCapture(${request.warm ? id : 0}); true;`);
-    },
-    authenticated: (token, expiresAt) => {
-      if (!canIngest()) return;
-      useSpotifySessionStore.getState().setSignedIn(true);
-      void saveMobileLyricsSettings({ spotifyWebToken: token, spotifyWebTokenExpiresAt: expiresAt });
+      if (sessionRequest.current?.id !== id) return;
+      sessionRequest.current.controller.abort();
+      sessionRequest.current = null;
     },
   };
   const openBrowser = useCallback(() => {
     if (detector.health.phase === 'denied' || detector.health.phase === 'signInRequired') detector.beginSignIn();
-    if (!useSpotifySessionStore.getState().signedIn) { router.push({ pathname: '/explore', params: { action: 'login' } }); return; }
-    setBrowserOpen(true);
+    const { status } = useSpotifySessionStore.getState();
+    if (status === 'signedOut') { router.push({ pathname: '/explore', params: { action: 'login' } }); return; }
+    if (status === 'connecting') { detector.refresh(true); return; }
+    void Linking.openURL('https://open.spotify.com/').catch(() => {});
   }, [detector]);
   const runDiagnostics = useCallback(() => {
     if (!__DEV__) return;
@@ -221,11 +208,15 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
     if (canIngest()) submitPlaybackCommand(command);
   }, [canIngest, openBrowser]);
   const resyncPlayback = useCallback(() => { metadataAttempts.current.clear(); detector.refresh(); }, [detector]);
-  useImperativeHandle(ref, () => ({ openBrowser, reload: () => { if (detector.health.phase !== 'rateLimited') { detector.refresh(true); if (detector.health.phase === 'denied' || detector.health.phase === 'signInRequired') remount(); } },
+  const reload = useCallback(() => {
+    metadataAttempts.current.clear();
+    detector.refresh(true);
+  }, [detector]);
+  useImperativeHandle(ref, () => ({ openBrowser, reload,
     togglePlayPause: () => sendCommand('toggle'), resyncPlayback,
     skipPrevious: () => sendCommand({ type: 'previous' }), skipNext: () => sendCommand({ type: 'next' }),
     seekTo: positionMs => sendCommand({ type: 'seek', positionMs: Math.max(0, positionMs) }), runDiagnostics,
-  }), [detector, openBrowser, remount, resyncPlayback, runDiagnostics, sendCommand]);
+  }), [detector, openBrowser, reload, resyncPlayback, runDiagnostics, sendCommand]);
 
   useEffect(() => {
     mounted.current = true;
@@ -248,23 +239,27 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
     });
     const unregister = registerSpotifyPlayerActions({
       resolveTrackMetadata: id => canIngest() ? detector.metadata(`spotify:track:${id}`) : undefined,
-      open: openBrowser, reload: () => { if (detector.health.phase !== 'rateLimited') { detector.refresh(true); if (detector.health.phase === 'denied' || detector.health.phase === 'signInRequired') remount(); } }, logout: () => {
+      open: openBrowser, reload, logout: () => {
+      sessionRequest.current?.controller.abort();
       detector.clear(); enrichmentRun.current++; enriched.current.clear(); lastSample.current = null;
       metadataAttempts.current.clear(); metadataPending.current = '';
-      setBrowserOpen(false); setLoggingOut(true);
-      browserRun.current++; setBrowserGeneration(browserRun.current);
     } });
     return () => {
       mounted.current = false; unregister(); unregisterTransport(); detector.clear(); enrichmentEpoch.current++;
       if (lyricsTimer.current !== null) clearTimeout(lyricsTimer.current);
       lyricsTimer.current = null;
     };
-  }, [canIngest, detector, openBrowser, remount]);
+  }, [canIngest, detector, openBrowser, reload]);
   useEffect(() => registerNativeRendererReadyResync({ canResync: canIngest, resyncPlayback }), [canIngest, resyncPlayback]);
   useEffect(() => {
-    if (loggedOut) { detector.clear(); enrichmentRun.current++; metadataAttempts.current.clear(); metadataPending.current = ''; lastSample.current = null; enriched.current.clear(); }
+    if (handledLogin.current !== loginVersion) {
+      handledLogin.current = loginVersion;
+      bearerRejected.current = false;
+      detector.restartAfterLogin();
+    }
+    if (loggedOut) { enrichmentRun.current++; metadataAttempts.current.clear(); metadataPending.current = ''; lastSample.current = null; enriched.current.clear(); }
     const update = (activity = AppState.currentState) => {
-      const enabled = mobile && !loggedOut && activity !== 'background';
+      const enabled = hydrated && mobile && !loggedOut && activity !== 'background';
       logDevelopmentLifecycle('observation-policy', { next: activity, enabled, mobile, loggedOut });
       detector.setEnabled(enabled);
     };
@@ -280,92 +275,7 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       else if (next === 'active') update(next);
     });
     return () => { sub.remove(); unsubscribeNetwork(); detector.setEnabled(false); };
-  }, [detector, mobile, loggedOut]);
+  }, [detector, hydrated, loginVersion, mobile, loggedOut]);
 
-  const showWebView = loggingOut || (!loggedOut && bootstrapAllowed && (browserOpen || mobile));
-  useEffect(() => {
-    if (!showWebView) {
-      warmDocument.current = null;
-      browserRun.current++; setBrowserGeneration(browserRun.current);
-    }
-  }, [showWebView]);
-  useEffect(() => { if (browserOpen && web.current) web.current.injectJavaScript(CONTROL_SCRIPT); }, [browserOpen]);
-  if (!showWebView) return null;
-  const run = browserGeneration;
-  return <View pointerEvents={browserOpen ? 'auto' : 'none'} aria-hidden={!browserOpen}
-    style={[styles.root, !browserOpen && styles.hidden]}>
-    {browserOpen && <SafeAreaView edges={_stableEdges1} style={styles.header}>
-      <Text style={styles.title}>Spotify</Text><Text style={styles.status}>{status}</Text>
-      <View style={styles.buttons}><Button title="Reconnect" onPress={() => { if (detector.health.phase !== 'rateLimited') { detector.refresh(true); if (detector.health.phase === 'denied' || detector.health.phase === 'signInRequired') remount(); } }} />
-        {__DEV__ && <Button title="Diagnostics" onPress={runDiagnostics} />}<Button title="Close" onPress={() => setBrowserOpen(false)} /></View>
-    </SafeAreaView>}
-    <WebView<object> key={`spotify-detector-${browserGeneration}`} ref={web}
-      source={loggingOut ? LOGOUT_SOURCE : PLAYER_SOURCE}
-      originWhitelist={SPOTIFY_WEBVIEW_ORIGIN_WHITELIST}
-      userAgent={USER_AGENT} contentMode="desktop" sharedCookiesEnabled thirdPartyCookiesEnabled
-      domStorageEnabled javaScriptEnabled setSupportMultipleWindows={false}
-      mediaPlaybackRequiresUserAction allowsInlineMediaPlayback
-      injectedJavaScriptBeforeContentLoaded={CAPTURE_SCRIPT} injectedJavaScript={CAPTURE_SCRIPT}
-      onNavigationStateChange={e => { if (run === browserRun.current) documentUrl.current = e.url; }}
-      onShouldStartLoadWithRequest={e => run === browserRun.current && isAllowedSpotifyWebViewNavigation(e.url, e.isTopFrame)}
-      onLoadStart={() => { if (run === browserRun.current) warmDocument.current = null; }}
-      onLoadEnd={() => {
-        if (run !== browserRun.current) return;
-        if (loggingOut) { setLoggingOut(false); return; }
-        web.current?.injectJavaScript(CAPTURE_SCRIPT);
-        if (browserOpen) web.current?.injectJavaScript(CONTROL_SCRIPT);
-      }}
-      onMessage={e => {
-        if (run !== browserRun.current || loggedOut || !mounted.current) return;
-        const origin = e.nativeEvent.url || documentUrl.current;
-        if (!isTrustedSpotifyWebViewMessageUrl(origin)) return;
-        if (__DEV__ && nativeClockCaptureActive()) {
-          try {
-            const diagnostic = JSON.parse(e.nativeEvent.data);
-            if (diagnostic.type === 'nativeClockHttp' && diagnostic.status === 410 &&
-              ['browser-device-registration', 'browser-player-state', 'browser-track-playback', 'browser-other'].includes(diagnostic.endpoint)) {
-              emitNativeClockDiagnostic('browser-http-410', { endpoint: diagnostic.endpoint, status: 410,
-                browserWallMs: typeof diagnostic.wallMs === 'number' ? diagnostic.wallMs : null,
-                cacheProvenance: 'browser-response-status-only' });
-              return;
-            }
-          } catch { /* Ignore malformed diagnostic messages; existing parser remains authoritative. */ }
-        }
-        if (!canIngest()) return;
-        try {
-          const message = JSON.parse(e.nativeEvent.data);
-          if (message.type === 'notice' && message.message === 'Network capture installed.') warmDocument.current = run;
-          const request = captureRequest.current;
-          if (request && (request.warm ? message.captureId === request.id : message.captureId === undefined)) {
-            if (request.warm && message.type === 'session' && message.state === 'unavailable') {
-              remount();
-              return;
-            }
-            detector.capture(e.nativeEvent.data, origin, request.id);
-          }
-        } catch { /* Ignore malformed capture messages. */ }
-        const event = parseBrowserEvent(e.nativeEvent.data);
-        if (event?.type === 'signedIn') useSpotifySessionStore.getState().setSignedIn(event.signedIn);
-        if (event?.type === 'ready') {
-          web.current?.injectJavaScript(makeBrowserCommandScript({ type: 'setMonitoring', enabled: false }));
-        }
-        if (event?.type === 'error') setStatus(event.message);
-      }}
-      onError={() => setStatus('Spotify could not load. Open Spotify and reconnect.')}
-      onContentProcessDidTerminate={() => { if (run === browserRun.current) remount(); }}
-      startInLoadingState renderLoading={() => <ActivityIndicator color="#8FF0C4" />}
-      style={styles.web} />
-  </View>;
+  return null;
 });
-const styles = StyleSheet.create({
-  root: { ...StyleSheet.absoluteFill, backgroundColor: '#0A0B11', zIndex: 40 },
-  hidden: Platform.OS === 'android' ? { opacity: 0.01, elevation: 0, zIndex: -1 } : { transform: [{ translateX: -10000 }] },
-  header: { padding: 14, backgroundColor: '#0A0B11' },
-  title: { color: '#FFF', fontSize: 18, fontWeight: '600' }, status: { color: '#AAB5BB', marginVertical: 8 },
-  buttons: { flexDirection: 'row', justifyContent: 'space-between' }, web: { flex: 1 },
-});
-
-// Static native props retain their identity across renders.
-const _stableEdges1 = ['top'] as const;
-const LOGOUT_SOURCE = { uri: 'https://accounts.spotify.com/logout' };
-const PLAYER_SOURCE = { uri: PLAYER_URL };

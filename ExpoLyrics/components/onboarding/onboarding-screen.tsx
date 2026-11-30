@@ -42,7 +42,7 @@ import {
   isValidBridgeKey,
   parseBridgeWebSocketUrl,
 } from "@/lib/network";
-import { useSpotifySessionStore } from "@/store/spotify-session-store";
+import { cancelSpotifyLogin, useSpotifySessionStore } from "@/store/spotify-session-store";
 import { usePlaybackStore } from "@/store/playback-store";
 import { saveBridgeSettings, type BridgeSettings } from "@/lib/bridge-settings";
 import { saveMobileLyricsSettings } from "@/lib/mobile-lyrics-settings";
@@ -293,8 +293,11 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const setPlaybackModeStore = usePlaybackStore((s) => s.setPlaybackMode);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
+  const closeSpotifyLogin = useCallback(() => {
+    if (cancelSpotifyLogin()) setLoginOpen(false);
+  }, []);
   const completeSpotifySignIn = useCallback(() => {
-    if (spotifyLoginCompletedRef.current) return;
+    if (useSpotifySessionStore.getState().loginCommitting || spotifyLoginCompletedRef.current) return;
     spotifyLoginCompletedRef.current = true;
     setSpotifySignedIn(true);
     setLoginOpen(false);
@@ -400,6 +403,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const setupSaving = useRef(false);
   useEffect(() => () => { setupGeneration.current++; }, []);
   const selectPlaybackMode = useCallback((mode: "unset" | "desktop" | "phone") => {
+    if (!cancelSpotifyLogin()) return;
     setupGeneration.current++;
     setupSaving.current = false;
     closeScanner();
@@ -725,7 +729,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
         {/* Spotify sign-in — cookies are shared with the background player */}
         <SpotifyLoginModal
           visible={loginOpen}
-          onClose={() => setLoginOpen(false)}
+          onClose={closeSpotifyLogin}
           onMessage={({ nativeEvent }) => {
             if (!isTrustedSpotifyWebViewMessageUrl(nativeEvent.url || ""))
               return;

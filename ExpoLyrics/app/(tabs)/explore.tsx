@@ -2,7 +2,7 @@ import Ionicons from '@react-native-vector-icons/ionicons';
 import { Image } from 'expo-image';
 import { BlurView } from 'expo-blur';
 import { PromotionalBackdrop } from '@/components/ui/promotional-backdrop';
-import { useSpotifySessionStore } from '@/store/spotify-session-store';
+import { cancelSpotifyLogin, useSpotifySessionStore } from '@/store/spotify-session-store';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -201,6 +201,7 @@ export default function BridgeSettingsScreen() {
   const [scanError, setScanError] = useState('');
   const [bridgeSaveError, setBridgeSaveError] = useState('');
   const [loginOpen, setLoginOpen] = useState(false);
+  const spotifyLogoutFailed = useSpotifySessionStore(s => s.cleanupFailed);
   const spotifySignedIn = useSpotifySessionStore((s) => s.signedIn);
   const setSpotifySignedIn = useSpotifySessionStore((s) => s.setSignedIn);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -392,16 +393,20 @@ export default function BridgeSettingsScreen() {
   useEffect(() => {
     if (!action) return;
     router.setParams({ action: undefined });
-    if (action === 'login' && !useSpotifySessionStore.getState().signedIn) { useSpotifySessionStore.getState().setLoggedOut(false); setLoginOpen(true); }
+    if (action === 'login' && !useSpotifySessionStore.getState().signedIn) setLoginOpen(true);
     if (action === 'desktop') void selectPlaybackMode('desktop');
     if (action === 'scan') void openScanner();
   }, [action, openScanner, router, selectPlaybackMode]);
 
+  const closeSpotifyLogin = useCallback(() => {
+    if (cancelSpotifyLogin()) setLoginOpen(false);
+  }, []);
   useEffect(() => {
-    if (spotifySignedIn) setLoginOpen(false);
-  }, [spotifySignedIn]);
+    if (spotifySignedIn) closeSpotifyLogin();
+  }, [closeSpotifyLogin, spotifySignedIn]);
 
   const completeSpotifySignIn = useCallback(() => {
+    if (useSpotifySessionStore.getState().loginCommitting) return;
     setSpotifySignedIn(true);
     setLoginOpen(false);
     requestReloadSpotifyBrowser();
@@ -598,10 +603,8 @@ export default function BridgeSettingsScreen() {
                       useSpotifySessionStore.getState().setLoggedOut(true);
                       requestLogoutSpotifyBrowser();
                       setSpotifyTokenInput('');
-                      void saveMobileLyricsSettings({ spotifyWebToken: '', spotifyWebTokenExpiresAt: 0 });
                       usePlaybackStore.setState({ currentTrack: null, lyrics: [], isPlaying: false });
                     } else {
-                      useSpotifySessionStore.getState().setLoggedOut(false);
                       setLoginOpen(true);
                     }
                   }}>
@@ -611,6 +614,11 @@ export default function BridgeSettingsScreen() {
                   </Text>
                 </Pressable>
                 </View>
+                {spotifyLogoutFailed && (
+                  <Text accessibilityLiveRegion="polite" style={styles.fieldLabel}>
+                    Spotify credentials could not be cleared. Retry from Sign in with Spotify.
+                  </Text>
+                )}
                 <View style={styles.sectionToggle}>
                   <Text style={styles.fieldLabel}>Spotify connection status bar</Text>
                   <Switch
@@ -824,7 +832,7 @@ export default function BridgeSettingsScreen() {
 
       <SpotifyLoginModal
         visible={loginOpen}
-        onClose={() => setLoginOpen(false)}
+        onClose={closeSpotifyLogin}
         onMessage={({ nativeEvent }) => {
           if (!isTrustedSpotifyWebViewMessageUrl(nativeEvent.url || '')) return;
           const event = parseBrowserEvent(nativeEvent.data);
