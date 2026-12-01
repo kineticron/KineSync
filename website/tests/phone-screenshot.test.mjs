@@ -63,7 +63,7 @@ test('the landing page distributes four native phone captures across the relevan
   }
 })
 
-test('the export has no emulator captures or retired renderer web views', () => {
+test('the export has no emulator captures or retired renderer web views', async () => {
   assert.doesNotMatch(
     html,
     /BlueStacks|previews\/(?:player\.webp|artwork\.webp|(?:spicy|amll)\.html)|renderer-demo|<iframe\b|(?:id|href)="#?(?:experience|screenshots)"/i
@@ -79,4 +79,11 @@ test('the export has no emulator captures or retired renderer web views', () => 
   ]) {
     assert.equal(existsSync(resolve(output, 'previews', asset)), false, asset)
   }
+
+  const generator = readFileSync('scripts/social-card.mjs', 'utf8')
+  assert.match(generator, /sharp\('public\/previews\/screenshot-amll\.webp'\)/)
+  const card = readFileSync(resolve(output, 'social-card.png'))
+  assert.deepEqual(card, readFileSync('public/social-card.png'))
+  const { format, width, height } = await sharp(card).metadata()
+  assert.deepEqual([format, width, height], ['png', 1200, 630])
 })

@@ -68,7 +68,7 @@ const device = Buffer.from(
 const mask = Buffer.from(
   `<svg xmlns="http://www.w3.org/2000/svg" width="${screenWidth}" height="${screenHeight}"><polygon points="${glass}" fill="#fff"/></svg>`
 )
-const player = await sharp('public/previews/screenshot-spicy.webp')
+const player = await sharp('public/previews/screenshot-amll.webp')
   .resize(screenWidth, screenHeight)
   .composite([{ input: mask, blend: 'dest-in' }])
   .png()
