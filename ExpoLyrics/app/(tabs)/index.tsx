@@ -14,6 +14,7 @@ import { useFocusEffect, useRouter } from "expo-router";
 import * as Sharing from "expo-sharing";
 import Ionicons from "@react-native-vector-icons/ionicons";
 import {
+  cloneElement,
   memo,
   useCallback,
   useEffect,
@@ -121,6 +122,8 @@ const CONTROLS_EASE = ReanimatedEasing.bezier(0.16, 1, 0.3, 1);
 const CONTROLS_IDLE_TIMEOUT_MS = 2500;
 const PLAYER_MODE_TRANSITION_MS = 420;
 const PLAYER_MODE_EASE = ReanimatedEasing.out(ReanimatedEasing.cubic);
+const PORTRAIT_LYRICS_ENTRANCE = FadeInUp.duration(PLAYER_MODE_TRANSITION_MS).easing(PLAYER_MODE_EASE);
+const PORTRAIT_LYRICS_EXIT = FadeOut.duration(300).easing(PLAYER_MODE_EASE);
 const TOP_BAR_ARTWORK_LEFT = 24;
 const TOP_BAR_ARTWORK_RADIUS = 11;
 const FULLSCREEN_ARTWORK_WIDTH_RATIO = 0.94;
@@ -1254,7 +1257,7 @@ export default function HomeScreen() {
     pageY >= screenOriginY.current + screenHeight * 0.6,
   [controlsTarget, screenHeight]);
 
-  const lyricsRenderer = showLyricsRenderer ? (
+  const rustLyricsView = (
     <RustLyricsView
       active={isScreenFocused && (isLandscape || !fullscreenAlbumMode) && (!tour.active || tour.foreground)}
       demoLyrics={tour.active ? DEMO_LYRICS : undefined}
@@ -1275,6 +1278,10 @@ export default function HomeScreen() {
       demoStyle={lyricsStyle}
       demoInteractive
     />
+  );
+  const lyricsRenderer = showLyricsRenderer ? rustLyricsView : null;
+  const listeningEmptyState = showEmptyState ? (
+    <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
   ) : null;
 
   const lyricTop = insets.top + TOP_BAR_CONTENT_HEIGHT + LYRICS_WRAP_MARGIN_TOP;
@@ -1428,6 +1435,30 @@ export default function HomeScreen() {
     };
   });
 
+  // A retained portrait Metal view can cover the new landscape surface.
+  const renderPortraitLyrics = useCallback((content: ReactNode, hasTimedNativeSurface = false) => (
+    <Reanimated.View
+      entering={PORTRAIT_LYRICS_ENTRANCE}
+      exiting={hasTimedNativeSurface ? undefined : PORTRAIT_LYRICS_EXIT}
+      style={[
+        styles.lyricsContentWrap,
+        showEmptyState && { paddingBottom: Math.max(controlsDockHeight + 12, 210) },
+      ]}
+    >
+      <Reanimated.View style={[styles.lyricsContentInner, lyricsChromeOpacityStyle]}>
+        {content}
+      </Reanimated.View>
+    </Reanimated.View>
+  ), [controlsDockHeight, lyricsChromeOpacityStyle, showEmptyState]);
+  // Keep the renderer and its animated wrapper at the same React position
+  // when the portrait slot switches between lyrics and player fallback.
+  const portraitLyrics = Platform.OS === "ios"
+    ? cloneElement(rustLyricsView, {
+      renderContainer: renderPortraitLyrics,
+      fallbackContent: showLyricsRenderer ? undefined : listeningEmptyState,
+    })
+    : renderPortraitLyrics(listeningEmptyState ?? lyricsRenderer);
+
   const fullscreenChromeOpacityStyle = useAnimatedStyle(() => ({
     opacity: interpolate(
       fullscreenAlbumProgress.value,
@@ -1567,9 +1598,7 @@ export default function HomeScreen() {
               edges={_stableEdges3}
               style={_stableStyle4}
             >
-              {showEmptyState ? (
-                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
-              ) : lyricsRenderer}
+              {listeningEmptyState ?? lyricsRenderer}
             </SafeAreaView>
           ) : null}
         </View>
@@ -1770,26 +1799,7 @@ export default function HomeScreen() {
             }
           >
           <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: Math.max(0, screenHeight - lyricTop) }}>
-          <Reanimated.View
-            entering={FadeInUp.duration(PLAYER_MODE_TRANSITION_MS).easing(
-              PLAYER_MODE_EASE,
-            )}
-            exiting={FadeOut.duration(300).easing(PLAYER_MODE_EASE)}
-            style={[
-              styles.lyricsContentWrap,
-              showEmptyState && {
-                paddingBottom: Math.max(controlsDockHeight + 12, 210),
-              },
-            ]}
-          >
-            <Reanimated.View
-              style={[styles.lyricsContentInner, lyricsChromeOpacityStyle]}
-            >
-              {showEmptyState ? (
-                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
-              ) : lyricsRenderer}
-            </Reanimated.View>
-          </Reanimated.View>
+            {portraitLyrics}
           </View>
           </MaskedView>
         </Reanimated.View>

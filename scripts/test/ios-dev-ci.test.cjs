@@ -773,6 +773,38 @@ test('Rust lyric surface keeps a full-size viewport, soft moving edge and real d
   assert.ok(!view.includes('GPU Vello+blur'));
 });
 
+test('portrait rotation releases the timed iOS Metal surface without retaining it for an exit', () => {
+  const player = fs.readFileSync(path.join(repo, 'ExpoLyrics/app/(tabs)/index.tsx'), 'utf8');
+  const view = fs.readFileSync(path.join(repo, 'ExpoLyrics/components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
+  const portrait = player.slice(player.indexOf('      {lyricsMounted && ('), player.indexOf('      {!fullscreenAlbumMode && ('));
+  assert.doesNotMatch(portrait, /\bexiting=/, 'the masked viewport ancestors cannot retain the native surface');
+  assert.match(portrait, /<MaskedView[\s\S]*?\{portraitLyrics\}/);
+  assert.match(player, /const portraitLyrics = Platform\.OS === "ios"\s*\? cloneElement\(rustLyricsView, \{\s*renderContainer: renderPortraitLyrics,\s*fallbackContent: showLyricsRenderer \? undefined : listeningEmptyState,\s*\}\)\s*: renderPortraitLyrics\(listeningEmptyState \?\? lyricsRenderer\)/,
+    'the iOS portrait renderer stays at one position through fallback transitions');
+  const wrapper = player.slice(player.indexOf('  const renderPortraitLyrics ='), player.indexOf('  const fullscreenChromeOpacityStyle'));
+  assert.match(player, /const PORTRAIT_LYRICS_ENTRANCE = FadeInUp\.duration\(PLAYER_MODE_TRANSITION_MS\)\.easing\(PLAYER_MODE_EASE\);/);
+  assert.match(player, /const PORTRAIT_LYRICS_EXIT = FadeOut\.duration\(300\)\.easing\(PLAYER_MODE_EASE\);/);
+  assert.match(wrapper, /hasTimedNativeSurface = false[\s\S]*?entering=\{PORTRAIT_LYRICS_ENTRANCE\}[\s\S]*?lyricsChromeOpacityStyle/);
+  const exitExpression = wrapper.match(/exiting=\{([^}]+)\}/)[1];
+  const getExit = new Function('hasTimedNativeSurface', 'PORTRAIT_LYRICS_EXIT', `return ${exitExpression};`);
+  const normalExit = Symbol('portrait exit');
+  assert.equal(getExit(true, normalExit), undefined);
+  assert.equal(getExit(false, normalExit), normalExit, 'fallbacks retain the same exit');
+
+  const native = view.match(/const renderNative = ([^;]+);/)[1];
+  const timed = view.match(/return renderContainer \? renderContainer\(content, ([^\n]+)\) : content;/g).at(-1)
+    .match(/renderContainer\(content, (.+)\) : content;/)[1];
+  const hasTimedMetal = new Function('payload', 'unavailable', 'failed', 'NativeView', 'lyrics', `const renderNative = ${native}; return ${timed};`);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', false, {}, [{}]), true);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', false, {}, []), false, 'native empty scene');
+  assert.equal(hasTimedMetal({ json: '' }, '', false, {}, [{}]), false, 'no packet');
+  assert.equal(hasTimedMetal({ json: '{}' }, 'unavailable', false, {}, [{}]), false);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', true, {}, [{}]), false);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', false, null, [{}]), false);
+  assert.match(view, /if \(showStaticLyrics\) \{[\s\S]*?return renderContainer \? renderContainer\(content, false\) : content;/);
+  assert.match(view, /\{renderNative \? <NativeView\b/);
+});
+
 test('generated, built and packaged app ProMotion key must be Boolean true', t => {
   const root = temp(t), plist = path.join(root, 'Info.plist');
   const validator = path.join(repo, 'scripts/ios-dev-ci/validate_ipa.py');

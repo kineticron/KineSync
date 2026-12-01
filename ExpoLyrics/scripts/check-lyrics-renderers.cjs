@@ -116,7 +116,8 @@ const homeSource = read('app/(tabs)/index.tsx');
 const settingsScreen = read('app/(tabs)/explore.tsx');
 assert.match(settingsScreen, /playbackMode === 'mobile' \? <SettingSection title="Advanced" collapsible>/);
 assert.doesNotMatch(settingsScreen, /lyricsRendererBackend|Advanced lyrics settings|>Lyrics renderer<|>Retry save</i);
-assert.equal((homeSource.match(/: lyricsRenderer\}/g) ?? []).length, 2, 'both orientations render the same Rust surface');
+assert.equal((homeSource.match(/<RustLyricsView\b/g) ?? []).length, 1, 'both orientations use one renderer definition');
+assert.match(homeSource, /\{listeningEmptyState \?\? lyricsRenderer\}\s*<\/SafeAreaView>/, 'landscape renders the shared Rust view');
 assert.doesNotMatch(homeSource, /useRustRenderer|lyricsRendererBackend|native-(amll|spicy)-lyrics-view/i);
 const home = ts.createSourceFile('index.tsx', homeSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const routingDeclarations = new Map();
@@ -127,11 +128,17 @@ function readRouting(node) {
   ts.forEachChild(node, readRouting);
 }
 readRouting(home);
-const routingBody = ['showLyricsRenderer', 'lyricsRenderer']
+const routingBody = ['showLyricsRenderer', 'rustLyricsView', 'lyricsRenderer']
   .map(name => `const ${routingDeclarations.get(name)};`).join('\n');
 const routingCode = ts.transpileModule(
   `(() => {\n${routingBody}\nreturn lyricsRenderer;\n})();`,
   { compilerOptions: { target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React, jsxFactory: 'jsx' }, fileName: 'routing.tsx' },
+).outputText;
+const portraitBody = ['listeningEmptyState', 'renderPortraitLyrics', 'portraitLyrics']
+  .map(name => `const ${routingDeclarations.get(name)};`).join('\n');
+const portraitCode = ts.transpileModule(
+  `(() => {\n${routingBody}\n${portraitBody}\nreturn portraitLyrics;\n})();`,
+  { compilerOptions: { target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React, jsxFactory: 'jsx' }, fileName: 'portrait.tsx' },
 ).outputText;
 for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spicy']) {
   const handler = () => {};
@@ -165,6 +172,36 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
   assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, 18_000, 'lyrics retain the pending seek after release');
   context.pendingCommands = {};
   assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, undefined, 'confirmation returns lyrics to the source clock');
+  if (!isLandscape && lyricsStyle === 'amll') {
+    const entrance = Symbol('entrance'), exit = Symbol('exit');
+    const portrait = {
+      ...context,
+      jsx: (type, props, ...children) => ({ type, key: props?.key ?? null, props: { ...props, children } }),
+      cloneElement: (element, props) => ({ ...element, props: { ...element.props, ...props } }),
+      useCallback: callback => callback,
+      Platform: { OS: 'ios' },
+      ListeningEmptyState: 'empty',
+      Reanimated: { View: 'animated-wrapper' },
+      PORTRAIT_LYRICS_ENTRANCE: entrance, PORTRAIT_LYRICS_EXIT: exit,
+      styles: {}, lyricsChromeOpacityStyle: {}, controlsDockHeight: 120,
+      playbackMode: 'mobile', connectionStatus: 'connected', spotifySessionStatus: null,
+    };
+    for (const [mode, hasTimedNativeSurface] of [['empty', false], ['timed', true], ['static', false], ['failed', false], ['onboarding', false], ['timed', true], ['empty', false]]) {
+      portrait.showEmptyState = mode === 'empty';
+      portrait.tour = { ...portrait.tour, onboardingVisible: mode === 'onboarding' };
+      const slot = vm.runInNewContext(portraitCode, portrait);
+      assert.equal(slot.type, portrait.RustLyricsView, `${mode} keeps the portrait renderer at the parent slot`);
+      assert.equal(slot.key, null, `${mode} does not rekey the portrait renderer`);
+      const fallback = slot.props.fallbackContent;
+      assert.equal(fallback === undefined ? undefined : fallback?.type ?? null,
+        mode === 'empty' ? 'empty' : mode === 'onboarding' ? null : undefined);
+      const wrapper = slot.props.renderContainer(fallback === undefined ? portrait.jsx(mode) : fallback, hasTimedNativeSurface);
+      assert.equal(wrapper.type, portrait.Reanimated.View, `${mode} reuses the same animated wrapper type`);
+      assert.equal(wrapper.key, null, `${mode} does not rekey the animated wrapper`);
+      assert.equal(wrapper.props.entering, entrance);
+      assert.equal(wrapper.props.exiting, hasTimedNativeSurface ? undefined : exit);
+    }
+  }
 }
 for (const style of ['amll', 'spicy']) for (const suffix of ['lyrics-view.tsx', 'lyrics-view.native.tsx', 'webview-entry.ts', 'webview-bundle.ts']) {
   assert.equal(fs.existsSync(path.resolve(root, `components/lyrics/${style}-${suffix}`)), false);

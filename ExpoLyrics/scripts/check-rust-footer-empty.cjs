@@ -98,20 +98,26 @@ const initial = { currentTrack: { id: 'fixture' }, lyrics: [], lyricsMetadata: {
 const staticLine = { lineStartTime: 0, lineEndTime: 0, syllables: [{ text: 'Plain text', startTime: 0, endTime: 0 }] };
 const partialLine = { lineStartTime: 0, lineEndTime: 4000, syllables: [{ text: 'First', startTime: 0, endTime: 4000 }] };
 let renderedState;
-const render = () => {
+const render = (props = {}) => {
   if (renderedState !== state) {
     for (const hook of hooks) hook?.unsubscribe?.();
     hooks = [];
   }
   renderedState = state;
   hookIndex = 0;
-  return nodes(mod.exports.RustLyricsView({ active: true, tapToSeekEnabled: false, onCreditsTimestampPress: position => seek.push(position) }));
+  return nodes(mod.exports.RustLyricsView({ active: true, tapToSeekEnabled: false,
+    onCreditsTimestampPress: position => seek.push(position), ...props }));
 };
+const renderPortrait = (props = {}) => render({
+  renderContainer: (content, hasTimedNativeSurface) => jsx('PortraitContainer', { hasTimedNativeSurface, children: content }),
+  ...props,
+});
 assert.equal(timing.exports.shouldHideTimedRenderer([staticLine], 'spicy-lyrics-static', undefined), true, 'zero timing hides without an untimed flag');
 assert.equal(timing.exports.shouldHideTimedRenderer([partialLine, staticLine], 'spicy-lyrics-syllable', undefined), false, 'one valid line keeps partial timing usable');
 assert.equal(timing.exports.selectTimedLyricLines([partialLine, staticLine]).length, 1, 'invalid rows are filtered from partial timing');
 state = { ...initial, lyrics: [staticLine], lyricsSource: 'spicy-lyrics-static' };
-const staticRender = render();
+const staticRender = renderPortrait();
+assert.equal(staticRender[0].props.hasTimedNativeSurface, false, 'plain lyrics keep their exit');
 const plainView = staticRender.find(n => n.type === staticView.exports.StaticLyricsView);
 assert.ok(plainView, 'static Spicy lyrics use the React Native view');
 assert.equal(plainView.props.lines, state.lyrics);
@@ -133,18 +139,35 @@ for (const debug of [false, true]) {
     { lyricsMetadata: { instrumental: true } },
   ]) {
     state = { ...initial, ...snapshot, showRustDebugOverlay: debug };
-    const view = render().find(n => n.type === 'NativeView');
+    const portrait = renderPortrait();
+    const view = portrait.find(n => n.type === 'NativeView');
     assert.ok(view, 'native content must mount with FPS overlay on or off, including zero rows');
     const packet = JSON.parse(view.props.trackJson);
     assert.ok(packet.generation > previousGeneration, 'status-only changes replace native state');
     previousGeneration = packet.generation;
     if (!state.lyrics.length) {
+      assert.equal(portrait[0].props.hasTimedNativeSurface, false, 'the empty native scene keeps its exit');
       assert.equal(packet.lines.length, 0);
       assert.equal(packet.empty.title, state.lyricsMetadata.instrumental ? 'This song is an instrumental' : 'No synced lyrics yet');
       assert.equal(packet.empty.subtitle, state.lyricsStatusMessage || `Source: ${state.lyricsSource || 'unavailable'}`);
-    } else assert.equal(packet.empty, undefined);
+    } else {
+      assert.equal(portrait[0].props.hasTimedNativeSurface, true, 'a mounted timed surface opts out before native readiness');
+      assert.equal(packet.empty, undefined);
+    }
   }
 }
+state = { ...initial, lyrics: [line] };
+const playerFallback = jsx('ListeningEmptyState', {});
+const fallback = renderPortrait({ fallbackContent: playerFallback });
+assert.equal(fallback[0].props.children, playerFallback, 'player fallback renders through the same container');
+assert.equal(fallback[0].props.hasTimedNativeSurface, false);
+assert.ok(!fallback.some(n => n.type === 'NativeView'), 'player fallback ignores retained timed packets');
+const failingSurface = renderPortrait().find(n => n.type === 'NativeView');
+failingSurface.props.onStatus({ nativeEvent: { state: 'error', generation: JSON.parse(failingSurface.props.trackJson).generation } });
+const failure = renderPortrait();
+assert.equal(failure[0].props.hasTimedNativeSurface, false, 'the error fallback keeps its exit');
+assert.ok(!failure.some(n => n.type === 'NativeView'), 'a native error removes the timed surface');
+
 async function tap(target, url) {
   state = { ...initial, lyrics: [line], lyricsMetadata: { attribution: { maker: { username: 'maker', url }, uploader: { username: 'uploader', url } } } };
   const rendered = render();

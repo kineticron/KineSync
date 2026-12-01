@@ -11,7 +11,7 @@ assert.match(staticView, /<ScrollView\b/);
 assert.match(staticView, /<Text\b/);
 assert.match(rustView, /from ['"]\.\/static-lyrics-view['"]/);
 assert.match(rustView, /showStaticLyrics\s*=\s*useMemo\(\(\)\s*=>\s*untimed\s*&&\s*rawLyrics\.some\(getStaticLineText\)/);
-assert.match(rustView, /if \(showStaticLyrics\) \{\s*const staticLyrics = <StaticLyricsView\b[\s\S]*?return debugOverlay \? <View style=\{styles\.root\}>\{staticLyrics\}\{debugOverlay\}<\/View> : staticLyrics;/,
+assert.match(rustView, /if \(showStaticLyrics\) \{\s*const staticLyrics = <StaticLyricsView\b[\s\S]*?const content = debugOverlay \? <View style=\{styles\.root\}>\{staticLyrics\}\{debugOverlay\}<\/View> : staticLyrics;\s*return renderContainer \? renderContainer\(content, false\) : content;/,
   'static lyrics remain directly rendered when the debug overlay is off');
 assert.match(rustView, /const rotationOnly = showStaticLyrics \|\| !!unavailable;\s*const debugOverlay = __DEV__ && showRustDebugOverlay && \(!rotationOnly \|\| rotationTrace\)/,
   'rotation controls can mount over static lyrics or an unavailable renderer');

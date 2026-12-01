@@ -338,7 +338,9 @@ assert.match(source, /collapsable=\{false\}\s+style=\{\[styles.lyricsWrap, lyric
 assert.match(source, /position: 'absolute', left: 0, right: 0, top: 0, height: Math.max\(0, screenHeight - lyricTop\)/);
 const portraitMask = source.match(/<MaskedView\b[^<>]*\bandroidRenderingMode="hardware"\s+maskElement=[\s\S]*?<\/MaskedView>/)?.[0];
 assert.ok(portraitMask, 'the portrait lyrics mask uses hardware composition');
-assert.match(portraitMask, /style=\{\[styles\.lyricsContentInner, lyricsChromeOpacityStyle\]\}\s*>[\s\S]*?: lyricsRenderer\}/, 'the hardware mask contains the selected lyrics view');
+assert.match(portraitMask, /\{portraitLyrics\}/, 'the hardware mask owns one stable portrait content slot');
+assert.match(source, /const renderPortraitLyrics = useCallback\([\s\S]*?style=\{\[styles\.lyricsContentInner, lyricsChromeOpacityStyle\]\}\s*>\s*\{content\}/,
+  'the portrait wrapper applies chrome opacity to the selected content');
 assert.doesNotMatch(source, /\bandroidRenderingMode\s*=\s*\{?\s*["']software["']/, 'the player never requests software mask composition');
 assert.ok(!source.includes('foregroundClipStyle'));
 assert.doesNotMatch(callback('lyricsEdgeMaskSolidStyle'), /translate|scale/);

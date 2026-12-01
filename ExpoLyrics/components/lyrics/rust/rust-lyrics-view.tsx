@@ -96,7 +96,7 @@ type PacketRevision = {
 };
 
 export const RustLyricsView = memo(function RustLyricsView({ active, previewPositionMs, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
-  demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText }: {
+  demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
   active: boolean; previewPositionMs?: number | null; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
   demoInteractive?: boolean;
@@ -106,13 +106,17 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
   onLinePress?: (line: LyricLine) => void; onLineLongPress?: (line: LyricLine) => void;
   onCreditsTimestampPress?: (position: number) => void;
   onAutoFollowChange?: (enabled: boolean) => void; onUserInteraction?: () => void;
+  renderContainer?: (content: React.ReactElement | null, hasTimedNativeSurface: boolean) => React.ReactElement;
+  fallbackContent?: React.ReactElement | null;
 }) {
   const isDemo = demoLyrics !== undefined;
+  const showingFallback = fallbackContent !== undefined;
+  const useFallbackPlayback = isDemo || showingFallback;
   const interactive = !isDemo || demoInteractive;
-  const rawLyrics = usePlaybackValue(isDemo, demoLyrics ?? NO_DEMO_LYRICS, state => state.lyrics);
+  const rawLyrics = usePlaybackValue(useFallbackPlayback, showingFallback ? NO_DEMO_LYRICS : demoLyrics ?? NO_DEMO_LYRICS, state => state.lyrics);
   const arrival = __DEV__ ? arrivalHandle(rawLyrics) : undefined;
-  const metadata = usePlaybackValue<PlaybackState['lyricsMetadata'] | null>(isDemo, null, state => state.lyricsMetadata);
-  const lyricsSource = usePlaybackValue(isDemo, '', state => state.lyricsSource);
+  const metadata = usePlaybackValue<PlaybackState['lyricsMetadata'] | null>(useFallbackPlayback, null, state => state.lyricsMetadata);
+  const lyricsSource = usePlaybackValue(useFallbackPlayback, '', state => state.lyricsSource);
   // Plain lyrics use the raw store rows, including older provider results
   // that lack the untimed flag.
   const timedLyrics = useMemo(() => selectTimedLyricLines(rawLyrics), [rawLyrics]);
@@ -133,19 +137,19 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     if (!songwriters.length && !hasAttribution) return null;
     return { ...(songwriters.length ? { songwriters } : {}), ...(hasAttribution ? { attribution } : {}) };
   }, [metadata]);
-  const lyricsStatusMessage = usePlaybackValue(isDemo, '', state => state.lyricsStatusMessage);
+  const lyricsStatusMessage = usePlaybackValue(useFallbackPlayback, '', state => state.lyricsStatusMessage);
   const empty = useMemo(() => lyrics.length ? null : {
     title: untimed ? 'Plain lyrics available' : metadata?.instrumental ? 'This song is an instrumental' : 'No synced lyrics yet',
     subtitle: untimed ? 'Timed lyrics are unavailable for this recording.' : lyricsStatusMessage || `Source: ${lyricsSource || 'unavailable'}`,
   }, [lyrics.length, metadata?.instrumental, lyricsStatusMessage, lyricsSource, untimed]);
-  const showRustDebugOverlay = usePlaybackValue(isDemo, false, state => __DEV__ && state.showRustDebugOverlay);
-  const trackIdentity = useMemo(() => isDemo ? demoObserver : createRustRenderIdentity(
+  const showRustDebugOverlay = usePlaybackValue(useFallbackPlayback, false, state => __DEV__ && state.showRustDebugOverlay);
+  const trackIdentity = useMemo(() => useFallbackPlayback ? demoObserver : createRustRenderIdentity(
     () => usePlaybackStore.getState().currentTrack?.id ?? '', usePlaybackStore.subscribe, generation,
-  ), [isDemo]);
+  ), [useFallbackPlayback]);
   const { id: trackId, epoch: renderKey } = useSyncExternalStore(trackIdentity.subscribe, trackIdentity.getSnapshot, trackIdentity.getSnapshot);
   const [reducedMotion, setReducedMotion] = useState(true);
   useEffect(() => {
-    if (!contentTransitionSupported) return;
+    if (showingFallback || !contentTransitionSupported) return;
     let current = true;
     let receivedChange = false;
     const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', value => {
@@ -156,21 +160,21 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
       if (current && !receivedChange) setReducedMotion(value);
     }).catch(() => {});
     return () => { current = false; subscription.remove(); };
-  }, []);
-  const style = usePlaybackValue(isDemo, demoStyle, state => state.lyricsStyle);
-  const showTranslation = usePlaybackValue(isDemo, showTranslatedText ?? true, state => state.showTranslatedText);
+  }, [showingFallback]);
+  const style = usePlaybackValue(useFallbackPlayback, demoStyle, state => state.lyricsStyle);
+  const showTranslation = usePlaybackValue(useFallbackPlayback, showTranslatedText ?? true, state => state.showTranslatedText);
   const window = useWindowDimensions();
   const landscape = window.width > window.height;
   const fontScale = (isDemo ? demoFontScale : undefined) ?? (landscape ? LANDSCAPE_FONT_SCALE : 1);
   const prepared = useMemo(() => {
     const started = performance.now();
-    if (showStaticLyrics) return { body: null, key: '', error: '', started };
+    if (showingFallback || showStaticLyrics) return { body: null, key: '', error: '', started };
     try {
       const body = prepareRustTrackBody(trackId, lyrics, style === 'amll' ? 'amll' : 'spicy', fontScale, landscape, showTranslation, credits, empty);
       return { body, key: rustTrackContentKey(body), error: '', started };
     }
     catch (error) { return { body: null, key: '', error: String(error), started }; }
-  }, [lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty, showStaticLyrics]);
+  }, [lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty, showingFallback, showStaticLyrics]);
   const [previousRevision, setRevision] = useState<PacketRevision | null>(null);
   const contentKey = prepared.error || prepared.key;
   let packetRevision = previousRevision;
@@ -324,7 +328,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
       latest.current.onAutoFollowChange?.(true);
     } : undefined);
   }, [gesture, gestureGeneration, isDemo, renderKey, revision.epoch, setFollow, surfaceEpoch, trackIdentity]);
-  useLayoutEffect(() => endGesture, [endGesture, showStaticLyrics]);
+  useLayoutEffect(() => endGesture, [endGesture, showingFallback, showStaticLyrics]);
   useEffect(() => {
     if (!api || !native.current) return;
     const recreated = followSurface.current !== surfaceEpoch;
@@ -379,13 +383,13 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     });
   }, [commandFailed, demoDurationMs, demoPlayback, demoPlaying, isDemo, payload.error, previewPositionMs, rate, renderKey, revision.epoch, revision.generation, surfaceEpoch, trackId, trackIdentity]);
   useEffect(() => {
-    if (showStaticLyrics) return;
+    if (showingFallback || showStaticLyrics) return;
     sendAnchor();
     if (isDemo) return;
     const unsubscribe = usePlaybackStore.subscribe((state, previous) => { if (anchorChanged(state, previous)) sendAnchor(); });
     const appState = AppState.addEventListener('change', state => { if (state === 'active') sendAnchor(); });
     return () => { unsubscribe(); appState.remove(); };
-  }, [active, isDemo, sendAnchor, showStaticLyrics]);
+  }, [active, isDemo, sendAnchor, showingFallback, showStaticLyrics]);
   const onStatus = useCallback(({ nativeEvent }: { nativeEvent: NativeStatus }) => {
     if (!mounted.current || identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch || nativeEvent.generation !== revision.generation) return;
     if (!isDemo && trackIdentity.getSnapshot().epoch !== renderKey) return;
@@ -477,8 +481,8 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     setFailed(false);
   }, [revision.generation]);
   useEffect(() => {
-    if (__DEV__ && !showStaticLyrics && !isDemo && (unavailable || failed)) console.error('Rust lyrics renderer:', unavailable || status);
-  }, [isDemo, unavailable, failed, status, showStaticLyrics]);
+    if (__DEV__ && !showingFallback && !showStaticLyrics && !isDemo && (unavailable || failed)) console.error('Rust lyrics renderer:', unavailable || status);
+  }, [isDemo, unavailable, failed, status, showingFallback, showStaticLyrics]);
   const nativeGestureReady = active && interactive && rustLyricsAvailable && !!payload.json &&
     !unavailable && !failed && readySurface?.generation === revision.generation &&
     readySurface.surfaceEpoch === surfaceEpoch;
@@ -513,26 +517,32 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
       visualRate={rate} onCapture={setCapture} onExport={exportFrameTrace} onHide={hideTracePanel}
       onRecreate={recreateSurface} onVisualRate={cycleVisualRate} rotationTrace={rotationTrace} rotationOnly={rotationOnly} />
     : null;
+  if (showingFallback) {
+    return renderContainer ? renderContainer(fallbackContent, false) : fallbackContent;
+  }
   if (showStaticLyrics) {
     const staticLyrics = <StaticLyricsView key={trackId} lines={rawLyrics} fontScale={fontScale} landscape={landscape}
       showTranslation={showTranslation} credits={credits} interactive={interactive}
       shouldRevealTap={shouldRevealTap} onUserInteraction={onUserInteraction} />;
-    return debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
+    const content = debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
+    return renderContainer ? renderContainer(content, false) : content;
   }
-  return <View style={styles.root}>
+  const renderNative = payload.json && !unavailable && !failed && NativeView;
+  const content = <View style={styles.root}>
     <View style={styles.gestureWrap} pointerEvents={interactive ? undefined : 'none'} {...(nativeGestureReady ? panResponder.panHandlers : {})}>
       {(unavailable || failed) ? <Text style={styles.rendererError}>
         {isDemo && !demoInteractive ? 'Lyrics preview unavailable.' : 'Lyrics renderer unavailable.'}
         {' Choose Skia in Settings → Advanced → Lyrics renderer.'}
         {__DEV__ && visibleError ? ` ${visibleError}` : null}
       </Text> : null}
-      {payload.json && !unavailable && !failed && NativeView ? <NativeView key={surfaceEpoch} ref={native}
+      {renderNative ? <NativeView key={surfaceEpoch} ref={native}
         style={styles.canvas} trackJson={payload.json} active={active} onStatus={onStatus}
         {...(frameTraceSupported ? { traceSession, tracePanelVisible: showRustDebugOverlay, onFrameTrace, onFrameTraceReset } : {})}
         onMetrics={__DEV__ && showRustDebugOverlay && Platform.OS === 'android' ? onMetrics : undefined} /> : null}
     </View>
     {debugOverlay}
   </View>;
+  return renderContainer ? renderContainer(content, !!renderNative && lyrics.length > 0) : content;
 });
 const styles = StyleSheet.create({
   root: { flex: 1, minHeight: 0, overflow: 'hidden' }, gestureWrap: { flex: 1, minHeight: 0 }, canvas: { flex: 1, minHeight: 0 },
