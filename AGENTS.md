@@ -1,5 +1,16 @@
 KineSync agent guide
 
+## Development precedence
+
+When these instructions conflict with general workflow guidance below, follow this block first.
+
+- Work in development only. Change only the exact files authorized for the task.
+- Never make changes on or push to `main`. Never create, move, or push tags. Never create or publish releases.
+- Obtain independent review before pushing. A local check does not replace independent review.
+- Report findings and the exact file plan before starting a build. Build only when authorized.
+- Never redeem banked resets.
+- Lyric content changes must crossfade without a blank flash or a scroll teleport.
+
 Read only the files needed for the task. Use this map and targeted searches instead of rescanning the repository. Check git status before editing and preserve unrelated work.
 
 ExpoLyrics/ is the Expo React Native app, with routes in app/, renderers in components/lyrics/, shared logic in lib/, and regression checks in scripts/.
