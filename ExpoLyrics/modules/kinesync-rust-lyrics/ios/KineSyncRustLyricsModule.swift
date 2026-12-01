@@ -162,7 +162,7 @@ private final class RotationTrace: @unchecked Sendable {
   }
 
   enum Operation: String, Hashable, Sendable {
-    case input, create, resize, track, anchor, draw, destroy
+    case input, create, resize, track, anchor, draw, destroy, traceSummary
   }
 
   struct Job: Hashable, Sendable {
@@ -741,11 +741,18 @@ private final class RustOwner: @unchecked Sendable {
 
   func copyFrameTrace(capture: TraceCapture, cutoff: Double, segment: UInt64, summaryRevision: UInt64?,
                       completion: @escaping @MainActor (String?) -> Void) {
+    let summaryJob = summaryRevision.map { revision in
+      rotationJob(.traceSummary, RotationTrace.shared.makeID(), revision: revision)
+    }
+    if let summaryJob {
+      RotationTrace.shared.phase("queued", job: summaryJob, sampled: true)
+    }
     queue.async {
       let now = CACurrentMediaTime() * 1000
       var json: String?
       if self.canCopyTrace(summaryRevision), self.handle != 0,
          self.traceCapture?.token == capture.token, self.currentGeneration == capture.generation, !self.failed {
+        if let summaryJob { self.workerPhase("start", summaryJob, sampled: true) }
         let export = summaryRevision == nil
         let capacity = export ? 512 * 1024 : 8192
         var bytes = Data(count: capacity)
@@ -757,6 +764,11 @@ private final class RustOwner: @unchecked Sendable {
           bytes.count = Int(count)
           json = String(data: bytes, encoding: .utf8)
         }
+        if let summaryJob {
+          self.workerPhase("end", summaryJob, sampled: true, terminal: true) { ["copied": json != nil] }
+        }
+      } else if let summaryJob {
+        self.workerPhase("skipped", summaryJob, sampled: true, terminal: true)
       }
       let result = json
       DispatchQueue.main.async { completion(result) }
@@ -1244,6 +1256,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
 
   func setTracePanelVisible(_ visible: Bool) {
     tracePanelVisible = visible
+    rotationEvent("tracePanelVisibility")
     syncTraceTimer()
   }
 
@@ -1258,12 +1271,14 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         frameTrace = CallbackTrace(capture: capture)
         owner.setFrameTrace(capture)
         emitTraceReset(capture, token: capture.token, active: true)
+        rotationEvent("frameTraceStarted")
       }
     } else if let previous = frameTrace {
       frameTrace = nil
       owner?.setFrameTrace(nil)
       CallbackTrace.nextToken &+= 1
       emitTraceReset(previous.capture, token: CallbackTrace.nextToken, active: false)
+      rotationEvent("frameTraceStopped")
     }
     syncTraceTimer()
   }
@@ -1283,11 +1298,13 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       timer.tolerance = 0.05
       RunLoop.main.add(timer, forMode: .common)
       traceTimer = timer
+      rotationEvent("traceSummaryTimerArmed")
     } else if traceTimer != nil {
       traceTimer?.invalidate()
       traceTimer = nil
       traceSummaryRevision &+= 1
       owner?.setTraceSummaryRevision(nil)
+      rotationEvent("traceSummaryTimerCanceled")
     }
   }
 
@@ -1554,7 +1571,8 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       "failed": failed, "dirty": dirty, "animating": animating, "busy": busy,
       "link": link != nil, "linkPaused": link?.isPaused ?? false,
       "cuePending": cueWork != nil, "hasCue": nextCueNativeMs.isFinite && nextCueNativeMs >= 0,
-      "retryPending": retryWork != nil, "retryCount": retryCount, "retryBlocked": retryBlocked
+      "retryPending": retryWork != nil, "retryCount": retryCount, "retryBlocked": retryBlocked,
+      "tracePanelVisible": tracePanelVisible, "frameTraceActive": frameTrace != nil, "traceSummaryTimer": traceTimer != nil
     ]
   }
 

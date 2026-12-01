@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AccessibilityInfo, AppState, DevSettings, Linking, PanResponder, Platform, StyleSheet, Text, View, useWindowDimensions, type ViewProps } from 'react-native';
+import { AccessibilityInfo, Alert, AppState, DevSettings, Linking, PanResponder, Platform, Share, StyleSheet, Text, View, useWindowDimensions, type ViewProps } from 'react-native';
 import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modules-core';
 import { usePlaybackStore, type LyricsStyle } from '@/store/playback-store';
 import { anchorChanged, createRustRenderIdentity, encodeRustTrack, nextVisualAnchor, rustTrackContentKey, type VisualAnchor } from '@/lib/rust-lyrics-protocol';
@@ -67,6 +67,38 @@ const rotationTrace = __DEV__ && Platform.OS === 'ios' && api?.startRotationTrac
   : undefined;
 if (frameTraceSupported || rotationTrace) {
   DevSettings.addMenuItem('Show Rust debug overlay', () => usePlaybackStore.getState().setShowRustDebugOverlay(true));
+}
+if (rotationTrace) {
+  void import('expo-dev-client').then(({ registerDevMenuItems }) => registerDevMenuItems([
+    {
+      name: 'Capture Rust rotation',
+      shouldCollapse: true,
+      callback: () => {
+        try {
+          rotationTrace.start();
+        } catch {
+          Alert.alert('Could not start rotation capture');
+        }
+      },
+    },
+    {
+      name: 'Share Rust rotation log',
+      // Keep the presenting window in place while iOS shows its share sheet.
+      shouldCollapse: false,
+      callback: async () => {
+        try {
+          const message = await rotationTrace.exportCapture();
+          if (!message) {
+            Alert.alert('No rotation capture', 'Select Capture Rust rotation in the developer menu first.');
+            return;
+          }
+          await Share.share({ message });
+        } catch {
+          Alert.alert('Could not share the rotation log');
+        }
+      },
+    },
+  ])).catch(() => console.warn('Could not register rotation capture in the developer menu.'));
 }
 export const rustLyricsAvailable = NativeView !== null;
 let nextGeneration = 0;

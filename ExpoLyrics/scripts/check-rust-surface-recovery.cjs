@@ -104,6 +104,20 @@ assert.match(view, /phase\("queued", job: job[\s\S]*?owner\.draw\(/);
 assert.match(swift, /workerPhase\("start", job, sampled: true\)[\s\S]*?workerPhase\("completionQueued", job/);
 assert.match(view, /reason = "staleSession"[\s\S]*?reason = "staleRevision"[\s\S]*?reason = "staleGeneration"[\s\S]*?phase\("callback", job: job/);
 
+const rustView = fs.readFileSync(path.join(__dirname, '../components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
+const menu = rustView.slice(rustView.indexOf('if (rotationTrace) {'), rustView.indexOf('export const rustLyricsAvailable'));
+assert.match(menu, /if \(rotationTrace\) \{\s*void import\('expo-dev-client'\)\.then\(\(\{ registerDevMenuItems \}\)/);
+assert.match(menu, /name: 'Capture Rust rotation',\s*shouldCollapse: true,\s*callback: \(\) => \{\s*try \{\s*rotationTrace\.start\(\);\s*\} catch \{\s*Alert\.alert\('Could not start rotation capture'\);\s*\}/);
+assert.match(menu, /name: 'Share Rust rotation log',[\s\S]*?shouldCollapse: false,[\s\S]*?await rotationTrace\.exportCapture\(\);[\s\S]*?await Share\.share\(\{ message \}\)/,
+  'snapshot the freeze before presenting Share and keep the presenting window open');
+assert.doesNotMatch(menu, /frameTraceSupported|setTraceRun|setShowRustDebugOverlay|native\.current|readySurface|recreateSurface/);
+const panel = view.slice(view.indexOf('  func setTracePanelVisible('), view.indexOf('  private func recordTrace('));
+assert.match(panel, /if tracePanelVisible, frameTrace != nil, let owner/);
+assert.doesNotMatch(panel, /markDirty\(|lifecycle\(|\.draw\(|refresh\(/);
+const summary = swift.slice(swift.indexOf('  func copyFrameTrace('), swift.indexOf('  func draw('));
+assert.match(summary, /summaryRevision\.map[\s\S]*?phase\("queued", job: summaryJob[\s\S]*?queue\.async[\s\S]*?workerPhase\("start", summaryJob[\s\S]*?kr_frame_trace_copy_json[\s\S]*?workerPhase\("end", summaryJob/);
+assert.doesNotMatch(summary, /kr_render|kr_frame_trace_render|kr_resize/);
+
 const androidDir = '../modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics';
 const android = fs.readFileSync(path.join(__dirname, androidDir, 'KineSyncRustLyricsView.kt'), 'utf8');
 const androidOwner = fs.readFileSync(path.join(__dirname, androidDir, 'RustOwner.kt'), 'utf8');
