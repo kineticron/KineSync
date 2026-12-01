@@ -352,14 +352,23 @@ fn credits_switch_cached_resize_uses_current_manual_anchor_not_cached_ownership(
 }
 
 #[test]
-fn credits_switch_rejects_unrelated_rows_and_handles_empty_layouts() {
+fn credits_switch_maps_changed_row_sets_by_lyric_or_time() {
     let time = 51_600.0;
     let mut old = track(Style::Spicy, 390, 640, 1.0);
     old.prepare(time).unwrap();
     for revision in ["count", "order", "text", "empty"] {
         let mut scroll = FollowScroll::default();
         scroll.configure(Style::Spicy, 1.0, old.lines().len());
-        scroll.sample(&old.scroll_command(time, 0.0), 0.0, true);
+        let old_row = if revision == "count" {
+            old.lines().len() - 1
+        } else {
+            0
+        };
+        scroll.restore_manual(
+            old.row_top(old_row),
+            old.max_scroll(),
+            f64::from(old.height),
+        );
         let template = track(Style::Amll, 390, 640, 1.0);
         let mut lines = template.lines().to_vec();
         match revision {
@@ -397,12 +406,68 @@ fn credits_switch_rejects_unrelated_rows_and_handles_empty_layouts() {
             time,
         )
         .unwrap();
+        let expected = match revision {
+            "count" => next.row_top(next.lines().len() - 1),
+            "order" => next.row_top(1),
+            "text" => next.row_top(0),
+            "empty" => next.scroll_target(time),
+            _ => unreachable!(),
+        };
         assert_eq!(
             scroll.position(),
-            0.0,
-            "{revision} must not reuse an old row index"
+            expected,
+            "{revision} must keep the corresponding viewport"
         );
-        let command = next.scroll_command(time, 0.0);
-        assert_eq!(scroll.sample(&command, 35_000.0, false), 0.0);
+        let command = next.scroll_command(time, expected);
+        assert_eq!(scroll.sample(&command, 35_000.0, false), expected);
     }
+}
+
+#[test]
+fn manual_viewport_can_be_recovered_after_empty_without_a_retained_layout() {
+    let (saved, fraction) = {
+        let mut old = track(Style::Spicy, 390, 640, 1.0);
+        old.prepare(0.0).unwrap();
+        old.prepare_viewport(0.0).unwrap();
+        let fraction = 0.25;
+        let offset = old.row_top(2) + fraction * (old.row_top(3) - old.row_top(2));
+        (old.save_manual_anchor(offset), fraction)
+    };
+    let mut next = track(Style::Amll, 390, 640, 1.0);
+    let time = 51_600.0;
+    let offset = next.restore_manual_anchor(Some(&saved), time).unwrap();
+    let mapped = next.row_top(2) + fraction * (next.row_top(3) - next.row_top(2));
+    assert!((offset - mapped).abs() < 1e-8);
+    let fallback = next.restore_manual_anchor(None, time).unwrap();
+    assert_eq!(fallback, next.scroll_target(time));
+    assert_ne!(offset, fallback);
+}
+
+#[test]
+fn rewritten_row_restores_the_saved_manual_time_before_considering_playback() {
+    let mut old = track(Style::Spicy, 390, 640, 1.0);
+    old.prepare(0.0).unwrap();
+    old.prepare_viewport(0.0).unwrap();
+    let mut lines = old.lines().to_vec();
+    lines[2].text = String::from("Rewritten provider row");
+    let mut fonts = Fonts::default();
+    fonts
+        .register(
+            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+        )
+        .unwrap();
+    let settings = crate::typography::Settings {
+        style: Style::Spicy,
+        font_scale: 1.0,
+        landscape: false,
+    };
+    let mut next =
+        TrackScene::with_fonts(lines, 390, 640, 1.0, Some(&settings), &mut fonts).unwrap();
+    let offset = old.row_top(2) + 0.25 * (old.row_top(3) - old.row_top(2));
+    let saved = old.save_manual_anchor(offset);
+    let landed = next.restore_manual_anchor(Some(&saved), 51_600.0).unwrap();
+    let expected = next.row_top(2) + 0.25 * (next.row_top(3) - next.row_top(2));
+    assert!((landed - expected).abs() < 1e-8);
+    assert_ne!(landed, next.scroll_target(51_600.0));
 }

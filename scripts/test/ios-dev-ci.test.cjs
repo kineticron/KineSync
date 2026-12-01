@@ -647,7 +647,9 @@ test('native frame source contract uses display targets, one draw and asynchrono
   assert.match(swift, /min\(120, window\?\.screen.maximumFramesPerSecond \?\? 60\)/);
   assert.ok(!swift.includes('queue.sync'));
   assert.match(swift, /private static let worker = DispatchQueue/);
-  assert.match(swift, /if kr_metrics\(self\.handle, &m\) < 0 \{ self\.failure\(\); return \}\s+animating = m\.animating != 0\s+nextCue = m\.next_cue_native_ms/);
+  assert.match(swift, /if kr_metrics\(self\.handle, &m\) < 0 \{ self\.failure\(\); return \}\s+if result == 0 \{ renderedGeneration = m\.generation \}\s+animating = m\.animating != 0\s+nextCue = m\.next_cue_native_ms/,
+    'metrics failure returns before reading metrics, and only a successful present takes its generation from Rust');
+  assert.match(swift, /let generation = renderedGeneration\s+let settling = animating\s+let wakeup = nextCue\s+DispatchQueue\.main\.async \{ completion\(status, generation, settling, wakeup\) \}/);
   assert.match(swift, /queue.async \{\s*if self.handle != 0 \{ _ = kr_destroy/);
   // Execute the actual coalescing body with only Swift syntax/queue primitives
   // translated. 10,000 input bursts must occupy one pending worker task.
@@ -655,18 +657,26 @@ test('native frame source contract uses display targets, one draw and asynchrono
     .replace(/\n  \}\n$/, '')
     .replaceAll('gate.lock()', '').replaceAll('gate.unlock()', '')
     .replace('guard !retired else { ; return }', 'if (retired) { return }')
-    .replace('if let update {', 'if (update) {').replace('if let anchor {', 'if (anchor) {')
+    .replace('if let update {', 'if (update) {')
+    .replace('if let anchor, anchor.sequence > (pendingAnchor?.sequence ?? 0) {',
+      'if (anchor && anchor.sequence > (pendingAnchor?.sequence ?? 0)) {')
     .replace('let schedule =', 'const schedule =')
     .replace('guard schedule else { return }', 'if (!schedule) { return }')
     .replace('queue.async { self.drainInput() }', 'tasks.push(() => self.drainInput())');
   const pending = { retired: false, inputScheduled: false, pendingUpdate: null, pendingAnchor: null, pendingSnap: false, tasks: [], self: { drainInput() {} } };
   const offer = new Function('state', 'update', 'anchor', `with (state) { ${enqueue} }`);
-  for (let i = 0; i < 10000; i++) offer(pending, { generation: i }, { sequence: i, snap: i === 1 });
+  for (let i = 1; i <= 10000; i++) offer(pending, { generation: 7, frame: i }, { generation: 7, sequence: i, snap: i === 1 });
   assert.equal(pending.tasks.length, 1);
-  assert.equal(pending.pendingUpdate.generation, 9999); assert.equal(pending.pendingAnchor.sequence, 9999);
-  assert.equal(pending.pendingSnap, true); // coalescing must retain an explicit seek's snap intent
-  pending.retired = true; offer(pending, { generation: 10000 }, null);
-  assert.equal(pending.pendingUpdate.generation, 9999);
+  assert.equal(pending.pendingUpdate.frame, 10000);
+  assert.equal(pending.pendingAnchor.sequence, 10000);
+  assert.equal(pending.pendingSnap, true, 'coalescing retains explicit seek intent within one generation');
+  offer(pending, { generation: 8 }, { generation: 8, sequence: 10001, snap: false });
+  offer(pending, null, { generation: 7, sequence: 10000, snap: true });
+  assert.equal(pending.tasks.length, 1);
+  assert.equal(pending.pendingAnchor.generation, 8);
+  assert.equal(pending.pendingSnap, false, 'a snap from an earlier generation cannot reach the new packet');
+  pending.retired = true; offer(pending, { generation: 9 }, null);
+  assert.equal(pending.pendingUpdate.generation, 8);
   assert.doesNotMatch(swift, /onMetrics|lastMetrics|windowCallbacks|"state": "metrics"/);
   assert.match(swift, /guard foreground, tracePanelVisible, let owner, let trace = frameTrace[\s\S]*?now - trace\.lastSummaryDeliveryMs >= 500 else \{ return \}/);
   assert.match(swift, /guard self\.foreground, self\.tracePanelVisible, self\.traceSummaryRevision == summaryRevision/);

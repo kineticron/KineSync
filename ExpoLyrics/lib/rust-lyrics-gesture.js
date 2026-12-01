@@ -30,10 +30,13 @@ function clearFollowReset(state) {
 
 /**
  * @param {{
- *   hitTest: (y: number, x: number) => number | Promise<number>,
+ *   hitTest: (y: number, x: number) => number | { unavailable: true } | Promise<number | { unavailable: true }>,
  *   scrollBy: (dy: number) => void,
  *   fling: (velocity: number) => void,
  *   setFollowing: (following: boolean) => void,
+ *   followIntent?: () => boolean,
+ *   followOwnership?: () => number,
+ *   restoreUnavailableFollow?: () => void,
  *   tapEnabled: () => boolean,
  *   shouldRevealTap?: (pageY: number) => boolean,
  *   reserveTouchEpoch?: () => void,
@@ -52,6 +55,9 @@ function createRustLyricsGesture({
   scrollBy,
   fling = () => {},
   setFollowing = () => {},
+  followIntent = () => false,
+  followOwnership = () => 0,
+  restoreUnavailableFollow = () => { setFollowing(true); onAutoFollowChange(true); },
   tapEnabled,
   shouldRevealTap = () => false,
   reserveTouchEpoch = () => {},
@@ -65,6 +71,7 @@ function createRustLyricsGesture({
   now = () => performance.now(),
 }) {
   let active = null;
+  let releasedHit = null;
   let token = 0;
   const cancel = (current) => {
     if (current?.timer != null) clearTimer(current.timer);
@@ -82,23 +89,29 @@ function createRustLyricsGesture({
   return {
     grant(y, x = 0, pageY = y) {
       cancel(active);
+      releasedHit = null;
       token += 1;
       // Snapshot before any interaction can reveal controls. Keep this intent
       // through release, even if parent props change during the touch.
       const revealOnly = shouldRevealTap(pageY);
       const stamp = now();
-      const current = { startedAt: stamp, revealOnly, token, index: -1, moved: false, longPressed: false, released: false, lastDy: 0, lastTime: stamp, velocity: 0, timer: null, hit: null };
+      const current = { startedAt: stamp, revealOnly, token, index: -1, unavailable: false, hitSettled: false,
+        priorFollow: followIntent(), ownership: 0, moved: false, longPressed: false, released: false,
+        lastDy: 0, lastTime: stamp, velocity: 0, timer: null, hit: null };
       active = current;
       // UIKit owns follow only once its pan begins. A tap/hold/cancel in the
       // reveal zone must not manufacture a false follow command or row hit.
       if (revealOnly) { reserveTouchEpoch(); return; }
       takeOwnership();
+      current.ownership = followOwnership();
       current.hit = Promise.resolve(hitTest(y, x))
         .then((index) => {
           if (Number.isInteger(index)) current.index = index;
+          else if (index?.unavailable === true) current.unavailable = true;
+          current.hitSettled = true;
           return current.index;
         })
-        .catch(() => -1);
+        .catch(() => { current.hitSettled = true; return -1; });
       const press = () => {
         if (current.index >= 0) {
           onLineLongPress(current.index);
@@ -147,12 +160,18 @@ function createRustLyricsGesture({
         if (now() - current.startedAt < LONG_PRESS_MS) onUserInteraction();
         return;
       }
-      if (current.longPressed) return;
       // A fast tap can release before the native hit test resolves; finish the
       // press when it lands instead of dropping the seek. A tap outside every
       // row never restores follow (Skia only presses actual rows).
       const press = (index) => {
-        if (current.token !== token || index === -1) return;
+        if (current.token !== token) return;
+        if (current.unavailable) {
+          if (current.priorFollow && current.ownership === followOwnership()) {
+            restoreUnavailableFollow();
+          }
+          return;
+        }
+        if (current.longPressed || index === -1) return;
         if (index <= -2 && index >= -4) {
           onUserInteraction();
           onFooterPress(index);
@@ -165,9 +184,27 @@ function createRustLyricsGesture({
         if (tapEnabled()) onLinePress(index);
       };
       if (current.index !== -1) press(current.index);
-      else void current.hit.then(press);
+      else {
+        releasedHit = current;
+        void current.hit.then(index => {
+          if (releasedHit === current) releasedHit = null;
+          press(index);
+        });
+      }
     },
-    terminate() {
+    terminate(restoreInterruptedFollow) {
+      const interrupted = active ?? releasedHit;
+      releasedHit = null;
+      // A settled row still needs release to hand follow back. Canceling for a
+      // revision can restore that intent without dispatching the old row.
+      const awaitingRowRelease = interrupted && !interrupted.released &&
+        !interrupted.longPressed && interrupted.index >= 0;
+      if (restoreInterruptedFollow && interrupted?.token === token && !interrupted.moved &&
+          !interrupted.revealOnly && interrupted.priorFollow &&
+          (!interrupted.hitSettled || interrupted.unavailable || awaitingRowRelease) &&
+          interrupted.ownership === followOwnership()) {
+        restoreInterruptedFollow();
+      }
       token += 1;
       if (!active) return;
       const current = active;

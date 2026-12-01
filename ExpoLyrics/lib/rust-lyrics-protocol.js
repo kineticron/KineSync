@@ -15,7 +15,7 @@ function invalidVoiceTiming(voice) {
   }
   return false;
 }
-function buildRustTrack(trackId, generation, lines, prepared) {
+function buildRustTrackBody(trackId, lines, prepared) {
   if (!trackId || (!lines.length && !prepared?.empty)) throw new Error('Waiting for current-track timed lyrics');
   if (lines.length && prepared?.empty) throw new Error('Empty state requires no lyric rows');
   for (const line of lines) {
@@ -24,7 +24,7 @@ function buildRustTrack(trackId, generation, lines, prepared) {
       if (!Number.isFinite(atom.startTime) || !Number.isFinite(atom.endTime) || atom.endTime < atom.startTime || !atom.text) throw new Error('Rust received invalid syllable timing');
     }
   }
-  const serialized = JSON.stringify({ schema: 6, ...(prepared ? { settings: prepared.settings } : {}), ...(prepared?.credits ? { credits: prepared.credits } : {}), ...(prepared?.empty ? { empty: prepared.empty } : {}), generation, track_id: trackId, lines: lines.map((line, lineIndex) => {
+  return { schema: 6, ...(prepared ? { settings: prepared.settings } : {}), ...(prepared?.credits && !prepared.empty ? { credits: prepared.credits } : {}), ...(prepared?.empty ? { empty: prepared.empty } : {}), track_id: trackId, lines: lines.map((line, lineIndex) => {
     const backgroundEnd = getBackgroundEnd(line);
     const backgrounds = prepared?.backgrounds?.[lineIndex] ?? [];
     if (backgrounds.some(invalidVoiceTiming)) throw new Error('Rust received invalid background vocal timing');
@@ -39,7 +39,18 @@ function buildRustTrack(trackId, generation, lines, prepared) {
         return { text: atom.text + (!prepared && gap ? ' ' : ''), start: atom.startTime, end: atom.endTime };
       }),
     };
-  }) });
+  }) };
+}
+function rustTrackContentKey(body) {
+  // Empty scenes paint only their title and subtitle. Viewport resize is
+  // handled by the native surface, independently of the packet.
+  return JSON.stringify(body.empty ?? body);
+}
+function encodeRustTrack(body, generation, transition) {
+  const serialized = JSON.stringify({
+    ...body, generation,
+    ...(transition ? { render_epoch: transition.epoch, reduce_motion: transition.reducedMotion } : {}),
+  });
   let bytes = 0;
   for (const character of serialized) {
     const code = character.codePointAt(0);
@@ -47,6 +58,31 @@ function buildRustTrack(trackId, generation, lines, prepared) {
   }
   if (bytes > 2000000) throw new Error('Rust track payload exceeds 2 MB');
   return serialized;
+}
+function buildRustTrack(trackId, generation, lines, prepared) {
+  return encodeRustTrack(buildRustTrackBody(trackId, lines, prepared), generation);
+}
+function createRustRenderIdentity(readId, listen, nextEpoch) {
+  let snapshot = { id: readId(), epoch: nextEpoch() };
+  const getSnapshot = () => {
+    const id = readId();
+    if (id !== snapshot.id) snapshot = { id, epoch: nextEpoch() };
+    return snapshot;
+  };
+  return {
+    getSnapshot,
+    subscribe(change) {
+      // Zustand publishes synchronously, even when React batches A → B → A.
+      let delivered = getSnapshot();
+      return listen(() => {
+        const current = getSnapshot();
+        if (current !== delivered) {
+          delivered = current;
+          change();
+        }
+      });
+    },
+  };
 }
 function anchorChanged(state, previous) {
   return state.anchorPositionMs !== previous.anchorPositionMs || state.anchorMonotonicMs !== previous.anchorMonotonicMs ||
@@ -56,7 +92,7 @@ function projectPosition(state, now) {
   return Math.max(0, Math.min(state.currentTrack?.durationMs || 86400000,
     state.anchorPositionMs + (state.isPlaying ? Math.max(0, now - state.anchorMonotonicMs) : 0)));
 }
-module.exports = { buildRustTrack, anchorChanged, projectPosition };
+module.exports = { buildRustTrack, buildRustTrackBody, encodeRustTrack, rustTrackContentKey, createRustRenderIdentity, anchorChanged, projectPosition };
 
 // Preserve visual-rate time across rate changes, pause/resume and ordinary
 // resyncs. A scrub preview or >250ms source discontinuity explicitly snaps.

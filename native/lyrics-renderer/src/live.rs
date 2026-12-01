@@ -1,6 +1,7 @@
 //! Validated live-track protocol and monotonic anchor state, independent of the platform ABI.
 use crate::{Atom, Line, clock};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,6 +11,10 @@ pub struct TrackPacket {
     pub settings: Option<crate::typography::Settings>,
     pub generation: u64,
     pub track_id: String,
+    #[serde(default)]
+    pub render_epoch: Option<u64>,
+    #[serde(default)]
+    pub reduce_motion: bool,
     /// Footer credits shown below the last row (`native-lyrics-view.tsx`
     /// footer). Optional so older packets keep parsing unchanged.
     #[serde(default)]
@@ -18,7 +23,7 @@ pub struct TrackPacket {
     pub empty: Option<EmptyState>,
     pub lines: Vec<WireLine>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyState {
     pub title: String,
@@ -85,6 +90,7 @@ impl TrackPacket {
                 .as_ref()
                 .is_some_and(|s| !s.font_scale.is_finite() || !(0.5..=2.0).contains(&s.font_scale))
             || packet.generation == 0
+            || packet.render_epoch == Some(0)
             || packet.track_id.is_empty()
             || packet.track_id.len() > 1024
             || (packet.lines.is_empty() != packet.empty.is_some())
@@ -204,17 +210,27 @@ pub struct Timeline {
     pub playing: bool,
     pub rate: f64,
     pub anchored: bool,
+    // Native input without a timestamp can still project the accepted clock.
+    native_clock_sample: Option<(f64, Instant)>,
 }
 impl Timeline {
     pub fn replace(&mut self, generation: u64) -> bool {
+        self.revise(generation, false)
+    }
+    pub(crate) fn revise(&mut self, generation: u64, retain_anchor: bool) -> bool {
         if generation <= self.generation {
             return false;
         }
-        *self = Self {
-            generation,
-            rate: 1.0,
-            ..Self::default()
-        };
+        if retain_anchor {
+            self.generation = generation;
+            self.sequence = 0;
+        } else {
+            *self = Self {
+                generation,
+                rate: 1.0,
+                ..Self::default()
+            };
+        }
         true
     }
     #[allow(clippy::too_many_arguments, reason = "Shared native anchor protocol")]
@@ -248,7 +264,15 @@ impl Timeline {
         self.playing = playing;
         self.rate = rate;
         self.anchored = true;
+        self.native_clock_sample = Some((now_native_ms, Instant::now()));
         Ok(true)
+    }
+
+    pub(crate) fn position_at_input(&self) -> f64 {
+        self.native_clock_sample
+            .map_or(self.position, |(native_ms, sampled)| {
+                self.position(native_ms + sampled.elapsed().as_secs_f64() * 1000.0)
+            })
     }
     pub fn position(&self, now_native_ms: f64) -> f64 {
         clock(
@@ -307,6 +331,52 @@ mod tests {
         assert!(t.replace(3));
         assert!(!t.anchored);
         assert!(t.anchor(3, 1, 0.0, f64::NAN, 0.0, true, 1.0).is_err());
+    }
+
+    #[test]
+    fn content_and_motion_revisions_keep_playing_and_paused_anchors() {
+        let mut timeline = Timeline::default();
+        assert!(timeline.replace(1));
+        assert!(
+            timeline
+                .anchor(1, 1, 300.0, 1000.0, 1000.0, true, 1.5)
+                .unwrap()
+        );
+        assert!(timeline.revise(2, true));
+        assert!(timeline.anchored);
+        assert_eq!(timeline.position(1100.0), 450.0);
+        assert!(
+            !timeline
+                .anchor(1, 2, 0.0, 1100.0, 1100.0, true, 1.0)
+                .unwrap()
+        );
+        assert!(
+            timeline
+                .anchor(2, 3, 450.0, 1100.0, 1100.0, false, 1.5)
+                .unwrap()
+        );
+        assert!(timeline.revise(3, true));
+        assert_eq!(timeline.position(5000.0), 450.0);
+        assert!(!timeline.playing);
+        assert!(!timeline.revise(2, false));
+        assert!(timeline.revise(4, false));
+        assert!(!timeline.anchored);
+    }
+
+    #[test]
+    fn transition_fields_are_optional_on_schema_six() {
+        let packet = r#"{"schema":6,"generation":1,"track_id":"song","lines":[],"empty":{"title":"No lyrics","subtitle":""}}"#;
+        let old = TrackPacket::parse(packet.as_bytes()).unwrap();
+        assert_eq!(old.render_epoch, None);
+        assert!(!old.reduce_motion);
+        let enhanced = packet.replace(
+            r#""lines":[],"#,
+            r#""render_epoch":42,"reduce_motion":true,"lines":[],"#,
+        );
+        let current = TrackPacket::parse(enhanced.as_bytes()).unwrap();
+        assert_eq!(current.render_epoch, Some(42));
+        assert!(current.reduce_motion);
+        assert!(TrackPacket::parse(enhanced.replace(":42", ":0").as_bytes()).is_err());
     }
     #[test]
     fn empty_packets_are_explicit_bounded_and_cannot_hide_timed_rows() {

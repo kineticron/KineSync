@@ -52,6 +52,7 @@ class KineSyncRustLyricsModule : Module() {
       removeNext(0)
     }.runOnQueue(Queues.MAIN)
     Function("abiVersion") { RustBridge.abiVersion() }
+    Function("contentTransitionAvailable") { true }
     Function("monotonicMs") { RustBridge.nowMs() }
     View(KineSyncRustLyricsView::class) {
       Events(if (BuildConfig.DEBUG) arrayOf("onStatus", "onMetrics") else arrayOf("onStatus"))

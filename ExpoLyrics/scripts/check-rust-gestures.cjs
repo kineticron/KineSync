@@ -61,9 +61,11 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
   assert.ok(dragBody.includes('engine.following = false'), 'active drags keep manual ownership');
   const swift = fs.readFileSync(path.join(__dirname, '../modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
   assert.match(swift, /case \.ended:[\s\S]*?fling\(-Double\(pan\.velocity\(in: self\)\.y\) \/ 1000\.0\)/);
-  assert.match(swift, /case \.cancelled, \.failed:\s*fling\(0\)/);
+  assert.match(swift, /case \.cancelled, \.failed:\s*panIdentity = nil\s*fling\(0\)/);
+  assert.match(swift, /panIdentity = \(session, trackId, renderEpoch\)[\s\S]*?identity\.session == session,\s*identity\.trackId == trackId, identity\.renderEpoch == renderEpoch else \{ return \}[\s\S]*?switch pan\.state/);
+  assert.match(swift, /if identity\.track_id != trackId \|\| identity\.render_epoch != renderEpoch \{\s*panIdentity = nil/);
   assert.match(swift, /private var following = true/);
-  assert.match(swift, /owner\?\.setFollowing\(following\)/, 'refresh replays the desired follow state');
+  assert.match(swift, /owner\?\.setFollowing\(following, generation: generation\)/, 'refresh replays follow only on the requested generation');
   assert.match(swift, /let resumed = result == 1\s*DispatchQueue\.main\.async \{ completion\(resumed\) \}/);
   assert.match(swift, /self\.session == releaseSession/);
   assert.match(swift, /self\.generation == releaseGeneration/);
@@ -89,18 +91,20 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
   const android = fs.readFileSync(path.join(__dirname, '../modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/KineSyncRustLyricsView.kt'), 'utf8');
   assert.match(android, /session == releaseSession && generation == releaseGeneration &&\s*ownershipEpoch == releaseEpoch && releasePending && !failed/);
   assert.match(android, /releasePending = false\s*if \(resumed\) \{\s*following = true\s*onStatus/);
-  assert.match(android, /if \(!releasePending\) o\.setFollowing\(following\)/, 'refresh must not replay manual ownership over an in-flight release');
+  assert.match(android, /if \(!releasePending\) o\.setFollowing\(following, generation\)/, 'refresh must not replay manual ownership over an in-flight release');
   assert.match(android, /nextTrackId != trackId/);
   assert.match(android, /if \(gesture && !value\) gestureEpoch = ownershipEpoch/);
   assert.match(android, /if \(!ownsGesture\(epoch, commandGeneration\) \|\| !v\.isFinite\(\) \|\| !dragging\) return/);
-  assert.match(android, /clearGesture\(\)\s*releasePending = true\s*o\.fling\(v, RustBridge\.nowMs\(\)\)/);
+  assert.match(android, /clearGesture\(\)\s*releasePending = true\s*o\.fling\(v, RustBridge\.nowMs\(\), releaseGeneration\)/);
   const view = fs.readFileSync(path.join(__dirname, '../components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
   assert.match(view, /onShouldBlockNativeResponder: \(\) => true/);
-  assert.match(view, /if \(Platform\.OS === 'android' && nativeGestureReady\) return \(\) => gesture\.terminate\(\)/);
+  assert.match(view, /if \(Platform\.OS === 'android' && nativeGestureReady\) return endGesture/);
+  assert.match(view, /current\.generation !== gestureGeneration && current\.epoch === revision\.epoch && current\.surfaceEpoch === surfaceEpoch/);
   assert.match(view, /nativeEvent\.state === 'follow'/, 'JS mirrors native follow recapture');
   assert.match(view, /follow\.current\.accept\(nativeEvent\.ownershipEpoch \?\? -1, revision\.generation\)/, 'stale release events are rejected by ownership epoch');
-  assert.match(view, /follow\.current\.reassert\(revision\.generation\);\s*sendFollow\(command\);\s*sendAnchor\(\)/, 'ready reasserts the current follow intent before the anchor');
-  assert.match(view, /follow\.current\.sync\(trackId, followEnabled\)/);
+  assert.match(view, /follow\.current\.reassert\(revision\.generation\);\s*sendFollow\(command\);\s*sendAnchor\(true\)/, 'ready reasserts follow before replaying any pending seek');
+  assert.match(view, /follow\.current\.sync\(trackId \? String\(revision\.epoch\) : '', followEnabled\)/,
+    'coalesced track switches reset follow even when the final song ID is unchanged');
 }
 
 
@@ -238,6 +242,41 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
     await flush();
     assert.deepEqual(calls.follow, [false, true]);
     assert.deepEqual(calls.press, [2]);
+  }
+
+  for (const scenario of ['following', 'manual', 'new owner', 'drag', 'miss']) {
+    let ownership = 5;
+    let resolveHit;
+    const hit = new Promise(resolve => { resolveHit = resolve; });
+    const follow = [];
+    const { gesture, calls } = fixture({
+      hitTest: () => hit,
+      followIntent: () => scenario !== 'manual',
+      followOwnership: () => ownership,
+      setFollowing: value => { ownership++; follow.push(value); },
+    });
+    gesture.grant(0);
+    if (scenario === 'drag') gesture.move(-40);
+    gesture.release();
+    if (scenario === 'new owner') ownership++;
+    resolveHit(scenario === 'miss' ? -1 : { unavailable: true });
+    await flush();
+    assert.deepEqual(follow, scenario === 'following' ? [false, true] : [false], scenario);
+    assert.deepEqual(calls.press, [], scenario);
+  }
+
+  for (const released of [false, true]) {
+    let resolveHit;
+    const hit = new Promise(resolve => { resolveHit = resolve; });
+    const { gesture, calls } = fixture({ hitTest: () => hit, followIntent: () => true });
+    gesture.grant(0);
+    if (released) gesture.release();
+    let restored = 0;
+    gesture.terminate(() => restored++);
+    resolveHit(2);
+    await flush();
+    assert.equal(restored, 1, 'a superseded pending tap can restore follow before its old hit resolves');
+    assert.deepEqual(calls.press, [], 'old hit cannot select a new row');
   }
 
   // Cancellation (scroll view takeover/unmount) never resolves as a tap.

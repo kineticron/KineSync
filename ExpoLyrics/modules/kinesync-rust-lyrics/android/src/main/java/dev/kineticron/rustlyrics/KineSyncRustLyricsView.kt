@@ -32,6 +32,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   private var sequence = 0L
   private var track = ""
   private var trackId = ""
+  private var renderEpoch = 0L
   private var anchor: Anchor? = null
   private var enabled = true
   // Desired follow ownership, replayed when the owner is created or the track changes.
@@ -130,6 +131,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     session++
     val epoch = session
     displayedGeneration = -1L
+    surfaceWaiting = false
     failed = false; updatePresentationVisibility(); markDirty()
     owner = RustOwner(context, st) { event -> handleEvent(event, epoch) }
     refresh(); lifecycle()
@@ -169,6 +171,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
       onMetrics(m)
     } else {
       if (event["state"] == "error") {
+        displayedGeneration = -1L
         failed = true; updatePresentationVisibility()
         Choreographer.getInstance().removeFrameCallback(this); callbackPosted = false
       }
@@ -179,18 +182,23 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
 
   fun setTrack(value: String) {
     if (value.length > 2_000_000) return
-    val id = try { JSONObject(value).getLong("generation") } catch (_: Exception) { return }
+    val packet = try { JSONObject(value) } catch (_: Exception) { return }
+    val id = try { packet.getLong("generation") } catch (_: Exception) { return }
     if (id <= generation) return
-    val nextTrackId = try { JSONObject(value).getString("track_id") } catch (_: Exception) { return }
+    val nextTrackId = try { packet.getString("track_id") } catch (_: Exception) { return }
+    val nextEpoch = packet.optLong("render_epoch", 0L)
     generation = id; sequence = 0; anchor = null; animating = false
     ownershipEpoch = 0
     clearGesture()
     // Only a track identity change restores follow. Translation, credit and
     // layout revisions keep the user's manual ownership.
-    if (nextTrackId != trackId) {
+    if (nextTrackId != trackId || nextEpoch != renderEpoch) {
       trackId = nextTrackId
+      renderEpoch = nextEpoch
+      displayedGeneration = -1L
       following = true
     }
+    surfaceWaiting = false
     failed = false; updatePresentationVisibility()
     track = value; markDirty(); refresh(); lifecycle()
   }
@@ -204,6 +212,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
       Anchor(j.getLong("generation"), j.getLong("sequence"), j.getDouble("positionMs"), j.getDouble("nativeMs"),
         j.getBoolean("playing"), j.getDouble("rate"), j.getBoolean("snap"))
     } catch (_: Exception) {
+      displayedGeneration = -1L
       failed = true; updatePresentationVisibility(); lifecycle()
       onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))
       return
@@ -235,7 +244,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     clearGesture()
     if (gesture && !value) gestureEpoch = ownershipEpoch
     following = value
-    owner?.setFollowing(value); markDirty(); lifecycle()
+    owner?.setFollowing(value, generation); markDirty(); lifecycle()
   }
   fun reserveTouchEpoch(value: Boolean, epoch: Double, commandGeneration: Double) {
     if (!advanceOwnership(epoch, commandGeneration)) return
@@ -245,7 +254,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     // preceding release may already have changed the worker's follow state.
     if (releaseMayHaveChangedFollow) {
       following = value
-      owner?.setFollowing(value); markDirty(); lifecycle()
+      owner?.setFollowing(value, generation); markDirty(); lifecycle()
     }
   }
   private fun ownsGesture(epoch: Double, commandGeneration: Double): Boolean =
@@ -256,7 +265,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     if (!ownsGesture(epoch, commandGeneration) || !dy.isFinite() || dy == 0.0) return
     val o = owner ?: return
     dragging = true
-    o.scrollBy(dy); markDirty(); lifecycle()
+    o.scrollBy(dy, generation); markDirty(); lifecycle()
   }
   fun fling(v: Double, epoch: Double, commandGeneration: Double) {
     if (!ownsGesture(epoch, commandGeneration) || !v.isFinite() || !dragging) return
@@ -266,7 +275,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     val releaseEpoch = ownershipEpoch
     clearGesture()
     releasePending = true
-    o.fling(v, RustBridge.nowMs()) { resumed ->
+    o.fling(v, RustBridge.nowMs(), releaseGeneration) { resumed ->
       if (session == releaseSession && generation == releaseGeneration &&
         ownershipEpoch == releaseEpoch && releasePending && !failed) {
         releasePending = false
@@ -283,23 +292,34 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   fun hitTest(x: Double, y: Double, promise: Promise) {
     if (!x.isFinite() || !y.isFinite()) return promise.reject("ERR_RUST_HIT", "Invalid lyric hit-test point", null)
     val o = owner ?: return promise.resolve(-1)
-    o.hitTest(x, y) { promise.resolve(it) }
+    if (displayedGeneration != generation || textureView.alpha == 0f) {
+      return promise.resolve(if (renderEpoch != 0L) mapOf("unavailable" to true) else -1)
+    }
+    val requestedGeneration = generation
+    val requestedSession = session
+    o.hitTest(x, y, requestedGeneration) {
+      if (failed || session != requestedSession || generation != requestedGeneration || displayedGeneration != requestedGeneration) {
+        promise.resolve(-1)
+      } else {
+        promise.resolve(if (it == -5 && renderEpoch != 0L) mapOf("unavailable" to true) else it)
+      }
+    }
   }
 
   private fun refresh() {
     if (!attached || !foreground || !enabled || failed) return
     val o = owner ?: return
     val d = density
-    o.update(track, generation, anchor, width, height, d)
+    o.update(track, generation, renderEpoch, anchor, width, height, d)
     // The worker may have recaptured already while the result is in flight.
-    if (!releasePending) o.setFollowing(following)
+    if (!releasePending) o.setFollowing(following, generation)
   }
 
   // Alpha preserves the TextureView surface while inactive. Every presentation,
   // including a late worker completion, must pass the current lifecycle gate.
   private fun updatePresentationVisibility() {
-    val presentable = attached && foreground && enabled && !failed && !surfaceWaiting &&
-      owner != null && displayedGeneration == generation
+    val presentable = attached && foreground && enabled && !failed &&
+      owner != null && displayedGeneration >= 0
     textureView.alpha = if (presentable) 1f else 0f
   }
 
@@ -390,6 +410,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   private fun onFrame(r: FrameResult, epoch: Long, requestedRevision: Long, resumeStepMs: Double) {
     if (session != epoch) return
     busy = false
+    if (failed) return
     if (r.status == 0) presentCalls++
     if (r.status == 2) noDrawable++
     if (r.status == 3) dirty = true

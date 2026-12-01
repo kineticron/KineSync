@@ -1,33 +1,34 @@
-import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AppState, DevSettings, Linking, PanResponder, Platform, StyleSheet, Text, View, useWindowDimensions, type ViewProps } from 'react-native';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { AccessibilityInfo, AppState, DevSettings, Linking, PanResponder, Platform, StyleSheet, Text, View, useWindowDimensions, type ViewProps } from 'react-native';
 import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modules-core';
 import { usePlaybackStore, type LyricsStyle } from '@/store/playback-store';
-import { anchorChanged, nextVisualAnchor, type VisualAnchor } from '@/lib/rust-lyrics-protocol';
+import { anchorChanged, createRustRenderIdentity, encodeRustTrack, nextVisualAnchor, rustTrackContentKey, type VisualAnchor } from '@/lib/rust-lyrics-protocol';
 import { acceptsTraceSummary, applyTraceReset, type LegacyMetrics, type TraceEvent, type TraceExport, type TraceGate, type TraceReset, type TraceUpdate } from '@/lib/rust-frame-trace';
 import { createRustLyricsGesture } from '@/lib/rust-lyrics-gesture';
 import { createRustLyricsFollow, type FollowCommand } from '@/lib/rust-lyrics-follow';
 import type { LyricLine } from '@/types/bridge';
 import type { PreviewPlaybackAnchor } from '@/components/lyrics/use-playback-timeline-clock';
 
-import { prepareRustTrack } from '@/lib/rust-lyrics-preparation';
-import { arrivalEvent, arrivalHandle, arrivalSpan } from '@/lib/lyrics-arrival-trace';
+import { prepareRustTrackBody } from '@/lib/rust-lyrics-preparation';
+import { arrivalEvent, arrivalHandle } from '@/lib/lyrics-arrival-trace';
 import { LANDSCAPE_FONT_SCALE } from '@/constants/player-layout';
 import { selectTimedLyricLines, shouldHideTimedRenderer } from '@/lib/lyrics-timing';
 import { getStaticLineText, StaticLyricsView } from './static-lyrics-view';
 import { RustFpsOverlay } from './rust-fps-overlay';
 
-type NativeApi = { abiVersion(): number; monotonicMs(): number; frameTraceAvailable?(): boolean };
+type NativeApi = { abiVersion(): number; monotonicMs(): number; frameTraceAvailable?(): boolean; contentTransitionAvailable?(): boolean };
+type NativeStatus = { state: string; message?: string; generation: number; ownershipEpoch?: number; sequence?: number; renderEpoch?: number };
 type NativeRef = {
   setAnchor(value: string): Promise<void>;
   setFollowing(value: boolean, epoch: number, generation: number, gesture: boolean): Promise<void>;
   reserveTouchEpoch(value: boolean, epoch: number, generation: number): Promise<void>;
   scrollBy(dy: number, epoch: number, generation: number): Promise<void>;
   fling(velocity: number, epoch: number, generation: number): Promise<void>;
-  hitTest(x: number, y: number): Promise<number>;
+  hitTest(x: number, y: number): Promise<number | { unavailable: true }>;
   exportFrameTrace?(session: string): Promise<string>;
 };
 type Props = ViewProps & { trackJson: string; active: boolean; ref?: React.Ref<NativeRef>;
-  onStatus(event: { nativeEvent: { state: string; message: string; generation: number; ownershipEpoch?: number } }): void;
+  onStatus(event: { nativeEvent: NativeStatus }): void;
   traceSession?: string;
   tracePanelVisible?: boolean;
   onFrameTrace?(event: { nativeEvent: TraceEvent }): void;
@@ -47,6 +48,7 @@ function loadNative(): { api: NativeApi | null; view: React.ComponentType<Props>
   } catch (error) { return { api: null, view: null, error: `Rust module unavailable: ${String(error)}` }; }
 }
 const { api, view: NativeView, error: moduleError } = loadNative();
+const contentTransitionSupported = api?.contentTransitionAvailable?.() === true;
 const frameTraceSupported = __DEV__ && Platform.OS === 'ios' && api?.frameTraceAvailable?.() === true;
 if (frameTraceSupported) {
   DevSettings.addMenuItem('Show Rust debug overlay', () => usePlaybackStore.getState().setShowRustDebugOverlay(true));
@@ -57,6 +59,26 @@ function generation() {
   nextGeneration = Math.max(nextGeneration + 1, Math.floor(performance.now() * 1000));
   return nextGeneration;
 }
+
+const demoTrack = { id: 'kinesync-demo', epoch: 0 };
+const demoObserver = {
+  getSnapshot: () => demoTrack,
+  subscribe: () => () => {},
+};
+const NO_DEMO_LYRICS: LyricLine[] = [];
+type PlaybackState = ReturnType<typeof usePlaybackStore.getState>;
+
+function usePlaybackValue<T>(
+  isDemo: boolean, demoValue: T, select: (state: PlaybackState) => T,
+) {
+  const getSnapshot = () => isDemo ? demoValue : select(usePlaybackStore.getState());
+  return useSyncExternalStore(isDemo ? demoObserver.subscribe : usePlaybackStore.subscribe, getSnapshot, getSnapshot);
+}
+
+type PacketRevision = {
+  generation: number; renderKey: number; epoch: number; contentKey: string; reducedMotion: boolean;
+  payload: { json: string; error: string };
+};
 
 export const RustLyricsView = memo(function RustLyricsView({ active, previewPositionMs, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
   demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText }: {
@@ -72,10 +94,10 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
 }) {
   const isDemo = demoLyrics !== undefined;
   const interactive = !isDemo || demoInteractive;
-  const rawLyrics = usePlaybackStore(state => demoLyrics ?? state.lyrics);
+  const rawLyrics = usePlaybackValue(isDemo, demoLyrics ?? NO_DEMO_LYRICS, state => state.lyrics);
   const arrival = __DEV__ ? arrivalHandle(rawLyrics) : undefined;
-  const metadata = usePlaybackStore(state => isDemo ? null : state.lyricsMetadata);
-  const lyricsSource = usePlaybackStore(state => isDemo ? '' : state.lyricsSource);
+  const metadata = usePlaybackValue<PlaybackState['lyricsMetadata'] | null>(isDemo, null, state => state.lyricsMetadata);
+  const lyricsSource = usePlaybackValue(isDemo, '', state => state.lyricsSource);
   // Plain lyrics use the raw store rows, including older provider results
   // that lack the untimed flag.
   const timedLyrics = useMemo(() => selectTimedLyricLines(rawLyrics), [rawLyrics]);
@@ -96,32 +118,69 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     if (!songwriters.length && !hasAttribution) return null;
     return { ...(songwriters.length ? { songwriters } : {}), ...(hasAttribution ? { attribution } : {}) };
   }, [metadata]);
-  const lyricsStatusMessage = usePlaybackStore(state => isDemo ? '' : state.lyricsStatusMessage);
+  const lyricsStatusMessage = usePlaybackValue(isDemo, '', state => state.lyricsStatusMessage);
   const empty = useMemo(() => lyrics.length ? null : {
     title: untimed ? 'Plain lyrics available' : metadata?.instrumental ? 'This song is an instrumental' : 'No synced lyrics yet',
     subtitle: untimed ? 'Timed lyrics are unavailable for this recording.' : lyricsStatusMessage || `Source: ${lyricsSource || 'unavailable'}`,
   }, [lyrics.length, metadata?.instrumental, lyricsStatusMessage, lyricsSource, untimed]);
-  const showRustDebugOverlay = usePlaybackStore(state => __DEV__ && !isDemo && state.showRustDebugOverlay);
-  const trackId = usePlaybackStore(state => isDemo ? 'kinesync-demo' : state.currentTrack?.id ?? '');
-  const style = usePlaybackStore(state => isDemo ? demoStyle : state.lyricsStyle);
-  const showTranslation = usePlaybackStore(state => isDemo ? showTranslatedText ?? true : state.showTranslatedText);
+  const showRustDebugOverlay = usePlaybackValue(isDemo, false, state => __DEV__ && state.showRustDebugOverlay);
+  const trackIdentity = useMemo(() => isDemo ? demoObserver : createRustRenderIdentity(
+    () => usePlaybackStore.getState().currentTrack?.id ?? '', usePlaybackStore.subscribe, generation,
+  ), [isDemo]);
+  const { id: trackId, epoch: renderKey } = useSyncExternalStore(trackIdentity.subscribe, trackIdentity.getSnapshot, trackIdentity.getSnapshot);
+  const [reducedMotion, setReducedMotion] = useState(true);
+  useEffect(() => {
+    if (!contentTransitionSupported) return;
+    let current = true;
+    let receivedChange = false;
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', value => {
+      receivedChange = true;
+      setReducedMotion(value);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled().then(value => {
+      if (current && !receivedChange) setReducedMotion(value);
+    }).catch(() => {});
+    return () => { current = false; subscription.remove(); };
+  }, []);
+  const style = usePlaybackValue(isDemo, demoStyle, state => state.lyricsStyle);
+  const showTranslation = usePlaybackValue(isDemo, showTranslatedText ?? true, state => state.showTranslatedText);
   const window = useWindowDimensions();
   const landscape = window.width > window.height;
   const fontScale = (isDemo ? demoFontScale : undefined) ?? (landscape ? LANDSCAPE_FONT_SCALE : 1);
-  const revision = useMemo(() => ({ generation: generation(), lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty }), [lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty]);
-  const payload = useMemo(() => {
-    if (showStaticLyrics) return { json: '', error: '' };
+  const prepared = useMemo(() => {
+    const started = performance.now();
+    if (showStaticLyrics) return { body: null, key: '', error: '', started };
     try {
-      const prepare = () => prepareRustTrack(trackId, revision.generation, lyrics, style === 'amll' ? 'amll' : 'spicy', fontScale, landscape, showTranslation, credits, empty);
-      const json = arrival ? arrivalSpan(arrival, revision.generation, 'rust-packet-prepared', prepare) : prepare();
-      return { json, error: '' };
+      const body = prepareRustTrackBody(trackId, lyrics, style === 'amll' ? 'amll' : 'spicy', fontScale, landscape, showTranslation, credits, empty);
+      return { body, key: rustTrackContentKey(body), error: '', started };
     }
-    catch (error) { return { json: '', error: String(error) }; }
-  }, [arrival, lyrics, trackId, revision.generation, style, fontScale, landscape, showTranslation, credits, empty, showStaticLyrics]);
+    catch (error) { return { body: null, key: '', error: String(error), started }; }
+  }, [lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty, showStaticLyrics]);
+  const [previousRevision, setRevision] = useState<PacketRevision | null>(null);
+  const contentKey = prepared.error || prepared.key;
+  let packetRevision = previousRevision;
+  if (!packetRevision || packetRevision.renderKey !== renderKey || packetRevision.contentKey !== contentKey || packetRevision.reducedMotion !== reducedMotion) {
+    const nextGeneration = generation();
+    const epoch = packetRevision?.renderKey === renderKey ? packetRevision.epoch : nextGeneration;
+    let payload = { json: '', error: prepared.error };
+    if (prepared.body) {
+      try {
+        const transition = contentTransitionSupported ? { epoch, reducedMotion } : undefined;
+        payload = { json: encodeRustTrack(prepared.body, nextGeneration, transition), error: '' };
+        if (arrival) arrivalEvent(arrival, nextGeneration, 'rust-packet-prepared', prepared.started, performance.now());
+      } catch (error) { payload = { json: '', error: String(error) }; }
+    }
+    packetRevision = { generation: nextGeneration, renderKey, epoch, contentKey, reducedMotion, payload };
+    setRevision(packetRevision);
+  }
+  const revision = packetRevision;
+  const { payload } = revision;
   const native = useRef<NativeRef | null>(null);
   const mounted = useRef(true);
   const sequence = useRef(0);
-  const visual = useRef<(VisualAnchor & { generation: number; surfaceEpoch: number; style: string }) | null>(null);
+  const pendingSnap = useRef<{ epoch: number; surfaceEpoch: number; generation: number; sequence: number } | null>(null);
+  const visual = useRef<(VisualAnchor & { epoch: number; surfaceEpoch: number; previewPositionMs?: number | null }) | null>(null);
+  const demoVisual = useRef<{ epoch: number; surfaceEpoch: number; positionMs: number; nativeMs: number; playing: boolean; previewPositionMs?: number | null } | null>(null);
   const [surfaceEpoch, setSurfaceEpoch] = useState(0);
   const [rate, setRate] = useState(1);
   const [traceRun, setTraceRun] = useState(0);
@@ -131,8 +190,8 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
   const [failed, setFailed] = useState(false);
   const [readySurface, setReadySurface] = useState<{ generation: number; surfaceEpoch: number } | null>(null);
   const traceSubscription = useRef<((update: TraceUpdate) => void) | null>(null);
-  const identity = useRef({ generation: revision.generation, surfaceEpoch });
-  identity.current = { generation: revision.generation, surfaceEpoch };
+  const identity = useRef({ generation: revision.generation, epoch: revision.epoch, surfaceEpoch });
+  identity.current = { generation: revision.generation, epoch: revision.epoch, surfaceEpoch };
   const latest = useRef({ shouldRevealTap, tapToSeekEnabled, onLinePress, onLineLongPress, onAutoFollowChange, onUserInteraction, onCreditsTimestampPress, metadata, lyrics });
   latest.current = { shouldRevealTap, tapToSeekEnabled, onLinePress, onLineLongPress, onAutoFollowChange, onUserInteraction, onCreditsTimestampPress, metadata, lyrics };
   useEffect(() => {
@@ -148,11 +207,15 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
   const send = useCallback((run: (view: NativeRef) => Promise<unknown>) => {
     const view = native.current;
     if (!view || !mounted.current) return;
-    void run(view).catch(commandFailed);
+    const requested = identity.current;
+    void run(view).catch(error => {
+      if (native.current === view && identity.current.generation === requested.generation &&
+          identity.current.surfaceEpoch === requested.surfaceEpoch) commandFailed(error);
+    });
   }, [commandFailed]);
   const followEnabled = autoFollowEnabled ?? true;
   const follow = useRef(createRustLyricsFollow());
-  follow.current.sync(trackId, followEnabled);
+  follow.current.sync(trackId ? String(revision.epoch) : '', followEnabled);
   const followGeneration = useRef(revision.generation);
   followGeneration.current = revision.generation;
   const followSurface = useRef(surfaceEpoch);
@@ -162,13 +225,28 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
   const setFollow = useCallback((enabled: boolean) => {
     sendFollow(follow.current.issue(enabled, followGeneration.current, true));
   }, [follow, sendFollow]);
-  const androidGestureGeneration = Platform.OS === 'android' ? revision.generation : undefined;
-  const androidGestureSurface = Platform.OS === 'android' ? surfaceEpoch : undefined;
+  const gestureGeneration = revision.generation;
+  const androidGestureGeneration = Platform.OS === 'android' ? gestureGeneration : undefined;
   const gesture = useMemo(() => {
-    const isCurrent = () => androidGestureGeneration === undefined ||
-      (identity.current.generation === androidGestureGeneration && identity.current.surfaceEpoch === androidGestureSurface);
+    const isSameInstance = () => mounted.current && identity.current.epoch === revision.epoch && identity.current.surfaceEpoch === surfaceEpoch &&
+      (isDemo || trackIdentity.getSnapshot().epoch === renderKey);
+    const isCurrent = () => isSameInstance() && identity.current.generation === gestureGeneration;
     return createRustLyricsGesture({
-      hitTest: (y, x) => native.current ? native.current.hitTest(x, y) : Promise.resolve(-1),
+      hitTest: async (y, x) => {
+        const view = native.current;
+        if (!view || !isCurrent()) return -1;
+        const index = await view.hitTest(x, y);
+        if (native.current !== view || !isSameInstance()) return -1;
+        if (isCurrent()) return index;
+        return contentTransitionSupported ? { unavailable: true } : -1;
+      },
+      followIntent: () => follow.current.desired,
+      followOwnership: () => follow.current.epoch,
+      restoreUnavailableFollow: () => {
+        if (!isSameInstance() || !native.current) return;
+        setFollow(true);
+        latest.current.onAutoFollowChange?.(true);
+      },
       // Android PanResponder supplies logical dp and dp/ms. UIKit supplies iOS movement directly.
       scrollBy: dy => {
         if (androidGestureGeneration !== undefined && isCurrent()) {
@@ -193,6 +271,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
         }
       },
       onFooterPress: target => {
+        if (!isCurrent()) return;
         const value = latest.current;
         if (target === -2) value.onCreditsTimestampPress?.(Math.max(0, ...value.lyrics.map(line => line.lineEndTime)));
         else {
@@ -200,12 +279,12 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
           if (profile?.url && /^https:\/\//i.test(profile.url)) void Linking.openURL(profile.url).catch(() => {});
         }
       },
-      onLinePress: index => { const line = latest.current.lyrics[index]; if (line) latest.current.onLinePress?.(line); },
-      onLineLongPress: index => { const line = latest.current.lyrics[index]; if (line) latest.current.onLineLongPress?.(line); },
-      onAutoFollowChange: enabled => latest.current.onAutoFollowChange?.(enabled),
+      onLinePress: index => { const line = latest.current.lyrics[index]; if (line && isCurrent()) latest.current.onLinePress?.(line); },
+      onLineLongPress: index => { const line = latest.current.lyrics[index]; if (line && isCurrent()) latest.current.onLineLongPress?.(line); },
+      onAutoFollowChange: enabled => { if (isCurrent()) latest.current.onAutoFollowChange?.(enabled); },
       onUserInteraction: () => latest.current.onUserInteraction?.(),
     });
-  }, [androidGestureGeneration, androidGestureSurface, send, setFollow]);
+  }, [androidGestureGeneration, gestureGeneration, isDemo, renderKey, revision.epoch, send, setFollow, surfaceEpoch, trackIdentity]);
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
@@ -219,7 +298,18 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     onPanResponderTerminationRequest: () => false,
     onShouldBlockNativeResponder: () => true,
   }), [gesture]);
-  useEffect(() => () => gesture.terminate(), [gesture, showStaticLyrics]);
+  const endGesture = useMemo(() => () => {
+    const current = identity.current;
+    const sameInstanceRevision = contentTransitionSupported && mounted.current && native.current &&
+      current.generation !== gestureGeneration && current.epoch === revision.epoch && current.surfaceEpoch === surfaceEpoch &&
+      (isDemo || trackIdentity.getSnapshot().epoch === renderKey);
+    gesture.terminate(sameInstanceRevision ? () => {
+      // Restore only follow intent. The old hit can never act on new rows.
+      setFollow(true);
+      latest.current.onAutoFollowChange?.(true);
+    } : undefined);
+  }, [gesture, gestureGeneration, isDemo, renderKey, revision.epoch, setFollow, surfaceEpoch, trackIdentity]);
+  useLayoutEffect(() => endGesture, [endGesture, showStaticLyrics]);
   useEffect(() => {
     if (!api || !native.current) return;
     const recreated = followSurface.current !== surfaceEpoch;
@@ -233,35 +323,46 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     // explicit resume gesture; the number itself carries no state.
   }, [followEnabled, resumeAutoFollowSignal, revision.generation, sendFollow, surfaceEpoch, trackId]);
   const demoPlaying = isDemo && active && demoPlayback?.isPlaying === true;
-  const sendAnchor = useCallback(() => {
+  const sendAnchor = useCallback((retrySnap = false) => {
     if (!mounted.current || !api || !native.current || payload.error || identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch) return;
     const state = isDemo ? null : usePlaybackStore.getState();
-    if (state && state.currentTrack?.id !== trackId) return;
+    if (state && (state.currentTrack?.id !== trackId || trackIdentity.getSnapshot().epoch !== renderKey)) return;
     const started = performance.now();
     let next: Pick<VisualAnchor, 'positionMs' | 'nativeMs' | 'playing' | 'snap'>;
     if (!state) {
       const elapsed = demoPlayback?.isPlaying ? Math.max(0, started - demoPlayback.anchorMonotonicMs) : 0;
       const projected = (demoPlayback?.anchorPositionMs ?? 0) + elapsed;
       const positionMs = Math.max(0, Math.min(demoDurationMs, previewPositionMs ?? projected));
-      next = { positionMs, nativeMs: api.monotonicMs(), playing: demoPlaying && previewPositionMs == null && positionMs < demoDurationMs, snap: true };
+      const nativeMs = api.monotonicMs();
+      const playing = demoPlaying && previewPositionMs == null && positionMs < demoDurationMs;
+      const previous = demoVisual.current;
+      const snap = !previous || previous.epoch !== revision.epoch || previous.surfaceEpoch !== surfaceEpoch ||
+        previous.previewPositionMs !== previewPositionMs ||
+        Math.abs(positionMs - previous.positionMs - (previous.playing ? (nativeMs - previous.nativeMs) * rate : 0)) > 250;
+      demoVisual.current = { epoch: revision.epoch, surfaceEpoch, positionMs, nativeMs, playing, previewPositionMs };
+      next = { positionMs, nativeMs, playing, snap };
     } else {
       const prior = visual.current;
-      // A same-track AMLL packet refresh can carry an in-flight Rust return.
-      // Keep the clock history so only a playback discontinuity requests a snap.
-      const previous = prior?.surfaceEpoch === surfaceEpoch &&
-        (prior.generation === revision.generation || (prior.style === 'amll' && style === 'amll'))
-        ? prior : null;
+      const previous = prior?.surfaceEpoch === surfaceEpoch && prior.epoch === revision.epoch ? prior : null;
       const live = nextVisualAnchor(state, started, api.monotonicMs(), rate, previous, previewPositionMs);
-      visual.current = { ...live, generation: revision.generation, surfaceEpoch, style };
+      if (previewPositionMs != null && previous?.previewPositionMs === previewPositionMs) live.snap = false;
+      visual.current = { ...live, epoch: revision.epoch, surfaceEpoch, previewPositionMs };
       next = live;
     }
-    const { positionMs, nativeMs, playing, snap } = next;
+    const { positionMs, nativeMs, playing } = next;
+    const pending = pendingSnap.current;
+    const sameInstance = pending !== null && pending.epoch === revision.epoch && pending.surfaceEpoch === surfaceEpoch;
+    if (!sameInstance) pendingSnap.current = null;
+    const snap = next.snap || (sameInstance && (retrySnap || pending.generation !== revision.generation));
     const command = { generation: revision.generation, sequence: ++sequence.current, positionMs, nativeMs, playing, rate, snap };
+    if (snap && contentTransitionSupported) {
+      pendingSnap.current = { epoch: revision.epoch, surfaceEpoch, generation: command.generation, sequence: command.sequence };
+    }
     void native.current.setAnchor(JSON.stringify(command)).catch(error => {
       if (identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch) return;
       commandFailed(error);
     });
-  }, [api, commandFailed, demoDurationMs, demoPlayback, demoPlaying, isDemo, payload.error, previewPositionMs, rate, revision.generation, style, surfaceEpoch, trackId]);
+  }, [commandFailed, demoDurationMs, demoPlayback, demoPlaying, isDemo, payload.error, previewPositionMs, rate, renderKey, revision.epoch, revision.generation, surfaceEpoch, trackId, trackIdentity]);
   useEffect(() => {
     if (showStaticLyrics) return;
     sendAnchor();
@@ -270,8 +371,17 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     const appState = AppState.addEventListener('change', state => { if (state === 'active') sendAnchor(); });
     return () => { unsubscribe(); appState.remove(); };
   }, [active, isDemo, sendAnchor, showStaticLyrics]);
-  const onStatus = useCallback(({ nativeEvent }: { nativeEvent: { state: string; message: string; generation: number; ownershipEpoch?: number } }) => {
+  const onStatus = useCallback(({ nativeEvent }: { nativeEvent: NativeStatus }) => {
     if (!mounted.current || identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch || nativeEvent.generation !== revision.generation) return;
+    if (!isDemo && trackIdentity.getSnapshot().epoch !== renderKey) return;
+    if (nativeEvent.state === 'snapApplied') {
+      const pending = pendingSnap.current;
+      if (pending?.epoch === revision.epoch && pending.epoch === nativeEvent.renderEpoch && pending.surfaceEpoch === surfaceEpoch &&
+          pending.generation === nativeEvent.generation && (nativeEvent.sequence ?? 0) >= pending.sequence) {
+        pendingSnap.current = null;
+      }
+      return;
+    }
     if (nativeEvent.state === 'follow') {
       // The native release recaptured follow near the active line. Only the
       // exact latest ownership epoch may move parent state. A delayed release
@@ -280,7 +390,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
       latest.current.onAutoFollowChange?.(true);
       return;
     }
-    setStatus(nativeEvent.message);
+    if (nativeEvent.message !== undefined) setStatus(nativeEvent.message);
     setFailed(nativeEvent.state === 'error');
     if (nativeEvent.state === 'error') setReadySurface(null);
     if (nativeEvent.state === 'ready') {
@@ -290,9 +400,9 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
       // now. Reassert the current intent rather than a render-captured value.
       const command = follow.current.reassert(revision.generation);
       sendFollow(command);
-      sendAnchor();
+      sendAnchor(true);
     }
-  }, [arrival, follow, revision.generation, sendFollow, sendAnchor, surfaceEpoch]);
+  }, [arrival, follow, isDemo, renderKey, revision.epoch, revision.generation, sendFollow, sendAnchor, surfaceEpoch, trackIdentity]);
   const onFrameTrace = useCallback(({ nativeEvent }: { nativeEvent: TraceEvent }) => {
     const capture = activeTrace.current;
     if (!mounted.current || identity.current.surfaceEpoch !== surfaceEpoch || nativeEvent.surface !== surfaceEpoch ||
@@ -358,8 +468,8 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     !unavailable && !failed && readySurface?.generation === revision.generation &&
     readySurface.surfaceEpoch === surfaceEpoch;
   useLayoutEffect(() => {
-    if (Platform.OS === 'android' && nativeGestureReady) return () => gesture.terminate();
-  }, [gesture, nativeGestureReady]);
+    if (Platform.OS === 'android' && nativeGestureReady) return endGesture;
+  }, [endGesture, nativeGestureReady]);
   const ownsReveal = !!shouldRevealTap && !!onUserInteraction &&
     ((showStaticLyrics && interactive) || nativeGestureReady);
   useLayoutEffect(() => {

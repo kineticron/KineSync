@@ -69,6 +69,46 @@ for (const anchor of [0, 32]) {
 assert.equal(layout.getCreditsAwareScrollOffset({ range: { startIndex: 3, endIndex: 3 }, lyricsLength: 4, listHeight: 400, creditsLayout: { top: 700, bottom: 1200 }, getAbsoluteLineTop: () => 600, creditsActive: true, hasCredits: true }), 824);
 
 const read = file => fs.readFileSync(path.resolve(root, file), 'utf8');
+{
+  const { createRustRenderIdentity, encodeRustTrack, rustTrackContentKey } = load('lib/rust-lyrics-protocol.js');
+  const { prepareRustTrackBody } = load('lib/rust-lyrics-preparation.ts');
+  let id = 'A';
+  let nextEpoch = 0;
+  const listeners = new Set();
+  const subscribe = listener => { listeners.add(listener); return () => listeners.delete(listener); };
+  const identity = () => createRustRenderIdentity(() => id, subscribe, () => ++nextEpoch);
+  const host = identity();
+  const first = host.getSnapshot();
+  let changes = 0;
+  const unsubscribe = host.subscribe(() => changes++);
+  for (id of ['B', 'A']) for (const listener of listeners) listener();
+  assert.equal(changes, 2);
+  assert.equal(host.getSnapshot().id, first.id);
+  assert.notEqual(host.getSnapshot().epoch, first.epoch, 'coalescing A → B → A must still invalidate old pixels');
+  assert.notEqual(identity().getSnapshot().epoch, host.getSnapshot().epoch, 'mounted hosts have distinct identity');
+  unsubscribe();
+
+  for (const style of ['amll', 'spicy']) {
+    const row = makeLine(1000, 2000, 'lead');
+    const translated = { ...row, translatedText: 'translation' };
+    const body = (rows, show) => prepareRustTrackBody('A', rows, style, 1, false, show);
+    const key = (rows, show) => rustTrackContentKey(body(rows, show));
+    assert.equal(key([row], true), key([row], false), 'a toggle with no translation is a no-op');
+    assert.equal(key([translated], false), key([row], false), 'hidden translations are not new content');
+    assert.equal(key([translated], true), key([{ ...translated, providerStatus: 'loading' }], true), 'non-rendered metadata is ignored');
+    assert.notEqual(key([translated], true), key([row], true), 'visible translations revise content');
+    assert.notEqual(key([row], true), key([makeLine(1050, 2050, 'replacement')], true), 'same-track source replacement revises content');
+    const prepared = body([translated], true);
+    const oldPacket = JSON.parse(encodeRustTrack(prepared, 1));
+    assert.equal('render_epoch' in oldPacket, false);
+    assert.equal('reduce_motion' in oldPacket, false);
+    const policyPacket = JSON.parse(encodeRustTrack(prepared, 2, { epoch: 7, reducedMotion: true }));
+    assert.equal(policyPacket.render_epoch, 7);
+    assert.equal(policyPacket.reduce_motion, true);
+    assert.deepEqual(policyPacket.lines, oldPacket.lines, 'policy changes retain the rendered body');
+  }
+}
+
 const settingsSource = read('components/lyrics/settings-menu.tsx');
 assert.match(settingsSource, /Lyrics style/);
 for (const style of ['amll', 'spicy']) assert.ok(settingsSource.includes(`id: "${style}"`));

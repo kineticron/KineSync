@@ -780,6 +780,10 @@ pub struct SurfaceRenderer {
     gpu: Gpu,
     config: SurfaceConfiguration,
     blitter: SurfaceBlit,
+    history: Option<BlendHistory>,
+    last_composite: Option<CompositeImage>,
+    fade: Option<CompositeFade>,
+    history_retired_at: u64,
     pub timing: SurfaceTiming,
     flight: Flight,
     #[cfg(feature = "dev-frame-trace")]
@@ -832,6 +836,10 @@ impl SurfaceRenderer {
             gpu,
             config,
             blitter,
+            history: None,
+            last_composite: None,
+            fade: None,
+            history_retired_at: 0,
             timing: SurfaceTiming::default(),
             flight: Flight::default(),
             #[cfg(feature = "dev-frame-trace")]
@@ -898,6 +906,11 @@ impl SurfaceRenderer {
 
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), Error> {
         self.gpu.resize(width, height, scale)?;
+        self.last_composite = None;
+        self.fade = None;
+        if self.history.take().is_some() {
+            self.history_retired_at = self.flight.submitted;
+        }
         self.blitter
             .set_input(&self.gpu.device, &self.gpu.target_view);
         self.config.width = width;
@@ -969,7 +982,7 @@ impl SurfaceRenderer {
         band: (f32, f32),
         frame: SurfaceTexture,
     ) -> Result<(FrameStats, f64), Error> {
-        self.render_surface(scene, None, band, frame, false, false, 1.0)
+        self.render_content(scene, band, frame, ContentFrame::default())
     }
     pub fn render_appearance(
         &mut self,
@@ -978,7 +991,25 @@ impl SurfaceRenderer {
         frame: SurfaceTexture,
         glow: bool,
     ) -> Result<(FrameStats, f64), Error> {
-        self.render_surface(scene, None, band, frame, true, glow, 1.0)
+        self.render_surface(
+            scene,
+            None,
+            band,
+            frame,
+            true,
+            glow,
+            1.0,
+            ContentFrame::default(),
+        )
+    }
+    pub(crate) fn render_content(
+        &mut self,
+        scene: &Scene,
+        band: (f32, f32),
+        frame: SurfaceTexture,
+        content: ContentFrame,
+    ) -> Result<(FrameStats, f64), Error> {
+        self.render_surface(scene, None, band, frame, false, false, 1.0, content)
     }
     #[allow(
         clippy::too_many_arguments,
@@ -992,8 +1023,49 @@ impl SurfaceRenderer {
         frame: SurfaceTexture,
         glow: bool,
         blur: f32,
+        content: ContentFrame,
     ) -> Result<(FrameStats, f64), Error> {
-        self.render_surface(scene, Some(overlay), band, frame, true, glow, blur)
+        self.render_surface(scene, Some(overlay), band, frame, true, glow, blur, content)
+    }
+    pub(crate) fn blending_content(&self) -> bool {
+        self.fade.is_some()
+    }
+    fn prepare_blend(&mut self, content: ContentFrame) -> Option<CompositeFade> {
+        match content.update {
+            ContentUpdate::Keep => self.fade,
+            ContentUpdate::Clear => None,
+            ContentUpdate::Fade => {
+                let last = self.last_composite?;
+                if self.history.is_none() {
+                    if self.completed() < self.history_retired_at
+                        || !blend_extent_fits(self.gpu.width, self.gpu.height)
+                    {
+                        return None;
+                    }
+                    self.history = Some(BlendHistory::new(&self.gpu, &self.blitter));
+                }
+                let outgoing = match last {
+                    CompositeImage::History(index) => index,
+                    CompositeImage::Current => {
+                        // Capture before Vello and the filter overwrite the current target.
+                        let history = self.history.as_ref().expect("allocated blend history");
+                        let mut encoder =
+                            self.gpu.device.create_command_encoder(&Default::default());
+                        encoder.copy_texture_to_texture(
+                            self.gpu.target.as_image_copy(),
+                            history.textures[0].as_image_copy(),
+                            self.gpu.target.size(),
+                        );
+                        self.gpu.queue.submit([encoder.finish()]);
+                        0
+                    }
+                };
+                Some(CompositeFade {
+                    outgoing,
+                    started_ms: content.native_ms,
+                })
+            }
+        }
     }
     #[allow(
         clippy::too_many_arguments,
@@ -1008,6 +1080,7 @@ impl SurfaceRenderer {
         appearance: bool,
         glow: bool,
         blur: f32,
+        content: ContentFrame,
     ) -> Result<(FrameStats, f64), Error> {
         // All shared texture accesses and Vello pool reuse are ordered on one
         // queue. wgpu retains submitted resources. No GPU wait in live render.
@@ -1031,15 +1104,29 @@ impl SurfaceRenderer {
         } else {
             None
         };
+        let mut fade = self.prepare_blend(content);
         let stats = self
             .gpu
             .render_frame_with_overlay(scene, overlay, band, blur, false, appearance, glow)?;
         let start = Instant::now();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.blitter.copy(
-            &mut encoder,
-            &frame.texture.create_view(&Default::default()),
-        );
+        let output = frame.texture.create_view(&Default::default());
+        let mut last = CompositeImage::Current;
+        if let Some(active) = fade {
+            let amount = active.amount(content.native_ms);
+            if amount < 1.0 {
+                let history = self.history.as_ref().expect("active blend history");
+                let index = history.encode(&mut encoder, active.outgoing, amount);
+                self.blitter
+                    .copy_from(&mut encoder, &output, &history.blit[index]);
+                last = CompositeImage::History(index);
+            } else {
+                fade = None;
+            }
+        }
+        if matches!(last, CompositeImage::Current) {
+            self.blitter.copy(&mut encoder, &output);
+        }
         #[cfg(feature = "dev-frame-trace")]
         if let Some(index) = trace_slot
             && let Some(slots) = &self.trace_gpu
@@ -1072,7 +1159,124 @@ impl SurfaceRenderer {
             }
         }
         self.gpu.check_error()?;
+        self.last_composite = Some(last);
+        self.fade = fade;
         Ok((stats, start.elapsed().as_secs_f64() * 1000.0))
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ContentUpdate {
+    #[default]
+    Keep,
+    Fade,
+    Clear,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ContentFrame {
+    pub update: ContentUpdate,
+    pub native_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+enum CompositeImage {
+    Current,
+    History(usize),
+}
+
+const CONTENT_FADE_MS: f64 = 180.0;
+const BLEND_HISTORY_BYTES: u64 = 40 * 1024 * 1024;
+
+fn blend_extent_fits(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) <= BLEND_HISTORY_BYTES / (2 * 4)
+}
+
+#[derive(Clone, Copy)]
+struct CompositeFade {
+    outgoing: usize,
+    started_ms: f64,
+}
+
+impl CompositeFade {
+    fn amount(self, native_ms: f64) -> f32 {
+        let t = ((native_ms - self.started_ms) / CONTENT_FADE_MS).clamp(0.0, 1.0);
+        (t * t * (3.0 - 2.0 * t)) as f32
+    }
+}
+
+struct BlendHistory {
+    textures: [Texture; 2],
+    views: [TextureView; 2],
+    blit: [BindGroup; 2],
+    groups: [BindGroup; 2],
+    pipeline: RenderPipeline,
+}
+
+impl BlendHistory {
+    fn new(gpu: &Gpu, blitter: &SurfaceBlit) -> Self {
+        let device = &gpu.device;
+        let textures = std::array::from_fn(|_| {
+            device.create_texture(&TextureDescriptor {
+                label: Some("lyric content blend history"),
+                size: gpu.target.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        });
+        let views = textures
+            .each_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        let pipeline = surface_pipeline(
+            device,
+            TextureFormat::Rgba8Unorm,
+            "lyric content blend",
+            "vs_blend",
+            "fs_blend",
+        );
+        let layout = pipeline.get_bind_group_layout(0);
+        let groups = std::array::from_fn(|outgoing| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("lyric content blend inputs"),
+                layout: &layout,
+                entries: &[
+                    view_entry(0, &gpu.target_view),
+                    view_entry(1, &views[outgoing]),
+                ],
+            })
+        });
+        let blit = views
+            .each_ref()
+            .map(|view| SurfaceBlit::input_group(device, &blitter.layout, view));
+        Self {
+            textures,
+            views,
+            blit,
+            groups,
+            pipeline,
+        }
+    }
+
+    fn encode(&self, encoder: &mut CommandEncoder, outgoing: usize, amount: f32) -> usize {
+        let output = 1 - outgoing;
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("lyric content blend"),
+            color_attachments: &[Some(surface_attachment(&self.views[output]))],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.groups[outgoing], &[]);
+        // Pass the weight through the instance index without a per-frame
+        // uniform upload or staging allocation. Precision exceeds RGBA8.
+        let step = (amount * f32::from(u16::MAX)).round() as u32;
+        pass.draw(0..3, step..step + 1);
+        output
     }
 }
 impl Drop for SurfaceRenderer {
@@ -1112,37 +1316,63 @@ struct SurfaceBlit {
     layout: BindGroupLayout,
     group: BindGroup,
 }
+fn surface_pipeline(
+    device: &Device,
+    format: TextureFormat,
+    label: &str,
+    vertex: &str,
+    fragment: &str,
+) -> RenderPipeline {
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("lyric surface compositing"),
+        source: ShaderSource::Wgsl(include_str!("surface.wgsl").into()),
+    });
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some(vertex),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+fn surface_attachment(view: &TextureView) -> RenderPassColorAttachment<'_> {
+    RenderPassColorAttachment {
+        view,
+        resolve_target: None,
+        depth_slice: None,
+        ops: Operations {
+            load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: StoreOp::Store,
+        },
+    }
+}
 impl SurfaceBlit {
     fn new(device: &Device, format: TextureFormat, input: &TextureView) -> Self {
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("linear premultiplied to encoded premultiplied sRGB surface"),
-            source: ShaderSource::Wgsl(include_str!("surface.wgsl").into()),
-        });
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("transparent surface copy"),
-            layout: None,
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = surface_pipeline(
+            device,
+            format,
+            "transparent surface copy",
+            "vs_main",
+            "fs_main",
+        );
         let layout = pipeline.get_bind_group_layout(0);
         let group = Self::input_group(device, &layout, input);
         Self {
@@ -1162,27 +1392,110 @@ impl SurfaceBlit {
         self.group = Self::input_group(device, &self.layout, input);
     }
     fn copy(&self, encoder: &mut CommandEncoder, output: &TextureView) {
+        self.copy_from(encoder, output, &self.group);
+    }
+    fn copy_from(&self, encoder: &mut CommandEncoder, output: &TextureView, input: &BindGroup) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("premultiplied sRGB copy, no blending"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: output,
-                resolve_target: None,
-                depth_slice: None,
-                ops: Operations {
-                    load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: StoreOp::Store,
-                },
-            })],
+            color_attachments: &[Some(surface_attachment(output))],
             ..Default::default()
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_bind_group(0, input, &[]);
         pass.draw(0..3, 0..1);
     }
 }
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[test]
+    fn content_blend_clock_and_retained_texture_budget_are_bounded() {
+        let fade = CompositeFade {
+            outgoing: 0,
+            started_ms: 1000.0,
+        };
+        assert_eq!(fade.amount(995.0), 0.0);
+        assert_eq!(fade.amount(1000.0), 0.0);
+        assert_eq!(fade.amount(1090.0), 0.5);
+        assert_eq!(fade.amount(1180.0), 1.0);
+        assert!(blend_extent_fits(1440, 3200));
+        assert!(blend_extent_fits(2048, 2560));
+        assert!(!blend_extent_fits(2048, 2561));
+        assert!(!blend_extent_fits(8192, 8192));
+    }
+
+    #[test]
+    #[ignore = "requires a working Vulkan adapter; run explicitly for host pixel proof"]
+    fn interrupted_content_blend_keeps_the_last_premultiplied_frame() {
+        use vello::{
+            kurbo::{Affine, Rect},
+            peniko::Fill,
+        };
+
+        // The real composite fades both edges over 30 px. Sample the interior.
+        let mut gpu = pollster::block_on(Gpu::new(64, 64)).unwrap();
+        let pixel_offset = 4 * (32 * 64 + 32);
+        let blit = SurfaceBlit::new(&gpu.device, TextureFormat::Rgba8Unorm, &gpu.target_view);
+        let history = BlendHistory::new(&gpu, &blit);
+        let output = gpu.device.create_texture(&TextureDescriptor {
+            label: Some("content blend proof"),
+            size: gpu.target.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let output_view = output.create_view(&Default::default());
+        let paint = |gpu: &mut Gpu, color| {
+            let mut scene = Scene::new();
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                color,
+                None,
+                &Rect::new(0.0, 0.0, 64.0, 64.0),
+            );
+            gpu.render_frame(&scene, (0.0, 64.0), false, false, false, false)
+                .unwrap();
+        };
+        paint(&mut gpu, Color::from_rgba8(255, 0, 0, 128));
+        let red = gpu.read_pixels().unwrap();
+        assert_eq!(&red[pixel_offset..][..4], &[128, 0, 0, 128]);
+        let mut capture = gpu.device.create_command_encoder(&Default::default());
+        capture.copy_texture_to_texture(
+            gpu.target.as_image_copy(),
+            history.textures[0].as_image_copy(),
+            gpu.target.size(),
+        );
+        gpu.queue.submit([capture.finish()]);
+
+        let blend = |gpu: &Gpu, outgoing, amount| {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let written = history.encode(&mut encoder, outgoing, amount);
+            blit.copy_from(&mut encoder, &output_view, &history.blit[written]);
+            gpu.queue.submit([encoder.finish()]);
+            (written, gpu.read_texture(&output).unwrap())
+        };
+        paint(&mut gpu, Color::from_rgba8(0, 255, 0, 128));
+        let green = gpu.read_pixels().unwrap();
+        assert_eq!(&green[pixel_offset..][..4], &[0, 128, 0, 128]);
+        let (last, middle) = blend(&gpu, 0, 0.5);
+        let pixel = &middle[pixel_offset..][..4];
+        for index in [0, 1] {
+            assert!(pixel[index].abs_diff(94) <= 2, "{pixel:?}");
+        }
+        assert_eq!(pixel[2], 0);
+        assert!(pixel[3].abs_diff(128) <= 1);
+
+        paint(&mut gpu, Color::from_rgba8(0, 0, 255, 192));
+        let (restarted, first_after_interrupt) = blend(&gpu, last, 0.0);
+        assert_ne!(restarted, last);
+        assert_eq!(first_after_interrupt, middle);
+    }
+
     #[test]
     #[ignore = "requires a working Vulkan adapter; run explicitly for host pixel proof"]
     fn credits_pixels_bypass_glow_and_blur_and_static_empty_replaces_prior_frame() {

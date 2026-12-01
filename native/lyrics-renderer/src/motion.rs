@@ -340,6 +340,16 @@ impl FollowScroll {
         self.drag_raw = self.position;
     }
 
+    /// Seed ordinary follow at a mapped visible pose after replacing geometry.
+    /// A new command retargets from here without using the old row trajectories.
+    pub(crate) fn restore_follow_position(&mut self, position: f64) {
+        self.position = position;
+        self.target = position;
+        self.command_offset = position;
+        self.from = position;
+        self.armed = false;
+    }
+
     /// Update the manual coordinate system without changing ownership or
     /// momentum. Preserve any rubber-band displacement during measurement.
     pub(crate) fn relocate_manual(&mut self, position: f64, max: f64, viewport: f64) {

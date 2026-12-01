@@ -21,25 +21,45 @@ const code = buildSync({
 
 function load(available, live) {
   const effects = [];
+  const hooks = [];
+  let hookIndex = 0;
   const jsx = (type, props) => ({ type, props });
-  const rejectLiveInput = () => assert.fail('A demo must use its own inputs');
-  const liveState = live ?? new Proxy({}, { get: rejectLiveInput });
+  const rejectLiveInput = () => assert.fail('A demo must neither read nor subscribe to the live player');
   const mocks = {
     react: {
-      memo: fn => fn, useMemo: fn => fn(), useCallback: fn => fn, useRef: current => ({ current }),
-      useState: initial => [initial, () => {}], useEffect: fn => effects.push(fn), useLayoutEffect: () => {},
+      memo: fn => fn, useMemo: fn => fn(), useCallback: fn => fn,
+      useRef: current => hooks[hookIndex++] ??= { current },
+      useState(initial) {
+        const slot = hooks[hookIndex++] ??= { value: typeof initial === 'function' ? initial() : initial };
+        return [slot.value, next => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+      },
+      useSyncExternalStore(subscribe, getSnapshot) {
+        const index = hookIndex++;
+        const previous = hooks[index];
+        if (previous?.subscribe !== subscribe) {
+          const slot = { subscribe, snapshot: getSnapshot() };
+          hooks[index] = slot;
+          effects.push(() => {
+            previous?.unsubscribe?.();
+            slot.unsubscribe = subscribe(() => { slot.snapshot = getSnapshot(); });
+          });
+        }
+        return hooks[index].snapshot = getSnapshot();
+      },
+      useEffect: fn => effects.push(fn), useLayoutEffect: () => {},
     },
     'react/jsx-runtime': { jsx, jsxs: jsx },
     'react-native': {
       View: 'View', Text: 'Text', ScrollView: 'ScrollView', Platform: { OS: 'ios' },
+      AccessibilityInfo: { isReduceMotionEnabled: async () => true, addEventListener: () => ({ remove() {} }) },
       AppState: { addEventListener: live ? () => ({ remove() {} }) : rejectLiveInput }, StyleSheet: { create: styles => styles },
       PanResponder: { create: () => ({ panHandlers: {} }) }, useWindowDimensions: () => ({ width: 390, height: 844 }),
     },
     'expo-modules-core': {
-      requireOptionalNativeModule: () => available ? { abiVersion: () => 11, monotonicMs: () => 9000 } : null,
+      requireOptionalNativeModule: () => available ? { abiVersion: () => 11, monotonicMs: () => 9000, contentTransitionAvailable: () => true } : null,
       requireNativeViewManager: () => 'NativeView',
     },
-    '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(liveState), {
+    '@/store/playback-store': { usePlaybackStore: Object.assign(live ? select => select(live) : rejectLiveInput, {
       getState: live ? () => live : rejectLiveInput, subscribe: live ? () => () => {} : rejectLiveInput,
     }) },
   };
@@ -48,7 +68,14 @@ function load(available, live) {
     module, exports: module.exports, require: name => mocks[name] ?? require(name),
     __DEV__: false, performance: { now: () => 3000 }, Intl, setTimeout, clearTimeout,
   });
-  return { ...module.exports, effects };
+  return {
+    ...module.exports,
+    RustLyricsView: props => {
+      hookIndex = 0;
+      return module.exports.RustLyricsView(props);
+    },
+    effects,
+  };
 }
 
 function nodes(node, type) {

@@ -42,14 +42,15 @@ if (!/external fun fillMetrics\(owner: Long, out: DoubleArray\): Boolean\b/.test
 const draw = owner.match(/\bfun draw\([^\n]+ = worker\.post \{([\s\S]*?)\n  \}/)?.[1] || "";
 if (!/private val metricsBuffer = DoubleArray\(RustBridge\.METRIC_SLOT_COUNT\)/.test(owner) ||
     /\bDoubleArray\s*\(/.test(draw) ||
-    !/val m = metricsBuffer\s+if \(!RustBridge\.fillMetrics\(handle, m\)\) \{ failure\(\); return@post \}\s+animating = m\[/.test(draw)) {
+    !/val m = metricsBuffer\s+if \(!RustBridge\.fillMetrics\(handle, m\)\) \{ failure\(\); return@post \}\s+if \(result == 0\) renderedGeneration = m\[RustBridge\.M_GENERATION\]\.toLong\(\)\s+animating = m\[/.test(draw) ||
+    !/FrameResult\(result, renderedGeneration, animating, nextCue\)/.test(draw)) {
   errs.push("worker draw must reuse the owner metrics buffer and handle failure before reading slots");
 }
 if (/textureView\.visibility\s*=/.test(view)) errs.push("TextureView must stay VISIBLE; use alpha");
 // Settings must hide the retained texture even when a worker frame arrives late.
 const viewMethod = (name) => view.match(new RegExp("\\bfun " + name + "\\([\\s\\S]*?\\n  \\}"))?.[0] || "";
 const presentation = viewMethod("updatePresentationVisibility");
-const alphaWrites = view.match(/textureView\.alpha\s*=/g) || [];
+const alphaWrites = view.match(/textureView\.alpha\s*=(?!=)/g) || [];
 if (alphaWrites.length !== 1 || !/textureView\.alpha = if \(presentable\) 1f else 0f/.test(presentation)) {
   errs.push("all texture alpha writes must use the centralized presentation gate");
 }
@@ -64,10 +65,15 @@ for (const name of ["onSurfaceTextureAvailable", "onSurfaceTextureDestroyed"]) {
 }
 if (!/private var displayedGeneration = -1L/.test(view)) errs.push("a new view must start without presented content");
 const frame = viewMethod("onFrame");
-if (!/session != epoch/.test(frame) || !/frameRevision != requestedRevision \|\| r\.generation != generation/.test(frame) ||
-    !/displayedGeneration = r\.generation/.test(frame) ||
-    frame.lastIndexOf("lifecycle()") < frame.indexOf("displayedGeneration = r.generation")) {
-  errs.push("frame completion must validate its session and revision, then apply the presentation lifecycle");
+if (!/if \(session != epoch\) return[\s\S]*?if \(failed\) return[\s\S]*?if \(frameRevision != requestedRevision \|\| r\.generation != generation\) \{ lifecycle\(\); return \}[\s\S]*?0 -> \{[\s\S]*?displayedGeneration = r\.generation[\s\S]*?lifecycle\(\)/.test(frame)) {
+  errs.push("only a successful frame matching the current session, revision and generation may update presentation");
+}
+const setTrack = viewMethod("setTrack");
+const trackChange = setTrack.match(/if \((nextTrackId[^\n]+)\) \{([^}]+)\}/);
+if (!trackChange || !/displayedGeneration = -1L/.test(trackChange[2]) ||
+    (setTrack.match(/displayedGeneration\s*=/g) || []).length !== 1 ||
+    setTrack.indexOf("updatePresentationVisibility()") < setTrack.indexOf("displayedGeneration = -1L")) {
+  errs.push("setTrack must invalidate old pixels on an identity change before applying the presentation gate");
 }
 // Exercise the actual Kotlin Boolean expression, which also uses valid JS syntax.
 const gate = presentation.match(/val presentable = ([\s\S]*?)\n    textureView\.alpha/);
@@ -86,9 +92,21 @@ if (!gate) {
   expectPresentation("inactive retained content", { enabled: false }, false);
   expectPresentation("late current frame while inactive", { enabled: false, displayedGeneration: 7 }, false);
   expectPresentation("reactivation with current content", { enabled: true }, true);
-  expectPresentation("reactivation with stale content", { enabled: true, generation: 8 }, false);
+  if (trackChange) {
+    const changesInstance = new Function("nextTrackId", "trackId", "nextEpoch", "renderEpoch", "return (" + trackChange[1] + ");");
+    for (const [label, nextTrackId, nextEpoch, expected] of [
+      ["same-instance revision", "song", 1, true],
+      ["different track", "other", 1, false],
+      ["coalesced return to the same track ID", "song", 2, false],
+    ]) {
+      const displayedGeneration = changesInstance(nextTrackId, "song", nextEpoch, 1) ? -1 : 7;
+      expectPresentation("reactivation after " + label, { enabled: true, displayedGeneration, generation: 8 }, expected);
+    }
+  }
   expectPresentation("new surface without a frame", { displayedGeneration: -1, generation: 0 }, false);
-  for (const patch of [{ attached: false }, { foreground: false }, { failed: true }, { surfaceWaiting: true }, { owner: null }]) {
+  expectPresentation("surface retry retains an already presented same-instance frame", { surfaceWaiting: true }, true);
+  expectPresentation("surface retry before the first eligible frame stays hidden", { surfaceWaiting: true, displayedGeneration: -1 }, false);
+  for (const patch of [{ attached: false }, { foreground: false }, { failed: true }, { owner: null }]) {
     expectPresentation("late frame while " + JSON.stringify(patch), { ...patch, displayedGeneration: 7 }, false);
   }
 }

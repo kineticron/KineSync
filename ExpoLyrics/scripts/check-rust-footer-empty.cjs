@@ -27,6 +27,11 @@ const gestureModule = require('../lib/rust-lyrics-gesture.js');
 const { createRustLyricsGesture } = gestureModule;
 let hooks = [];
 let hookIndex = 0;
+const storeListeners = new Set();
+function subscribeStore(listener) {
+  storeListeners.add(listener);
+  return () => { storeListeners.delete(listener); };
+}
 const react = {
   memo: fn => fn,
   useMemo(fn, deps) {
@@ -41,8 +46,18 @@ const react = {
   useCallback: fn => fn,
   useRef(current) { return hooks[hookIndex++] ??= { current }; },
   useState(initial) {
-    const slot = hooks[hookIndex++] ??= { value: initial };
+    const slot = hooks[hookIndex++] ??= { value: typeof initial === 'function' ? initial() : initial };
     return [slot.value, next => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+  },
+  useSyncExternalStore(subscribe, getSnapshot) {
+    const index = hookIndex++;
+    if (hooks[index]?.subscribe !== subscribe) {
+      hooks[index]?.unsubscribe();
+      const slot = { subscribe, snapshot: getSnapshot() };
+      slot.unsubscribe = subscribe(() => { slot.snapshot = getSnapshot(); });
+      hooks[index] = slot;
+    }
+    return hooks[index].snapshot = getSnapshot();
   },
   useEffect: () => {},
   useLayoutEffect: () => {},
@@ -54,7 +69,7 @@ const imports = {
     StyleSheet: { create: x => x }, useWindowDimensions: () => ({ width: 390, height: 640 }),
     Linking: { openURL: url => { opened.push(url); return Promise.resolve(); } }, PanResponder: { create: handlers => ({ panHandlers: handlers }) } },
   'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 1000 }), requireNativeViewManager: () => 'NativeView' },
-  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), { getState: () => state }) },
+  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), { getState: () => state, subscribe: subscribeStore }) },
   '@/lib/rust-lyrics-protocol': require('../lib/rust-lyrics-protocol.js'),
   '@/lib/rust-lyrics-preparation': prepared.exports,
   '@/lib/rust-lyrics-follow': require('../lib/rust-lyrics-follow.js'),
@@ -84,7 +99,10 @@ const staticLine = { lineStartTime: 0, lineEndTime: 0, syllables: [{ text: 'Plai
 const partialLine = { lineStartTime: 0, lineEndTime: 4000, syllables: [{ text: 'First', startTime: 0, endTime: 4000 }] };
 let renderedState;
 const render = () => {
-  if (renderedState !== state) hooks = [];
+  if (renderedState !== state) {
+    for (const hook of hooks) hook?.unsubscribe?.();
+    hooks = [];
+  }
   renderedState = state;
   hookIndex = 0;
   return nodes(mod.exports.RustLyricsView({ active: true, tapToSeekEnabled: false, onCreditsTimestampPress: position => seek.push(position) }));
@@ -148,7 +166,7 @@ async function tap(target, url) {
   assert.ok(wrap, 'the ready surface accepts gestures');
   wrap.props.onPanResponderGrant({ nativeEvent: { locationX: 45, locationY: 120 } });
   wrap.props.onPanResponderRelease();
-  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(point, [45, 120]);
   gesture.terminate();
 }

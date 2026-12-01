@@ -49,6 +49,8 @@ internal class RustOwner(
   private var handle = 0L
   private var failed = false
   @Volatile private var currentGeneration = 0L
+  private var appliedGeneration = 0L
+  private var appliedRenderEpoch = 0L
   private var appliedTrack = ""
   private var anchor: Anchor? = null
   private var width = 0
@@ -62,7 +64,7 @@ internal class RustOwner(
   private var pendingSnap = false
   private var inputScheduled = false
 
-  private class SurfaceInput(val track: String, val generation: Long, val anchor: Anchor?, val width: Int, val height: Int, val scale: Float)
+  private class SurfaceInput(val track: String, val generation: Long, val renderEpoch: Long, val anchor: Anchor?, val width: Int, val height: Int, val scale: Float)
 
   private fun permitted(rendering: Boolean = false) = synchronized(gate) { !retired && (!rendering || visible) }
   private fun emit(event: Map<String, Any?>) {
@@ -77,25 +79,32 @@ internal class RustOwner(
   private fun applyAnchor(forceSnap: Boolean = false) {
     val a = anchor ?: return
     if (handle == 0L) return
-    if (RustBridge.setAnchor(handle, a.generation, a.sequence, a.positionMs, a.nativeMs, RustBridge.nowMs(),
-        a.playing, a.rate, a.snap || forceSnap) < 0) failure()
+    val snap = a.snap || forceSnap
+    val result = RustBridge.setAnchor(handle, a.generation, a.sequence, a.positionMs, a.nativeMs, RustBridge.nowMs(),
+        a.playing, a.rate, snap)
+    if (result < 0) failure()
+    if (result == 0 && snap && appliedRenderEpoch != 0L) {
+      emit(mapOf("state" to "snapApplied", "sequence" to a.sequence, "renderEpoch" to appliedRenderEpoch))
+    }
   }
 
-  fun update(track: String, generation: Long, anchor: Anchor?, width: Int, height: Int, scale: Float) =
-    enqueue(SurfaceInput(track, generation, anchor, width, height, scale), null)
+  fun update(track: String, generation: Long, renderEpoch: Long, anchor: Anchor?, width: Int, height: Int, scale: Float) =
+    enqueue(SurfaceInput(track, generation, renderEpoch, anchor, width, height, scale), null)
   fun setAnchor(value: Anchor) = enqueue(null, value)
 
   // Gestures bypass the coalescer so deltas stay in touch order.
-  private fun post(block: () -> Unit) = worker.post { if (permitted() && handle != 0L && !failed) block() }
-  fun setFollowing(v: Boolean) = post { if (RustBridge.setFollowing(handle, v) < 0) failure() }
-  fun scrollBy(dy: Double) { if (dy.isFinite()) post { if (RustBridge.scrollBy(handle, dy) < 0) failure() } }
-  fun fling(v: Double, nativeMs: Double, done: (Boolean) -> Unit) { if (v.isFinite() && nativeMs.isFinite() && nativeMs >= 0.0) post {
+  private fun post(generation: Long, block: () -> Unit) = worker.post {
+    if (permitted() && handle != 0L && !failed && appliedGeneration == generation) block()
+  }
+  fun setFollowing(v: Boolean, generation: Long) = post(generation) { if (RustBridge.setFollowing(handle, v) < 0) failure() }
+  fun scrollBy(dy: Double, generation: Long) { if (dy.isFinite()) post(generation) { if (RustBridge.scrollBy(handle, dy) < 0) failure() } }
+  fun fling(v: Double, nativeMs: Double, generation: Long, done: (Boolean) -> Unit) { if (v.isFinite() && nativeMs.isFinite() && nativeMs >= 0.0) post(generation) {
     val result = RustBridge.fling(handle, v, nativeMs)
     if (result < 0) failure()
     else { val resumed = result == 1; main.post { done(resumed) } }
   } }
-  fun hitTest(x: Double, y: Double, done: (Int) -> Unit) = worker.post {
-    val idx = if (permitted() && handle != 0L && !failed) RustBridge.hitTest(handle, x, y) else -1
+  fun hitTest(x: Double, y: Double, generation: Long, done: (Int) -> Unit) = worker.post {
+    val idx = if (permitted() && handle != 0L && !failed && appliedGeneration == generation) RustBridge.hitTest(handle, x, y) else -1
     main.post { done(idx) }
   }
   fun copyLayout(done: (String?) -> Unit) = worker.post {
@@ -109,7 +118,11 @@ internal class RustOwner(
     synchronized(gate) {
       if (retired) return
       if (update != null) pendingUpdate = update
-      if (a != null) { pendingAnchor = a; pendingSnap = pendingSnap || a.snap }
+      val previous = pendingAnchor
+      if (a != null && a.sequence > (previous?.sequence ?: 0)) {
+        pendingSnap = a.snap || (previous?.generation == a.generation && pendingSnap)
+        pendingAnchor = a
+      }
       schedule = !inputScheduled
       inputScheduled = true
     }
@@ -123,24 +136,27 @@ internal class RustOwner(
       pendingSnap = false; pendingUpdate = null; pendingAnchor = null; inputScheduled = false
     }
     if (!permitted()) return
-    if (update != null) applyUpdate(update, forceSnap)
-    if (a != null && !failed && a.generation == currentGeneration && a.sequence > (anchor?.sequence ?: 0)) {
+    if (update != null) {
+      applyUpdate(update, a, forceSnap)
+    } else if (a != null && !failed && a.generation == currentGeneration && a.sequence > (anchor?.sequence ?: 0)) {
       anchor = a
       applyAnchor(forceSnap)
     }
   }
 
-  private fun applyUpdate(u: SurfaceInput, forceSnap: Boolean) {
-    if (!permitted()) return
+  private fun applyUpdate(u: SurfaceInput, queuedAnchor: Anchor?, forceSnap: Boolean) {
+    if (!permitted() || u.generation < currentGeneration) return
     if (failed) {
       if (u.generation <= currentGeneration) return
       if (handle != 0L) { RustBridge.destroy(handle); handle = 0 }
       surface?.release(); surface = null
-      failed = false; appliedTrack = ""
+      failed = false; appliedTrack = ""; appliedGeneration = 0; appliedRenderEpoch = 0
     }
     if (u.generation != currentGeneration) { currentGeneration = u.generation; anchor = null }
     val ua = u.anchor
     if (ua != null && ua.generation == currentGeneration && ua.sequence >= (anchor?.sequence ?: 0)) anchor = ua
+    if (queuedAnchor != null && queuedAnchor.generation == currentGeneration &&
+      queuedAnchor.sequence >= (anchor?.sequence ?: 0)) anchor = queuedAnchor
     if (u.width <= 0 || u.height <= 0) return
     val w = minOf(8192, u.width); val h = minOf(8192, u.height)
     if (handle == 0L) {
@@ -161,17 +177,22 @@ internal class RustOwner(
     }
     width = u.width; height = u.height; scale = u.scale
     if (u.track.isNotEmpty() && u.track != appliedTrack) {
-      if (RustBridge.setTrack(handle, u.track.toByteArray(Charsets.UTF_8)) < 0) { failure(); return }
+      val result = RustBridge.setTrack(handle, u.track.toByteArray(Charsets.UTF_8))
+      if (result < 0) { failure(); return }
+      if (result != 0) return
       appliedTrack = u.track
+      appliedGeneration = u.generation
+      appliedRenderEpoch = u.renderEpoch
       emit(mapOf("state" to "ready", "message" to "Rust Vulkan surface and live track ready"))
     }
-    applyAnchor(forceSnap)
+    applyAnchor(forceSnap && queuedAnchor?.generation == currentGeneration)
   }
 
   fun setVisible(v: Boolean) = synchronized(gate) { visible = v }
 
   fun draw(targetMs: Double, resumeStepMs: Double, done: (FrameResult) -> Unit) = worker.post {
     var result = 1; var animating = false; var nextCue = -1.0
+    var renderedGeneration = currentGeneration
     try {
       if (!permitted(true) || failed || handle == 0L) return@post
       val sampled = RustBridge.nowMs()
@@ -179,6 +200,7 @@ internal class RustOwner(
       if (result < 0) { failure(); return@post }
       val m = metricsBuffer
       if (!RustBridge.fillMetrics(handle, m)) { failure(); return@post }
+      if (result == 0) renderedGeneration = m[RustBridge.M_GENERATION].toLong()
       animating = m[RustBridge.M_ANIMATING] != 0.0
       nextCue = m[RustBridge.M_NEXT_CUE]
       if (BuildConfig.DEBUG && result == 0) {
@@ -208,7 +230,7 @@ internal class RustOwner(
         ))
       }
     } finally {
-      val r = FrameResult(result, currentGeneration, animating, nextCue)
+      val r = FrameResult(result, renderedGeneration, animating, nextCue)
       main.post { done(r) }
     }
   }

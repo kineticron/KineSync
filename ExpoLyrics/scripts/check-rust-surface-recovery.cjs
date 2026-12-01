@@ -68,8 +68,28 @@ assert.match(view, /result == 2 \{\s*self\.scheduleRetry\(revision: requestedRev
 assert.match(view, /result == 1 \{\s*\/\/[^\n]+\s*self\.retryBlocked = true/);
 assert.match(view, /result == 0 \{[\s\S]*self\.retryCount = 0\s*self\.metal\.isHidden = false[\s\S]*self\.surfaceWaiting = false/);
 assert.match(view, /if !visible \{ cancelRetry\(\)/, 'inactive, hidden and failed surfaces cancel');
-assert.match(view, /if window == nil \{\s*link\?\.invalidate\(\); link = nil\s*cancelRetry\(\)/, 'detach cancels');
+assert.match(view, /if window == nil \{\s*panIdentity = nil\s*link\?\.invalidate\(\); link = nil\s*cancelRetry\(\)\s*cancelCue\(\)/,
+  'detach invalidates pan ownership and cancels the display link, retries and cues');
 assert.match(view, /frameRevision &\+= 1\s*retryCount = 0\s*retryBlocked = false\s*cancelRetry\(\)/, 'new input cancels');
 assert.match(view, /private func cancelRetry\(\) \{\s*retryWork\?\.cancel\(\); retryWork = nil/, 'cancellation clears the pending work');
 assert.match(view, /event\["state"\] as\? String == "error" \{\s*self\.failed = true; self\.metal\.isHidden = true\s*self\.lifecycle\(\)/, 'fatal errors shut down recovery');
+const acceptTrack = view.slice(view.indexOf('  func setTrack('), view.indexOf('  func setFrameTrace('));
+assert.match(acceptTrack, /if identity\.track_id != trackId \|\| identity\.render_epoch != renderEpoch \{[\s\S]*displayedGeneration = 0\s*metal\.isHidden = true/);
+assert.equal((acceptTrack.match(/metal\.isHidden = true/g) ?? []).length, 1, 'same-track revisions never hide Metal');
+assert.match(view, /self\.frameRevision == requestedRevision, renderedGeneration == self\.generation, self\.surfaceVisible/);
+assert.match(swift, /if result == 0 \{ renderedGeneration = m\.generation \}/, 'present callbacks carry the Rust generation');
+assert.match(view, /self\.generation == requestedGeneration, self\.displayedGeneration == requestedGeneration/);
+
+const androidDir = '../modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics';
+const android = fs.readFileSync(path.join(__dirname, androidDir, 'KineSyncRustLyricsView.kt'), 'utf8');
+const androidOwner = fs.readFileSync(path.join(__dirname, androidDir, 'RustOwner.kt'), 'utf8');
+const androidTrack = android.slice(android.indexOf('  fun setTrack('), android.indexOf('  fun copyLayout('));
+assert.match(androidTrack, /if \(nextTrackId != trackId \|\| nextEpoch != renderEpoch\) \{[\s\S]*displayedGeneration = -1L/);
+assert.equal((androidTrack.match(/displayedGeneration = -1L/g) ?? []).length, 1);
+assert.match(android, /owner != null && displayedGeneration >= 0/, 'an applied revision keeps the last same-track frame visible');
+assert.match(android, /frameRevision != requestedRevision \|\| r\.generation != generation/);
+assert.match(androidOwner, /if \(result == 0\) renderedGeneration = m\[RustBridge\.M_GENERATION\]\.toLong\(\)/);
+assert.match(android, /if \(failed \|\| session != requestedSession \|\| generation != requestedGeneration \|\| displayedGeneration != requestedGeneration\) \{\s*promise.resolve\(-1\)/);
+assert.match(swift, /if result == 0, snap, let appliedRenderEpoch \{\s*emit\(\["state": "snapApplied", "sequence": anchor\.sequence, "renderEpoch": appliedRenderEpoch\]\)/);
+assert.match(androidOwner, /if \(result == 0 && snap && appliedRenderEpoch != 0L\) \{\s*emit\(mapOf\("state" to "snapApplied", "sequence" to a\.sequence, "renderEpoch" to appliedRenderEpoch\)\)/);
 console.log('Rust iOS surface recovery PASS');

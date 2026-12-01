@@ -104,11 +104,16 @@ const compiled = transformSync(fs.readFileSync(path.join(app, 'components/lyrics
 const jsx = (type, props) => ({ type, props: props || {} });
 const gestureModule = require('../lib/rust-lyrics-gesture.js');
 const followModule = require('../lib/rust-lyrics-follow.js');
-const line = { lineStartTime: 0, lineEndTime: 1000, syllables: [{ text: 'Word', startTime: 0, endTime: 1000 }] };
+const line = { lineStartTime: 0, lineEndTime: 1000, translatedText: 'Translation', syllables: [{ text: 'Word', startTime: 0, endTime: 1000 }] };
 let store;
 let parentFollow = true;
 let hooks = [];
 let hookIndex = 0;
+const storeListeners = new Set();
+function subscribeStore(listener) {
+  storeListeners.add(listener);
+  return () => { storeListeners.delete(listener); };
+}
 let layoutEffects = [];
 const react = {
   memo: fn => fn,
@@ -124,8 +129,18 @@ const react = {
   useCallback: fn => fn,
   useRef(current) { return hooks[hookIndex++] ??= { current }; },
   useState(initial) {
-    const slot = hooks[hookIndex++] ??= { value: initial };
+    const slot = hooks[hookIndex++] ??= { value: typeof initial === 'function' ? initial() : initial };
     return [slot.value, next => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+  },
+  useSyncExternalStore(subscribe, getSnapshot) {
+    const index = hookIndex++;
+    if (hooks[index]?.subscribe !== subscribe) {
+      hooks[index]?.unsubscribe();
+      const slot = { subscribe, snapshot: getSnapshot() };
+      slot.unsubscribe = subscribe(() => { slot.snapshot = getSnapshot(); });
+      hooks[index] = slot;
+    }
+    return hooks[index].snapshot = getSnapshot();
   },
   useEffect: () => {},
   useLayoutEffect(effect, deps) {
@@ -145,8 +160,8 @@ const imports = {
   'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: 'ios' }, AppState: {},
     StyleSheet: { create: x => x }, useWindowDimensions: () => ({ width: 390, height: 640 }),
     Linking: { openURL: () => Promise.resolve() }, PanResponder: { create: handlers => ({ panHandlers: handlers }) } },
-  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 1000 }), requireNativeViewManager: () => 'NativeView' },
-  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(store), { getState: () => store, subscribe: () => () => {} }) },
+  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 1000, contentTransitionAvailable: () => true }), requireNativeViewManager: () => 'NativeView' },
+  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(store), { getState: () => store, subscribe: subscribeStore }) },
   '@/lib/rust-lyrics-protocol': require('../lib/rust-lyrics-protocol.js'),
   '@/lib/rust-lyrics-preparation': prepared.exports,
   '@/lib/rust-lyrics-follow': followModule,
@@ -166,9 +181,10 @@ function nodes(node) {
   if (Array.isArray(node)) return node.flatMap(nodes);
   return [node, ...nodes(node.props?.children)];
 }
-function flush() { return Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve()); }
+function flush() { return new Promise(resolve => setImmediate(resolve)); }
 
-function createWiring(style = 'spicy', platform = 'ios') {
+function createWiring(style = 'spicy', platform = 'ios', hitTest = () => Promise.resolve(0)) {
+  for (const hook of hooks) hook?.unsubscribe?.();
   imports['react-native'].Platform.OS = platform;
   store = {
     currentTrack: { id: 'track-a', durationMs: 240000 }, lyrics: [line], lyricsMetadata: {}, lyricsSource: '', lyricsStatusMessage: '',
@@ -177,14 +193,18 @@ function createWiring(style = 'spicy', platform = 'ios') {
   parentFollow = true;
   hooks = [];
   let reveal = false;
+  let latestNativeView;
+  let acknowledgeSnaps = true;
   const presses = [];
   const props = { active: true, tapToSeekEnabled: true, autoFollowEnabled: true,
     shouldRevealTap: () => reveal, onLinePress: line => presses.push(line),
     onAutoFollowChange: enabled => { parentFollow = enabled; }, onUserInteraction: () => {}, resumeAutoFollowSignal: 0 };
   const render = () => {
+    for (const listener of storeListeners) listener();
     hookIndex = 0;
     layoutEffects = [];
     const rendered = nodes(RustLyricsView(props));
+    latestNativeView = rendered.find(node => node.type === 'NativeView');
     for (const applyEffect of layoutEffects) applyEffect();
     return rendered;
   };
@@ -210,8 +230,13 @@ function createWiring(style = 'spicy', platform = 'ios') {
       bridge.push({ name: 'reserve', value, epoch, generation });
       return Promise.resolve();
     },
-    hitTest: () => Promise.resolve(0),
-    setAnchor: json => { anchors.push(JSON.parse(json)); return Promise.resolve(); },
+    hitTest,
+    setAnchor: json => {
+      const anchor = JSON.parse(json);
+      anchors.push(anchor);
+      if (anchor.snap && acknowledgeSnaps) acknowledgeSnap(anchor);
+      return Promise.resolve();
+    },
     scrollBy: (delta, epoch, generation) => {
       bridge.push({ name: 'scroll', delta, epoch, generation });
       return Promise.resolve();
@@ -222,8 +247,13 @@ function createWiring(style = 'spicy', platform = 'ios') {
     },
   };
   const status = event => nativeView.props.onStatus({ nativeEvent: event });
+  const acknowledgeSnap = (anchor, epoch = JSON.parse(latestNativeView.props.trackJson).render_epoch) => {
+    latestNativeView.props.onStatus({ nativeEvent: { state: 'snapApplied', generation: anchor.generation, sequence: anchor.sequence, renderEpoch: epoch } });
+  };
   return {
     generation, native, commands, status, anchors, bridge, presses,
+    acknowledgeSnap,
+    deferSnapAcks: () => { acknowledgeSnaps = false; },
     setReveal: value => { reveal = value; },
     deactivate: () => {
       props.active = false;
@@ -405,12 +435,34 @@ for (const style of ['amll', 'spicy']) {
   store.showTranslatedText = false;
   const refreshed = wiring.readyReplacement();
   assert.notEqual(refreshed.generation, wiring.generation);
-  assert.equal(refreshed.snap, style === 'spicy');
+  assert.equal(refreshed.snap, false, 'a same-song packet revision keeps the playback anchor in both styles');
   store.anchorPositionMs = 2000;
   store.lyricsMetadata = { credits: { songwriters: ['Writer'] } };
   assert.equal(wiring.readyReplacement().snap, true, 'a simultaneous seek must still snap');
   store.currentTrack = { ...store.currentTrack, id: 'track-b' };
   assert.equal(wiring.readyReplacement().snap, true, 'a different track must still snap');
+}
+
+{
+  const wiring = createWiring();
+  baseline(wiring);
+  wiring.deferSnapAcks();
+  store.anchorPositionMs = 2000;
+  const seek = wiring.readyReplacement();
+  assert.equal(seek.snap, true);
+  store.showTranslatedText = false;
+  const replayed = wiring.readyReplacement();
+  assert.notEqual(replayed.generation, seek.generation);
+  assert.equal(replayed.snap, true, 'a same-instance revision replays an unacknowledged seek');
+  wiring.acknowledgeSnap(seek);
+  wiring.acknowledgeSnap(replayed, 0);
+  wiring.acknowledgeSnap({ ...replayed, sequence: replayed.sequence - 1 });
+  store.lyricsMetadata = { credits: { songwriters: ['Writer'] } };
+  const latest = wiring.readyReplacement();
+  assert.equal(latest.snap, true, 'stale acknowledgments do not clear a pending seek');
+  wiring.acknowledgeSnap(latest);
+  store.showTranslatedText = true;
+  assert.equal(wiring.readyReplacement().snap, false, 'accepted snap is not replayed again');
 }
 
 // UIKit remains the only movement path on iOS, including termination.
@@ -424,8 +476,8 @@ for (const style of ['amll', 'spicy']) {
 
 // The harness models native state updates and injects Rust's release result.
 // The source predicates above determine which commands/results may apply.
-function androidWiring(style) {
-  const wiring = createWiring(style, 'android');
+function androidWiring(style, hitTest) {
+  const wiring = createWiring(style, 'android', hitTest);
   const state = {
     generation: wiring.generation, session: 1, attached: true, failed: false,
     following: true, ownershipEpoch: 0, gestureEpoch: -1, dragging: false, releasePending: false,
@@ -565,7 +617,7 @@ for (const style of ['spicy', 'amll']) {
 
 assert.match(swift, /lateGestureOwnershipAllowed\(value, gesture: gesture, nextEpoch: nextEpoch, identity: UInt64\(commandGeneration\)\)/);
 assert.match(swift, /emitRecapturedFollow\(\)/);
-assert.match(android, /val releaseMayHaveChangedFollow = releasePending \|\| following != value\s*clearGesture\(\)[\s\S]*?if \(releaseMayHaveChangedFollow\) \{\s*following = value\s*owner\?\.setFollowing\(value\)/);
+assert.match(android, /val releaseMayHaveChangedFollow = releasePending \|\| following != value\s*clearGesture\(\)[\s\S]*?if \(releaseMayHaveChangedFollow\) \{\s*following = value\s*owner\?\.setFollowing\(value, generation\)/);
 assert.match(read('../components/lyrics/rust/rust-lyrics-view.tsx'), /issue\(enabled, followGeneration\.current, true\)/);
 
 (async () => {
@@ -599,6 +651,22 @@ assert.match(read('../components/lyrics/rust/rust-lyrics-view.tsx'), /issue\(ena
   assert.notEqual(staleTap.readyReplacement().generation, staleTap.generation);
   await flush();
   assert.deepEqual(staleTap.presses, [], 'an old async hit cannot seek after a packet replacement');
-  assert.deepEqual(staleTap.bridge.map(command => command.value), [false, false]);
+  assert.deepEqual(staleTap.bridge.map(command => command.value), [false, true, true],
+    'same-song replacement restores the interrupted tap and reasserts follow for the new packet');
+  assert.equal(parentFollow, true);
+
+  for (const index of [0, -1]) {
+    const settledTap = androidWiring('amll', () => Promise.resolve(index));
+    settledTap.grant();
+    await flush();
+    assert.deepEqual(settledTap.bridge.map(command => command.value), [false]);
+    store.showTranslatedText = false;
+    assert.notEqual(settledTap.readyReplacement().generation, settledTap.generation);
+    settledTap.release();
+    await flush();
+    assert.deepEqual(settledTap.presses, [], 'release cannot dispatch a settled hit from the previous packet');
+    assert.deepEqual(settledTap.bridge.map(command => command.value), index === 0 ? [false, true, true] : [false, false]);
+    assert.equal(parentFollow, index === 0, 'a canceled row tap restores follow while a genuine miss stays manual');
+  }
   console.log('Rust follow wiring PASS: UIKit handoff, Android movement and cancellation, and stale ownership across Spicy/AMLL.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

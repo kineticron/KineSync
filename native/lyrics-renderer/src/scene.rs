@@ -383,6 +383,12 @@ struct ManualAnchor {
     fraction: f64,
 }
 
+pub(crate) struct SavedManualAnchor {
+    text: String,
+    start: f64,
+    fraction: f64,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Static shaping parameters are explicit"
@@ -1534,23 +1540,127 @@ impl TrackScene {
         time: f64,
     ) -> Result<f64, Error> {
         self.prepare(time)?;
-        let scroll = scroll.clamp(0.0, previous.max_scroll());
-        let row = previous.first_visible(scroll);
-        let old_top = previous.row_top(row);
-        let old_end = if row + 1 < previous.lines.len() {
-            previous.row_top(row + 1)
+        self.manual_anchor = Some(previous.manual_anchor_at(scroll));
+        self.prepare_manual_viewport(scroll)
+    }
+
+    fn manual_anchor_at(&self, scroll: f64) -> ManualAnchor {
+        if let Some(anchor) = self.manual_anchor {
+            return anchor;
+        }
+        let scroll = scroll.clamp(0.0, self.max_scroll());
+        let row = self.first_visible(scroll);
+        let old_top = self.row_top(row);
+        let old_end = if row + 1 < self.lines.len() {
+            self.row_top(row + 1)
         } else {
-            previous.max_scroll()
+            self.max_scroll()
         };
         let fraction = if old_end > old_top {
             ((scroll - old_top) / (old_end - old_top)).clamp(0.0, 1.0)
         } else {
-            f64::from(row + 1 == previous.lines.len())
+            f64::from(row + 1 == self.lines.len())
         };
-        self.manual_anchor = previous
-            .manual_anchor
-            .or(Some(ManualAnchor { row, fraction }));
+        ManualAnchor { row, fraction }
+    }
+
+    /// Provider upgrades may insert or split rows. Prefer corresponding text
+    /// near its old cue and use the cue alone as a fallback for manual browsing.
+    fn closest_replacement_row(
+        &self,
+        text: &str,
+        start: f64,
+        matching_text: bool,
+    ) -> Option<usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                !matching_text
+                    || (line.text.trim() == text.trim() && (line.start - start).abs() <= 1500.0)
+            })
+            .min_by(|(_, a), (_, b)| (a.start - start).abs().total_cmp(&(b.start - start).abs()))
+            .map(|(row, _)| row)
+    }
+
+    pub(crate) fn remap_replacement_manual(
+        &mut self,
+        previous: &Self,
+        scroll: f64,
+        time: f64,
+    ) -> Result<f64, Error> {
+        self.prepare(time)?;
+        let mut anchor = previous.manual_anchor_at(scroll);
+        let old = &previous.lines[anchor.row];
+        anchor.row = self
+            .closest_replacement_row(&old.text, old.start, true)
+            .or_else(|| self.closest_replacement_row(&old.text, old.start, false))
+            .expect("lyric layout has rows");
+        self.manual_anchor = Some(anchor);
         self.prepare_manual_viewport(scroll)
+    }
+
+    pub(crate) fn save_manual_anchor(&self, scroll: f64) -> SavedManualAnchor {
+        let anchor = self.manual_anchor_at(scroll);
+        let line = &self.lines[anchor.row];
+        SavedManualAnchor {
+            text: line.text.clone(),
+            start: line.start,
+            fraction: anchor.fraction,
+        }
+    }
+
+    pub(crate) fn restore_manual_anchor(
+        &mut self,
+        saved: Option<&SavedManualAnchor>,
+        time: f64,
+    ) -> Result<f64, Error> {
+        self.prepare(time)?;
+        self.manual_anchor = saved.and_then(|anchor| {
+            self.closest_replacement_row(&anchor.text, anchor.start, true)
+                .or_else(|| self.closest_replacement_row(&anchor.text, anchor.start, false))
+                .map(|row| ManualAnchor {
+                    row,
+                    fraction: anchor.fraction,
+                })
+        });
+        let target = self.scroll_target(time);
+        if self.manual_anchor.is_some() {
+            self.prepare_manual_viewport(target)
+        } else {
+            self.prepare_viewport(target)?;
+            Ok(self.scroll_target(time))
+        }
+    }
+
+    pub(crate) fn remap_replacement_follow(
+        &mut self,
+        previous: &Self,
+        scroll: f64,
+        time: f64,
+        same_rows: bool,
+    ) -> Result<Option<f64>, Error> {
+        let old_row = previous.first_visible(scroll);
+        let Some(row) = (if same_rows {
+            Some(old_row)
+        } else {
+            let old = &previous.lines[old_row];
+            self.closest_replacement_row(&old.text, old.start, true)
+        }) else {
+            return Ok(None);
+        };
+        self.prepare(time)?;
+        let viewport = f64::from(self.height);
+        if (self.row_top(row) - self.scroll_target(time)).abs() > viewport {
+            return Ok(None);
+        }
+        self.prepare_viewport(self.row_top(row))?;
+        let position = (scroll + self.painted_row_top(time, row)
+            - previous.painted_row_top(time, old_row))
+        .clamp(0.0, self.max_scroll());
+        // A substantially different source starts at the right cue under the
+        // blend. Do not animate a journey through mismatched rows.
+        Ok(((position - self.scroll_target(time)).abs() <= viewport).then_some(position))
     }
 
     fn manual_anchor_offset(&self, anchor: ManualAnchor) -> f64 {

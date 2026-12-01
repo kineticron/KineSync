@@ -2,10 +2,10 @@
 //! Panics are caught before crossing C. Pointer buffers must be valid for their supplied length.
 use crate::{
     Line,
-    gpu::SurfaceRenderer,
+    gpu::{ContentFrame, ContentUpdate, SurfaceRenderer},
     live::{Timeline, TrackPacket, frame_clock},
     motion::{AMLL_RETURN_MAX_STEP_MS, FollowScroll, ReturnFrame},
-    scene::{ReturnTarget, ReturnTiming, TrackScene},
+    scene::{ReturnTarget, ReturnTiming, SavedManualAnchor, TrackScene},
 };
 use std::{
     cell::RefCell,
@@ -68,6 +68,12 @@ struct Engine {
     layout: Option<TrackScene>,
     layout_key: String,
     track_id: String,
+    render_epoch: Option<u64>,
+    reduce_motion: bool,
+    content_update: ContentUpdate,
+    crossfading: bool,
+    saved_manual_anchor: Option<SavedManualAnchor>,
+    restore_manual_after_empty: bool,
     layout_cache: crate::scene::LayoutCache,
     #[cfg(not(test))]
     surface: SurfaceRenderer,
@@ -302,6 +308,12 @@ pub unsafe extern "C" fn kr_create(layer: *mut c_void, width: u32, height: u32, 
                     layout: None,
                     layout_key: String::new(),
                     track_id: String::new(),
+                    render_epoch: None,
+                    reduce_motion: false,
+                    content_update: ContentUpdate::Clear,
+                    crossfading: false,
+                    saved_manual_anchor: None,
+                    restore_manual_after_empty: false,
                     layout_cache: crate::scene::LayoutCache::default(),
                     scene: vello::Scene::new(),
                     scale,
@@ -431,7 +443,9 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
         }
         let generation = packet.generation;
         let track_id = packet.track_id.clone();
-        let track_changed = track_id != engine.track_id;
+        let render_epoch = packet.render_epoch;
+        let reduce_motion = packet.reduce_motion;
+        let track_changed = track_id != engine.track_id || render_epoch != engine.render_epoch;
         let credits = packet.credits.clone();
         let settings = packet
             .settings
@@ -449,6 +463,11 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
         let empty = packet.empty.clone();
         let lines = packet.into_lines();
         if let Some(empty) = empty {
+            let content_changed = track_changed || engine.empty.as_ref() != Some(&empty);
+            if !content_changed {
+                engine.revise_content(generation, render_epoch, reduce_motion, false, false);
+                return Ok(0);
+            }
             engine.empty_scene = Some(crate::credits::empty_scene(
                 &empty,
                 engine.metrics.width,
@@ -457,26 +476,30 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
                 &mut engine.fonts,
             ));
             engine.empty = Some(empty);
+            if !track_changed
+                && !engine.following
+                && !engine.restore_manual_after_empty
+                && let Some(layout) = &engine.layout
+            {
+                engine.saved_manual_anchor =
+                    Some(layout.save_manual_anchor(engine.scroll.position()));
+            }
             engine.layout = None;
+            engine.restore_manual_after_empty = false;
             engine.lines.clear();
             engine.layout_key.clear();
             engine.track_id = track_id;
             engine.settings = Some(settings);
             engine.credits = None;
-            reset_track_scroll(&mut engine.scroll, &mut engine.following, track_changed);
             if track_changed {
+                reset_track_scroll(&mut engine.scroll, &mut engine.following, true);
                 engine.blur.reset();
             }
-            engine.timeline.replace(generation);
             engine.appearance.reset();
-            engine.metrics.generation = generation;
-            engine.metrics.animating = 0;
-            engine.metrics.visible_changes = 0;
             engine.metrics.next_cue_native_ms = -1.0;
+            engine.revise_content(generation, render_epoch, reduce_motion, track_changed, true);
             return Ok(0);
         }
-        engine.empty = None;
-        engine.empty_scene = None;
         let started = Instant::now();
         let key = crate::scene::LayoutCache::key_with_credits(
             &track_id,
@@ -488,6 +511,10 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
             credits.as_ref(),
         )
         .map_err(|e| e.to_string())?;
+        if !track_changed && engine.layout.is_some() && engine.layout_key == key {
+            engine.revise_content(generation, render_epoch, reduce_motion, false, false);
+            return Ok(0);
+        }
         let mut layout = if let Some(cached) = engine.layout_cache.take(&key) {
             cached
         } else {
@@ -506,14 +533,24 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
             reset_track_scroll(&mut engine.scroll, &mut engine.following, true);
             engine.blur.reset();
         }
+        let restore_manual = !track_changed
+            && !engine.following
+            && (engine.empty.is_some() || engine.restore_manual_after_empty);
+        let deferred_snap = restore_manual && engine.scroll.explicit_snap_pending();
         replace_track_scroll(
             &mut engine.scroll,
             engine.layout.as_ref(),
             &mut layout,
-            engine.track_id == track_id,
+            !track_changed && !restore_manual,
             engine.following,
             engine.metrics.position_ms,
         )?;
+        if deferred_snap {
+            engine.scroll.snap_next();
+        }
+        engine.restore_manual_after_empty = restore_manual;
+        engine.empty = None;
+        engine.empty_scene = None;
         engine.metrics.layout_ms = started.elapsed().as_secs_f64() * 1000.0;
         engine.lines = lines;
         engine.track_id = track_id;
@@ -526,14 +563,13 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
         }
         engine.layout_key = key;
         engine.layout = Some(layout);
-        engine.timeline.replace(generation);
         engine.appearance.reset();
-        engine.metrics.generation = generation;
+        engine.revise_content(generation, render_epoch, reduce_motion, track_changed, true);
         Ok(0)
     })
 }
 
-/// Preserve a live return or a manual viewport for an equivalent lyric source.
+/// Preserve a live return or map the visible viewport into a replacement.
 pub(crate) fn replace_track_scroll(
     scroll: &mut FollowScroll,
     previous: Option<&TrackScene>,
@@ -545,9 +581,9 @@ pub(crate) fn replace_track_scroll(
     // Cached variants must not retain an anchor from an earlier activation.
     next.clear_manual_anchor();
     let pending_snap = same_track && scroll.explicit_snap_pending();
-    let matching = previous.filter(|old| {
-        same_track
-            && old.lines().len() == next.lines().len()
+    let previous = previous.filter(|_| same_track);
+    let same_rows = previous.is_some_and(|old| {
+        old.lines().len() == next.lines().len()
             && old.lines().iter().zip(next.lines()).all(|(a, b)| {
                 a.text == b.text
                     && a.start == b.start
@@ -555,7 +591,8 @@ pub(crate) fn replace_track_scroll(
                     && a.background_end == b.background_end
             })
     });
-    if let Some(old) = matching
+    if let Some(old) = previous
+        && same_rows
         && following
         && scroll.returning()
         && old.style() == next.style()
@@ -568,19 +605,36 @@ pub(crate) fn replace_track_scroll(
         );
         return Ok(());
     }
-    let manual = matching
-        .filter(|_| !following)
-        .map(|old| next.remap_manual_scroll(old, scroll.position(), time))
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let position = if let Some(old) = previous {
+        if following {
+            next.remap_replacement_follow(old, scroll.position(), time, same_rows)
+                .map_err(|e| e.to_string())?
+        } else {
+            let offset = if same_rows {
+                next.remap_manual_scroll(old, scroll.position(), time)
+            } else {
+                next.remap_replacement_manual(old, scroll.position(), time)
+            };
+            Some(offset.map_err(|e| e.to_string())?)
+        }
+    } else if same_track && !following {
+        next.prepare(time).map_err(|e| e.to_string())?;
+        Some(next.scroll_target(time))
+    } else {
+        None
+    };
     scroll.configure(
         next.style().unwrap_or(crate::typography::Style::Spicy),
         f64::from(next.scale),
         next.lines().len(),
     );
     scroll.reset();
-    if let Some(position) = manual {
-        scroll.restore_manual(position, next.max_scroll(), f64::from(next.height));
+    if let Some(position) = position {
+        if following {
+            scroll.restore_follow_position(position);
+        } else {
+            scroll.restore_manual(position, next.max_scroll(), f64::from(next.height));
+        }
     }
     if pending_snap {
         scroll.snap_next();
@@ -776,6 +830,8 @@ pub extern "C" fn kr_resize(handle: u64, width: u32, height: u32, scale: f32) ->
             .surface
             .resize(width, height, scale)
             .map_err(|e| e.to_string())?;
+        engine.content_update = ContentUpdate::Clear;
+        engine.crossfading = false;
         if let (Some(previous), Some(layout)) = (engine.layout.as_ref(), &mut layout) {
             resize_track_scroll(
                 &mut engine.scroll,
@@ -827,6 +883,8 @@ pub extern "C" fn kr_set_following(handle: u64, following: bool) -> i32 {
         }
         engine.following = following;
         if following {
+            engine.saved_manual_anchor = None;
+            engine.restore_manual_after_empty = false;
             engine.scroll.resume_follow();
             if let Some(layout) = &mut engine.layout {
                 layout.clear_manual_anchor();
@@ -846,6 +904,13 @@ pub extern "C" fn kr_scroll_by(handle: u64, dy: f64) -> i32 {
         if !dy.is_finite() {
             return Err("Invalid scroll delta".into());
         }
+        let position_ms = if engine.restore_manual_after_empty {
+            let position = engine.timeline.position_at_input();
+            engine.restore_pending_manual(position)?;
+            position
+        } else {
+            engine.metrics.position_ms
+        };
         let max_offset = engine.layout.as_ref().map_or(0.0, TrackScene::max_scroll);
         if let Some(layout) = &mut engine.layout {
             layout.clear_manual_anchor();
@@ -857,7 +922,7 @@ pub extern "C" fn kr_scroll_by(handle: u64, dy: f64) -> i32 {
             engine.timeline.anchored,
             engine.metrics.generation,
             engine.timeline.generation,
-            engine.metrics.position_ms,
+            position_ms,
         );
         engine
             .scroll
@@ -893,6 +958,9 @@ pub extern "C" fn kr_fling(handle: u64, velocity: f64, native_ms: f64) -> i32 {
     with(handle, |engine| {
         if !velocity.is_finite() || !native_ms.is_finite() || native_ms < 0.0 {
             return Err("Invalid fling release".into());
+        }
+        if engine.restore_manual_after_empty {
+            engine.restore_pending_manual(engine.timeline.position(native_ms))?;
         }
         let max_offset = engine.layout.as_ref().map_or(0.0, TrackScene::max_scroll);
         if let Some(layout) = &mut engine.layout {
@@ -935,6 +1003,17 @@ pub extern "C" fn kr_hit_test(handle: u64, x: f64, y: f64) -> i32 {
         return -1;
     }
     with(handle, |engine| {
+        // During the handoff the visible row can still be from the outgoing
+        // layout. Only the fully incoming frame owns tap and footer targets.
+        if engine.crossfading || engine.content_update == ContentUpdate::Fade {
+            // Negotiated transition packets opt in to a temporary unavailable
+            // hit. Native owners translate it before resolving the Expo call.
+            return Ok(if engine.render_epoch.is_some() {
+                -5
+            } else {
+                -1
+            });
+        }
         let Some(layout) = engine.layout.as_ref() else {
             return Ok(-1);
         };
@@ -1313,6 +1392,48 @@ fn compose_live_pose(
 }
 
 impl Engine {
+    fn restore_pending_manual(&mut self, time: f64) -> Result<(), String> {
+        if let Some(layout) = &mut self.layout {
+            let offset = layout
+                .restore_manual_anchor(self.saved_manual_anchor.as_ref(), time)
+                .map_err(|error| error.to_string())?;
+            self.scroll
+                .restore_manual(offset, layout.max_scroll(), f64::from(layout.height));
+            self.saved_manual_anchor = None;
+            self.restore_manual_after_empty = false;
+        }
+        Ok(())
+    }
+
+    fn revise_content(
+        &mut self,
+        generation: u64,
+        render_epoch: Option<u64>,
+        reduce_motion: bool,
+        track_changed: bool,
+        content_changed: bool,
+    ) {
+        if track_changed || render_epoch.is_none() || (reduce_motion && !self.reduce_motion) {
+            self.content_update = ContentUpdate::Clear;
+        } else if content_changed && !reduce_motion && self.content_update != ContentUpdate::Clear {
+            self.content_update = ContentUpdate::Fade;
+        }
+        if track_changed {
+            self.saved_manual_anchor = None;
+            self.restore_manual_after_empty = false;
+        }
+        self.render_epoch = render_epoch;
+        self.reduce_motion = reduce_motion;
+        self.timeline
+            .revise(generation, !track_changed && render_epoch.is_some());
+        self.metrics.generation = generation;
+    }
+
+    fn finish_content_frame(&mut self) {
+        self.content_update = ContentUpdate::Keep;
+        self.crossfading = self.surface.blending_content();
+    }
+
     fn submit_prepared_frame<T, R>(
         &mut self,
         prepared: PreparedDrawable<T>,
@@ -1439,21 +1560,35 @@ fn render(
             let Some(frame) = engine.surface.acquire().map_err(|e| e.to_string())? else {
                 return Ok(2);
             };
+            let native_ms = frame_clock(
+                native_ms,
+                sampled_native_ms,
+                frame_started.elapsed().as_secs_f64() * 1000.0,
+            );
+            let content = ContentFrame {
+                update: engine.content_update,
+                native_ms,
+            };
             let (stats, present) = engine
                 .surface
-                .render(scene, (0.0, engine.metrics.height as f32), frame)
+                .render_content(scene, (0.0, engine.metrics.height as f32), frame, content)
                 .map_err(|e| e.to_string())?;
+            engine.finish_content_frame();
             engine.metrics.frames += 1;
             engine.metrics.cpu_encode_ms = stats.cpu_encode_ms;
             engine.metrics.cpu_blit_ms = present;
             engine.metrics.target_native_ms = native_ms;
-            engine.metrics.animating = 0;
+            if engine.timeline.anchored {
+                engine.metrics.position_ms = engine.timeline.position(native_ms);
+            }
+            engine.metrics.animating = u32::from(engine.crossfading);
+            engine.metrics.visible_changes = engine.metrics.animating;
             engine.metrics.next_cue_native_ms = -1.0;
             return Ok(0);
         }
-        let Some(layout) = &mut engine.layout else {
+        if engine.layout.is_none() {
             return Ok(missing_layout_status(engine.timeline.anchored));
-        };
+        }
         if !engine.timeline.anchored {
             return Ok(1);
         }
@@ -1465,6 +1600,20 @@ fn render(
             engine.metrics.gpu_busy += 1;
             return Ok(3);
         }
+        let mut acquired_for_restore = None;
+        if engine.restore_manual_after_empty {
+            let Some(drawable) = engine.surface.acquire().map_err(|e| e.to_string())? else {
+                return Ok(2);
+            };
+            let time = engine.timeline.position(frame_clock(
+                native_ms,
+                sampled_native_ms,
+                frame_started.elapsed().as_secs_f64() * 1000.0,
+            ));
+            engine.restore_pending_manual(time)?;
+            acquired_for_restore = Some(drawable);
+        }
+        let layout = engine.layout.as_mut().expect("timed frame has a layout");
         let Some(prepared) = prepare_drawable(
             layout,
             &engine.timeline,
@@ -1477,10 +1626,20 @@ fn render(
                     frame_started.elapsed().as_secs_f64() * 1000.0,
                 )
             },
-            || engine.surface.acquire().map_err(|e| e.to_string()),
+            || {
+                if let Some(drawable) = acquired_for_restore.take() {
+                    Ok(Some(drawable))
+                } else {
+                    engine.surface.acquire().map_err(|e| e.to_string())
+                }
+            },
         )?
         else {
             return Ok(2);
+        };
+        let content = ContentFrame {
+            update: engine.content_update,
+            native_ms: prepared.native_ms,
         };
         let (stats, present) = engine.submit_prepared_frame(
             prepared,
@@ -1495,10 +1654,14 @@ fn render(
                         frame,
                         crate::appearance::LIVE_EFFECT.glow(),
                         blur,
+                        content,
                     )
                     .map_err(|e| e.to_string())
             },
         )?;
+        engine.finish_content_frame();
+        engine.metrics.animating |= u32::from(engine.crossfading);
+        engine.metrics.visible_changes |= u32::from(engine.crossfading);
         engine.metrics.frames += 1;
         engine.metrics.cpu_encode_ms = stats.cpu_encode_ms;
         engine.metrics.gpu_interval_ms = stats.gpu_interval_ms.unwrap_or(-1.0);
@@ -1725,6 +1888,12 @@ mod tests {
             layout: Some(layout),
             layout_key: String::new(),
             track_id: "fx-track-credits".into(),
+            render_epoch: None,
+            reduce_motion: false,
+            content_update: ContentUpdate::Keep,
+            crossfading: false,
+            saved_manual_anchor: None,
+            restore_manual_after_empty: false,
             layout_cache: crate::scene::LayoutCache::default(),
             surface: TestSurface(None),
             scene: vello::Scene::new(),
@@ -1886,6 +2055,12 @@ mod tests {
                 layout: Some(layout),
                 layout_key: String::new(),
                 track_id: "far-amll-return".into(),
+                render_epoch: None,
+                reduce_motion: false,
+                content_update: ContentUpdate::Keep,
+                crossfading: false,
+                saved_manual_anchor: None,
+                restore_manual_after_empty: false,
                 layout_cache: crate::scene::LayoutCache::default(),
                 surface: TestSurface(None),
                 scene: vello::Scene::new(),
@@ -2705,6 +2880,115 @@ mod tests {
             !following,
             "translation, credits and layout revisions must keep manual ownership"
         );
+    }
+
+    #[test]
+    fn empty_content_handoff_finishes_on_reduce_motion_and_never_crosses_playback_instances() {
+        let fixture = FarAmllReturn::new(2, 5);
+        let handle = fixture.0;
+        let mut track_id = String::new();
+        let mut position = 0.0;
+        assert_eq!(
+            with(handle, |engine| {
+                engine.render_epoch = Some(10);
+                engine.content_update = ContentUpdate::Keep;
+                track_id.clone_from(&engine.track_id);
+                position = engine.timeline.position;
+                Ok(0)
+            }),
+            0
+        );
+        let submit = |generation, epoch, reduce_motion, title| {
+            let json = serde_json::to_vec(&serde_json::json!({
+                "schema": 6, "generation": generation, "track_id": track_id,
+                "render_epoch": epoch, "reduce_motion": reduce_motion, "lines": [],
+                "empty": { "title": title, "subtitle": "" },
+                "settings": { "style": "amll", "font_scale": 1.0, "landscape": false }
+            }))
+            .unwrap();
+            // SAFETY: the encoded packet is alive for the call.
+            unsafe { kr_set_track(handle, json.as_ptr(), json.len()) }
+        };
+        assert_eq!(submit(2, 10, false, "Instrumental"), 0);
+        assert_eq!(submit(3, 10, false, "No timed lyrics"), 0);
+        assert_eq!(submit(2, 10, false, "Stale packet"), 1);
+        assert_eq!(kr_hit_test(handle, 0.0, 0.0), -5);
+        assert_eq!(
+            with(handle, |engine| {
+                assert!(engine.content_update == ContentUpdate::Fade);
+                assert_eq!(engine.empty.as_ref().unwrap().title, "No timed lyrics");
+                assert!(engine.timeline.anchored);
+                assert_eq!(engine.timeline.position(5000.0), position);
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(submit(4, 10, true, "No timed lyrics"), 0);
+        assert_eq!(
+            with(handle, |engine| {
+                assert!(engine.content_update == ContentUpdate::Clear);
+                assert!(engine.timeline.anchored);
+                assert_eq!(engine.timeline.position(5000.0), position);
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(submit(5, 11, false, "No timed lyrics"), 0);
+        assert_eq!(kr_hit_test(handle, 0.0, 0.0), -1);
+        assert_eq!(
+            with(handle, |engine| {
+                assert!(engine.content_update == ContentUpdate::Clear);
+                assert!(!engine.timeline.anchored);
+                assert!(engine.following);
+                assert!(engine.saved_manual_anchor.is_none());
+                Ok(0)
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn manual_input_consumes_the_pending_viewport_before_the_first_frame() {
+        for drag in [true, false] {
+            let fixture = FarAmllReturn::new(2, 10);
+            let handle = fixture.0;
+            let mut expected = 0.0;
+            assert_eq!(
+                with(handle, |engine| {
+                    let layout = engine.layout.as_mut().unwrap();
+                    let offset = engine.scroll.position();
+                    let saved = layout.save_manual_anchor(offset);
+                    expected = layout
+                        .restore_manual_anchor(Some(&saved), engine.timeline.position)
+                        .unwrap();
+                    assert!(expected > 0.0);
+                    engine.scroll.restore_manual(
+                        0.0,
+                        layout.max_scroll(),
+                        f64::from(layout.height),
+                    );
+                    engine.saved_manual_anchor = Some(saved);
+                    engine.restore_manual_after_empty = true;
+                    Ok(0)
+                }),
+                0
+            );
+            if drag {
+                assert_eq!(kr_scroll_by(handle, 5.0), 0);
+                expected += 5.0;
+            } else {
+                assert_eq!(kr_fling(handle, 0.0, 0.0), 0);
+            }
+            assert_eq!(
+                with(handle, |engine| {
+                    assert!(!engine.restore_manual_after_empty);
+                    assert!(engine.saved_manual_anchor.is_none());
+                    assert!((engine.scroll.position() - expected).abs() < 1e-8);
+                    Ok(0)
+                }),
+                0
+            );
+        }
     }
 
     #[test]
