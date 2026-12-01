@@ -324,7 +324,7 @@ test('live Rust track protocol preserves source atoms and sends anchors only for
   assert.throws(() => buildRustTrack('current-song', 9, lyrics, { ...prepared,
     backgrounds: [[{ start: 20, end: 10, text: 'bg', words: [] }], []] }), /background vocal timing/);
 });
-test('native lifecycle source harness flushes inactive updates and bounds paused surface retries', () => {
+test('native lifecycle source harness flushes inactive updates and paces surface recovery', () => {
   // Explicit source-level harness: executes the simple Swift activation body after
   // syntax translation, and checks asynchronous scheduling contracts. Not an iOS runtime test.
   const swift = fs.readFileSync(path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
@@ -363,18 +363,21 @@ test('native lifecycle source harness flushes inactive updates and bounds paused
   assert.match(tick, /self\.frameRevision == requestedRevision, renderedGeneration == self\.generation/);
   assert.match(tick, /if result == 2 \{\s*self\.scheduleRetry/);
   assert.match(tick, /else if result == 1[\s\S]*?self\.retryBlocked = true/);
-  assert.match(retry, /guard retryCount < Self\.retryDelays\.count else/);
-  assert.match(retry, /retryBlocked = true/);
-  assert.match(retry, /DispatchQueue\.main\.asyncAfter/);
+  assert.match(retry, /guard surfaceVisible, retryWork == nil else \{ return \}/);
+  assert.match(retry, /let recovering = retryCount >= Self\.retryDelays\.count\s+let delay = recovering \? Self\.recoveryDelay : Self\.retryDelays\[retryCount\]/);
+  assert.doesNotMatch(retry, /retryBlocked/);
   assert.match(retry, /self\.session == epoch, self\.frameRevision == revision/);
-  assert.match(retry, /self\.window != nil, self\.foreground, self\.enabled, !self\.failed/);
-  assert.match(mark, /retryWork\?\.cancel\(\)/);
+  assert.match(retry, /self\.surfaceVisible, self\.retryWork != nil else \{ return \}\s+self\.retryWork = nil\s+self\.lifecycle\(\)/);
+  assert.match(retry, /retryWork = work\s+DispatchQueue\.main\.asyncAfter\(deadline: \.now\(\) \+ delay, execute: work\)/);
+  assert.match(swift, /private var surfaceVisible: Bool \{\s*window != nil && foreground && enabled && !failed && bounds\.width > 0 && bounds\.height > 0/);
+  assert.match(mark, /cancelRetry\(\)/);
+  assert.match(body('cancelRetry'), /retryWork\?\.cancel\(\); retryWork = nil/);
+  assert.match(lifecycle, /if !visible \{ cancelRetry\(\)/);
   assert.match(lifecycle, /retryWork == nil && !retryBlocked/);
   const delays = JSON.parse(swift.match(/retryDelays: \[TimeInterval\] = (\[[^\n]+\])/)[1]);
   assert.equal(delays.length, 4); assert.ok(delays.every(delay => delay >= 0.1 && delay <= 0.8));
-  // One initial attempt + four delayed retries, then no scheduling until a new input/lifecycle event.
-  const attempts = [0, ...delays.reduce((times, delay) => [...times, (times.at(-1) || 0) + delay], [])];
-  assert.equal(attempts.length, 5); assert.ok(attempts.at(-1) >= 1.5);
+  const recoveryDelay = Number(swift.match(/recoveryDelay: TimeInterval = ([\d.]+)/)[1]);
+  assert.ok(recoveryDelay > Math.max(...delays), 'recovery continues on a slower cadence after the fast retries');
   const rust = fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src/ffi.rs'), 'utf8');
   assert.match(rust, /surface\.acquire\(\)[\s\S]*?else \{\s*return Ok\(2\);/);
 });

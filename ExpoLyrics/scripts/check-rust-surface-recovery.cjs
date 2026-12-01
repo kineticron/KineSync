@@ -1,0 +1,75 @@
+// Execute the Swift retry policy and callback guards with simulated lifecycle state.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const swift = fs.readFileSync(path.join(__dirname, '../modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
+const view = swift.slice(swift.indexOf('final class KineSyncRustLyricsView:'));
+const retry = view.slice(view.indexOf('  private func scheduleRetry('), view.indexOf('  deinit {'));
+const swiftExpression = expression => expression.replace(/\bnil\b/g, 'null');
+const swiftGuard = expression => expression.split(',').map(part => swiftExpression(part.trim())).join(' && ');
+
+const visibility = view.match(/private var surfaceVisible: Bool \{\s*([^\n]+)/)[1];
+const isVisible = new Function('window', 'foreground', 'enabled', 'failed', 'bounds', `return ${swiftExpression(visibility)};`);
+const canSchedule = new Function('surfaceVisible', 'retryWork',
+  `return ${swiftGuard(retry.match(/guard (.+) else \{ return \}/)[1])};`);
+const canWake = new Function('self', 'epoch', 'revision',
+  `return ${swiftGuard(retry.match(/guard let self,([\s\S]*?)else \{ return \}/)[1])};`);
+
+const delays = JSON.parse(view.match(/let retryDelays: \[TimeInterval\] = (\[[^\n]+\])/)[1]);
+const slowDelay = Number(view.match(/let recoveryDelay: TimeInterval = ([\d.]+)/)[1]);
+const retryExpression = name => retry.match(new RegExp(`let ${name} = ([^\\n]+)`))[1]
+  .replace(/\bSelf\.retryDelays\.count\b/g, 'Self.retryDelays.length');
+const retryStep = new Function('retryCount', 'surfaceWaiting', 'Self', `
+  const recovering = ${retryExpression('recovering')};
+  const delay = ${retryExpression('delay')};
+  const announce = ${retry.match(/if (.+) \{\s*surfaceWaiting = true/)[1]};
+  ${retry.match(/if !recovering \{ retryCount \+= 1 \}/)[0].replace('if !recovering', 'if (!recovering)')}
+  return { retryCount, delay, announce };
+`);
+
+const visible = { window: {}, foreground: true, enabled: true, failed: false, bounds: { width: 400, height: 200 } };
+const visibleFor = state => isVisible(state.window, state.foreground, state.enabled, state.failed, state.bounds);
+const timer = { session: 1, frameRevision: 5, retryWork: {}, surfaceVisible: visibleFor(visible) };
+assert.equal(canSchedule(timer.surfaceVisible, null), true);
+assert.equal(canSchedule(timer.surfaceVisible, timer.retryWork), false, 'at most one retry is pending');
+assert.equal(canWake(timer, 1, 5), true);
+for (const change of [
+  { window: null }, { foreground: false }, { enabled: false }, { failed: true },
+  { bounds: { width: 0, height: 200 } }, { bounds: { width: 400, height: 0 } },
+]) {
+  const surfaceVisible = visibleFor({ ...visible, ...change });
+  assert.equal(canSchedule(surfaceVisible, null), false, JSON.stringify(change));
+  assert.equal(canWake({ ...timer, surfaceVisible }, 1, 5), false, JSON.stringify(change));
+}
+for (const change of [{ session: 2 }, { frameRevision: 6 }, { retryWork: null }]) {
+  assert.equal(canWake({ ...timer, ...change }, 1, 5), false, 'stale or cancelled callback');
+}
+
+let retryCount = 0;
+let surfaceWaiting = false;
+for (const [index, expectedDelay] of [0.1, 0.2, 0.4, 0.8, 1, 1, 1].entries()) {
+  const step = retryStep(retryCount, surfaceWaiting, { retryDelays: delays, recoveryDelay: slowDelay });
+  assert.equal(step.delay, expectedDelay, 'retries continue at a paced cadence after fast attempts');
+  assert.equal(step.announce, index === delays.length, 'report waiting once per outage');
+  assert.equal(step.retryCount, Math.min(index + 1, delays.length), 'fast retry count saturates');
+  retryCount = step.retryCount;
+  surfaceWaiting ||= step.announce;
+}
+
+assert.equal((retry.match(/\breturn\b/g) ?? []).length, 2, 'only the scheduling and callback guards may return early');
+assert.doesNotMatch(retry, /retryBlocked|metal\.isHidden|\.draw\(/, 'status 2 only schedules another display opportunity');
+assert.match(retry, /dirty = true[\s\S]*self\.retryWork = nil\s*self\.lifecycle\(\)[\s\S]*retryWork = work\s*DispatchQueue\.main\.asyncAfter\(deadline: \.now\(\) \+ delay, execute: work\)/);
+assert.match(view, /if visible && retryWork == nil && !retryBlocked && \(dirty \|\| animating\)/);
+assert.match(view, /owner\.draw\(targetMs: display\.targetTimestamp \* 1000/);
+assert.match(view, /owner\.draw\([^\n]+in\s*guard let self, self\.session == epoch else \{ return \}\s*self\.busy = false\s*guard !self\.failed else \{ return \}\s*if result == 3/,
+  'an in-flight frame clears busy for its session and cannot apply a result after a fatal error');
+assert.match(view, /result == 2 \{\s*self\.scheduleRetry\(revision: requestedRevision, epoch: epoch\)/);
+assert.match(view, /result == 1 \{\s*\/\/[^\n]+\s*self\.retryBlocked = true/);
+assert.match(view, /result == 0 \{[\s\S]*self\.retryCount = 0\s*self\.metal\.isHidden = false[\s\S]*self\.surfaceWaiting = false/);
+assert.match(view, /if !visible \{ cancelRetry\(\)/, 'inactive, hidden and failed surfaces cancel');
+assert.match(view, /if window == nil \{\s*link\?\.invalidate\(\); link = nil\s*cancelRetry\(\)/, 'detach cancels');
+assert.match(view, /frameRevision &\+= 1\s*retryCount = 0\s*retryBlocked = false\s*cancelRetry\(\)/, 'new input cancels');
+assert.match(view, /private func cancelRetry\(\) \{\s*retryWork\?\.cancel\(\); retryWork = nil/, 'cancellation clears the pending work');
+assert.match(view, /event\["state"\] as\? String == "error" \{\s*self\.failed = true; self\.metal\.isHidden = true\s*self\.lifecycle\(\)/, 'fatal errors shut down recovery');
+console.log('Rust iOS surface recovery PASS');

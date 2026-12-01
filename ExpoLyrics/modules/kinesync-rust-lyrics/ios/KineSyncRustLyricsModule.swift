@@ -702,9 +702,10 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   private var dirty = true
   private var frameRevision: UInt64 = 0
   private var retryCount = 0
-  private var retryBlocked = false
+  private var retryBlocked = false // Waiting for track or anchor input after status 1.
   private var retryWork: DispatchWorkItem?
   private static let retryDelays: [TimeInterval] = [0.1, 0.2, 0.4, 0.8]
+  private static let recoveryDelay: TimeInterval = 1.0
   private var displayedGeneration: UInt64 = 0
   private var surfaceWaiting = false
   private var failed = false
@@ -758,20 +759,20 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     super.didMoveToWindow()
     if window == nil {
       link?.invalidate(); link = nil
-      retryWork?.cancel(); retryWork = nil
+      cancelRetry()
       cancelCue()
       owner?.dispose(); owner = nil
       session &+= 1; busy = false; animating = false
     } else if owner == nil {
       session &+= 1
       let epoch = session
-      failed = false; metal.isHidden = true; markDirty()
+      failed = false; surfaceWaiting = false; metal.isHidden = true; markDirty()
       owner = RustOwner(layer: metal.layer as! CAMetalLayer) { [weak self] event in
         guard let self, self.session == epoch,
               (event["generation"] as? UInt64) == self.generation else { return }
         if event["state"] as? String == "error" {
           self.failed = true; self.metal.isHidden = true
-          self.link?.invalidate(); self.link = nil
+          self.lifecycle()
         }
         if event["state"] as? String == "ready" {
           self.markDirty()
@@ -808,7 +809,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       releasePending = false
       followEpoch &+= 1
     }
-    failed = false; metal.isHidden = true
+    failed = false; surfaceWaiting = false; metal.isHidden = true
     track = value; markDirty()
     refresh()
     #if DEBUG
@@ -1087,10 +1088,13 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   }
   @objc private func background() { foreground = false; lifecycle() }
   @objc private func foregrounded() { foreground = true; markDirty(); refresh(); lifecycle() }
+  private var surfaceVisible: Bool {
+    window != nil && foreground && enabled && !failed && bounds.width > 0 && bounds.height > 0
+  }
   private func lifecycle() {
-    let visible = window != nil && foreground && enabled && !failed && bounds.width > 0 && bounds.height > 0
+    let visible = surfaceVisible
     owner?.setVisible(visible)
-    if !visible { retryWork?.cancel(); retryWork = nil; cancelCue(); resumePending = false }
+    if !visible { cancelRetry(); cancelCue(); resumePending = false }
     if visible && retryWork == nil && !retryBlocked && (dirty || animating) {
       cancelCue()
       if link == nil {
@@ -1147,7 +1151,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     #if DEBUG
     let start = frameTrace == nil ? 0 : CACurrentMediaTime()
     #endif
-    guard window != nil, foreground, enabled, !failed, !retryBlocked, retryWork == nil else {
+    guard surfaceVisible, !retryBlocked, retryWork == nil else {
       #if DEBUG
       _ = recordTrace(display, start, .inactive)
       #endif
@@ -1184,6 +1188,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     owner.draw(targetMs: display.targetTimestamp * 1000, resumeStepMs: resumeStepMs, trace: trace) { [weak self] result, renderedGeneration, settling, nextCue in
       guard let self, self.session == epoch else { return }
       self.busy = false
+      guard !self.failed else { return }
       if result == 3 { self.dirty = true } // capacity retry at next fresh vsync
       guard self.frameRevision == requestedRevision, renderedGeneration == self.generation else {
         self.lifecycle(); return
@@ -1217,23 +1222,26 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     frameRevision &+= 1
     retryCount = 0
     retryBlocked = false
+    cancelRetry()
+  }
+  private func cancelRetry() {
     retryWork?.cancel(); retryWork = nil
   }
   private func scheduleRetry(revision: UInt64, epoch: UInt64) {
+    guard surfaceVisible, retryWork == nil else { return }
     dirty = true
-    guard retryCount < Self.retryDelays.count else {
-      retryBlocked = true
+    let recovering = retryCount >= Self.retryDelays.count
+    let delay = recovering ? Self.recoveryDelay : Self.retryDelays[retryCount]
+    if !recovering { retryCount += 1 }
+    if recovering && !surfaceWaiting {
       surfaceWaiting = true
-      metal.isHidden = true
       onStatus(["state": "waiting", "generation": generation,
-                "message": "Rust surface unavailable after bounded retries. Resume, seek, resize or recreate to retry."])
-      return
+                "message": "Rust surface temporarily unavailable. Retrying."])
     }
-    let delay = Self.retryDelays[retryCount]
-    retryCount += 1
+    // Rearm the display link. The next callback supplies a fresh frame target.
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.session == epoch, self.frameRevision == revision,
-            self.window != nil, self.foreground, self.enabled, !self.failed else { return }
+            self.surfaceVisible, self.retryWork != nil else { return }
       self.retryWork = nil
       self.lifecycle()
     }
