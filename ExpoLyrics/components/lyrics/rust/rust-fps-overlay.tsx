@@ -20,6 +20,8 @@ type Props = {
   onHide: () => void;
   onRecreate: () => void;
   onVisualRate: () => void;
+  rotationTrace?: { start(): void; hasCapture(): boolean; exportCapture(): Promise<string> };
+  rotationOnly: boolean;
 };
 
 function number(value: number | null | undefined, digits = 1) {
@@ -59,7 +61,7 @@ export const RustFpsOverlay = memo(function RustFpsOverlay(props: Props) {
 
 function OverlayContent({
   subscription, supported, android, failed, capturing, ready, visualRate, onCapture, onExport, onHide, onRecreate, onVisualRate,
-  renderMs,
+  renderMs, rotationTrace, rotationOnly,
 }: Props & { renderMs: RefObject<number | null> }) {
   const { fontScale } = useWindowDimensions();
   const [bounds, setBounds] = useState({ width: 0, height: 0 });
@@ -78,10 +80,11 @@ function OverlayContent({
   const [scenarioIndex, setScenarioIndex] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
+  const [hasRotationCapture, setHasRotationCapture] = useState(() => rotationTrace?.hasCapture() ?? false);
   const scenario: TraceScenario = traceScenarios[scenarioIndex] ?? traceScenarios[0];
 
   useEffect(() => {
-    if (failed || (!capturing && !android)) {
+    if (rotationOnly || failed || (!capturing && !android)) {
       setSample(null);
       setLegacy(null);
       return;
@@ -95,7 +98,7 @@ function OverlayContent({
     return () => {
       if (subscription.current === receive) subscription.current = null;
     };
-  }, [android, capturing, failed, subscription]);
+  }, [android, capturing, failed, rotationOnly, subscription]);
 
   const measureBounds = (event: LayoutChangeEvent) => {
     const { width, height } = event.nativeEvent.layout;
@@ -112,6 +115,32 @@ function OverlayContent({
       await Share.share({ message });
     } catch (error) {
       setExportError(error instanceof Error ? error.message : 'Export unavailable.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const startRotationCapture = () => {
+    if (!rotationTrace) return;
+    try {
+      rotationTrace.start();
+      setHasRotationCapture(true);
+      setExportError('');
+    } catch {
+      setExportError('Rotation capture could not start.');
+    }
+  };
+
+  const shareRotationCapture = async () => {
+    if (!rotationTrace) return;
+    setExporting(true);
+    setExportError('');
+    try {
+      const message = await rotationTrace.exportCapture();
+      if (!message) throw new Error('Rotation capture is unavailable.');
+      await Share.share({ message });
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Rotation capture could not be shared.');
     } finally {
       setExporting(false);
     }
@@ -183,6 +212,22 @@ function OverlayContent({
     }
   };
 
+  const rotationControls = rotationTrace && <View pointerEvents="box-none" style={styles.controls}>
+    <Control label={hasRotationCapture ? 'Restart rotation capture' : 'Capture rotation'} disabled={exporting} onPress={startRotationCapture} />
+    {hasRotationCapture && <Control label="Share rotation log" disabled={exporting} onPress={() => { void shareRotationCapture(); }} />}
+  </View>;
+  if (rotationOnly) {
+    return <View pointerEvents="box-none" style={styles.position}>
+      <View pointerEvents="box-none" style={styles.panel}>
+        {rotationControls}
+        <View pointerEvents="box-none" style={styles.controls}>
+          <Control label="Hide" hint="Restore from the developer menu or Rust diagnostics settings" onPress={onHide} />
+        </View>
+        {!!exportError && <Text style={styles.bad} accessibilityRole="alert">{exportError}</Text>}
+      </View>
+    </View>;
+  }
+
   return <View pointerEvents="box-none" style={[styles.position, failed && styles.recoveryPosition]} onLayout={measureBounds}>
       <View pointerEvents="box-none" style={[styles.panel, failed
         ? { marginBottom: panelInset, paddingVertical: panelInset }
@@ -198,6 +243,7 @@ function OverlayContent({
             </View>
             {inlineScalar && <View pointerEvents="none" style={styles.inlineScalar}>{scalarText}</View>}
           </View>
+          {rotationControls}
           {!failed && page === 4 && <View pointerEvents="box-none" style={styles.controls}>
             {supported && <Control label={scenario} onPress={() => setScenarioIndex(index => (index + 1) % traceScenarios.length)} />}
             <Control label="Recreate surface" onPress={onRecreate} />

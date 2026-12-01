@@ -11,4 +11,11 @@ assert.match(staticView, /<ScrollView\b/);
 assert.match(staticView, /<Text\b/);
 assert.match(rustView, /from ['"]\.\/static-lyrics-view['"]/);
 assert.match(rustView, /showStaticLyrics\s*=\s*useMemo\(\(\)\s*=>\s*untimed\s*&&\s*rawLyrics\.some\(getStaticLineText\)/);
-assert.match(rustView, /if \(showStaticLyrics\) \{\s*return <StaticLyricsView\b/);
+assert.match(rustView, /if \(showStaticLyrics\) \{\s*const staticLyrics = <StaticLyricsView\b[\s\S]*?return debugOverlay \? <View style=\{styles\.root\}>\{staticLyrics\}\{debugOverlay\}<\/View> : staticLyrics;/,
+  'static lyrics remain directly rendered when the debug overlay is off');
+assert.match(rustView, /const rotationOnly = showStaticLyrics \|\| !!unavailable;\s*const debugOverlay = __DEV__ && showRustDebugOverlay && \(!rotationOnly \|\| rotationTrace\)/,
+  'rotation controls can mount over static lyrics or an unavailable renderer');
+const overlay = read('rust-fps-overlay.tsx');
+assert.match(overlay, /hasRotationCapture && <Control label="Share rotation log" disabled=\{exporting\}/,
+  'sharing the rotation log requires a capture, independent of renderer readiness');
+assert.match(overlay, /if \(rotationOnly\) \{\s*return <View[\s\S]*?\{rotationControls\}/);

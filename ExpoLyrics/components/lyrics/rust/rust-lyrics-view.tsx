@@ -16,7 +16,15 @@ import { selectTimedLyricLines, shouldHideTimedRenderer } from '@/lib/lyrics-tim
 import { getStaticLineText, StaticLyricsView } from './static-lyrics-view';
 import { RustFpsOverlay } from './rust-fps-overlay';
 
-type NativeApi = { abiVersion(): number; monotonicMs(): number; frameTraceAvailable?(): boolean; contentTransitionAvailable?(): boolean };
+type NativeApi = {
+  abiVersion(): number;
+  monotonicMs(): number;
+  frameTraceAvailable?(): boolean;
+  contentTransitionAvailable?(): boolean;
+  startRotationTrace?(): void;
+  hasRotationTrace?(): boolean;
+  exportRotationTrace?(): Promise<string>;
+};
 type NativeStatus = { state: string; message?: string; generation: number; ownershipEpoch?: number; sequence?: number; renderEpoch?: number };
 type NativeRef = {
   setAnchor(value: string): Promise<void>;
@@ -50,7 +58,14 @@ function loadNative(): { api: NativeApi | null; view: React.ComponentType<Props>
 const { api, view: NativeView, error: moduleError } = loadNative();
 const contentTransitionSupported = api?.contentTransitionAvailable?.() === true;
 const frameTraceSupported = __DEV__ && Platform.OS === 'ios' && api?.frameTraceAvailable?.() === true;
-if (frameTraceSupported) {
+const rotationTrace = __DEV__ && Platform.OS === 'ios' && api?.startRotationTrace && api.hasRotationTrace && api.exportRotationTrace
+  ? {
+      start: api.startRotationTrace.bind(api),
+      hasCapture: api.hasRotationTrace.bind(api),
+      exportCapture: api.exportRotationTrace.bind(api),
+    }
+  : undefined;
+if (frameTraceSupported || rotationTrace) {
   DevSettings.addMenuItem('Show Rust debug overlay', () => usePlaybackStore.getState().setShowRustDebugOverlay(true));
 }
 export const rustLyricsAvailable = NativeView !== null;
@@ -490,10 +505,19 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     if (!showRustDebugOverlay) trace.visibleSince = Infinity;
     else if (trace.visibleSince === Infinity) trace.visibleSince = api?.monotonicMs() ?? 0;
   }
+  const rotationOnly = showStaticLyrics || !!unavailable;
+  const debugOverlay = __DEV__ && showRustDebugOverlay && (!rotationOnly || rotationTrace)
+    ? <RustFpsOverlay key={`${revision.generation}:${surfaceEpoch}:${traceRun}`}
+      subscription={traceSubscription} supported={frameTraceSupported} android={Platform.OS === 'android'}
+      failed={failed} capturing={!!traceSession} ready={readySurface?.generation === revision.generation && readySurface?.surfaceEpoch === surfaceEpoch}
+      visualRate={rate} onCapture={setCapture} onExport={exportFrameTrace} onHide={hideTracePanel}
+      onRecreate={recreateSurface} onVisualRate={cycleVisualRate} rotationTrace={rotationTrace} rotationOnly={rotationOnly} />
+    : null;
   if (showStaticLyrics) {
-    return <StaticLyricsView key={trackId} lines={rawLyrics} fontScale={fontScale} landscape={landscape}
+    const staticLyrics = <StaticLyricsView key={trackId} lines={rawLyrics} fontScale={fontScale} landscape={landscape}
       showTranslation={showTranslation} credits={credits} interactive={interactive}
       shouldRevealTap={shouldRevealTap} onUserInteraction={onUserInteraction} />;
+    return debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
   }
   return <View style={styles.root}>
     <View style={styles.gestureWrap} pointerEvents={interactive ? undefined : 'none'} {...(nativeGestureReady ? panResponder.panHandlers : {})}>
@@ -507,11 +531,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
         {...(frameTraceSupported ? { traceSession, tracePanelVisible: showRustDebugOverlay, onFrameTrace, onFrameTraceReset } : {})}
         onMetrics={__DEV__ && showRustDebugOverlay && Platform.OS === 'android' ? onMetrics : undefined} /> : null}
     </View>
-    {__DEV__ && showRustDebugOverlay && !unavailable ? <RustFpsOverlay key={`${revision.generation}:${surfaceEpoch}:${traceRun}`}
-      subscription={traceSubscription} supported={frameTraceSupported} android={Platform.OS === 'android'}
-      failed={failed} capturing={!!traceSession} ready={readySurface?.generation === revision.generation && readySurface?.surfaceEpoch === surfaceEpoch}
-      visualRate={rate} onCapture={setCapture} onExport={exportFrameTrace} onHide={hideTracePanel}
-      onRecreate={recreateSurface} onVisualRate={cycleVisualRate} /> : null}
+    {debugOverlay}
   </View>;
 });
 const styles = StyleSheet.create({

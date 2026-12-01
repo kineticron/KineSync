@@ -82,6 +82,9 @@ public final class KineSyncRustLyricsModule: Module {
     Function("monotonicMs") { CACurrentMediaTime() * 1000 }
     #if DEBUG
     Function("frameTraceAvailable") { kr_frame_trace_available() }
+    Function("startRotationTrace") { RotationTrace.shared.start() }
+    Function("hasRotationTrace") { RotationTrace.shared.hasCapture }
+    AsyncFunction("exportRotationTrace") { () -> String in RotationTrace.shared.export() }
     #endif
     View(KineSyncRustLyricsView.self) {
       #if DEBUG
@@ -148,6 +151,208 @@ private struct TraceCapture: Sendable {
   let startedMs: Double
   let session: String
 }
+
+// One process-local capture survives both the old view and its Rust owner.
+// The lock protects bounded value snapshots only. Export never enters Rust.
+private final class RotationTrace: @unchecked Sendable {
+  struct Identity: Hashable, Sendable {
+    let view: UInt64
+    let owner: UInt64
+    let session: UInt64
+  }
+
+  enum Operation: String, Hashable, Sendable {
+    case input, create, resize, track, anchor, draw, destroy
+  }
+
+  struct Job: Hashable, Sendable {
+    let identity: Identity
+    let operation: Operation
+    let request: UInt64
+    let revision: UInt64?
+  }
+
+  private struct Progress {
+    let phase: String
+    let monotonicMs: Double
+    let result: Int32?
+
+    var isRunning: Bool { phase == "start" || phase == "render" || phase == "metrics" }
+  }
+
+  private struct WorkSnapshot {
+    let jobs: [Job: Progress]
+    let dropped: Int
+
+    func rows(relativeTo started: Double) -> [[String: Any]] {
+      jobs.sorted { $0.value.monotonicMs < $1.value.monotonicMs }.map { job, state in
+        var fields: [String: Any] = [
+          "operation": job.operation.rawValue, "phase": state.phase, "atMs": state.monotonicMs - started,
+          "view": job.identity.view, "owner": job.identity.owner, "session": job.identity.session, "request": job.request
+        ]
+        if let revision = job.revision { fields["requestedRevision"] = revision }
+        if let result = state.result { fields["result"] = result }
+        return fields
+      }
+    }
+  }
+
+  private struct Ring {
+    private var rows: [[String: Any]]
+    private(set) var total = 0
+
+    init(capacity: Int) { rows = [[String: Any]](repeating: [:], count: capacity) }
+
+    mutating func append(_ row: [String: Any]) {
+      rows[total % rows.count] = row
+      total += 1
+    }
+
+    var dropped: Int { max(0, total - rows.count) }
+    var snapshot: [[String: Any]] { (dropped..<total).map { rows[$0 % rows.count] } }
+  }
+
+  static let shared = RotationTrace()
+  private let lock = NSLock()
+  private var nextID: UInt64 = 0
+  private var captureID: UInt64?
+  private var started = 0.0
+  private var stopped: Double?
+  private var critical = Ring(capacity: 192)
+  private var recurring = Ring(capacity: 64)
+  // Live progress is maintained even with capture off. Capture only snapshots
+  // this bounded table and controls whether event rows are collected.
+  private var liveJobs: [Job: Progress] = [:]
+  private var droppedLiveJobs = 0
+  private var workAtStart = WorkSnapshot(jobs: [:], dropped: 0)
+  private var workAtStop: WorkSnapshot?
+  private var lastSample: [String: (owner: UInt64, atMs: Double)] = [:]
+
+  func makeID() -> UInt64 {
+    lock.lock(); defer { lock.unlock() }
+    nextID &+= 1
+    return nextID
+  }
+
+  var hasCapture: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return captureID != nil
+  }
+
+  func start() {
+    lock.lock(); defer { lock.unlock() }
+    nextID &+= 1
+    captureID = nextID
+    started = CACurrentMediaTime() * 1000
+    stopped = nil
+    critical = Ring(capacity: 192)
+    recurring = Ring(capacity: 64)
+    workAtStart = WorkSnapshot(jobs: liveJobs, dropped: droppedLiveJobs)
+    workAtStop = nil
+    lastSample.removeAll(keepingCapacity: true)
+  }
+
+  private func stop(at duration: Double) {
+    stopped = duration
+    workAtStop = WorkSnapshot(jobs: liveJobs, dropped: droppedLiveJobs)
+  }
+
+  private func elapsed(at now: Double) -> Double? {
+    guard captureID != nil, stopped == nil else { return nil }
+    let duration = now - started
+    guard duration < 120_000 else { stop(at: 120_000); return nil }
+    return duration
+  }
+
+  private func append(_ event: String, identity: Identity, at now: Double, sampled: Bool,
+                      _ fields: () -> [String: Any]) {
+    if sampled {
+      if let last = lastSample[event], last.owner == identity.owner, now - last.atMs < 500 { return }
+      lastSample[event] = (identity.owner, now)
+    }
+    var row = fields()
+    row["event"] = event
+    row["atMs"] = now
+    row["view"] = identity.view
+    row["owner"] = identity.owner
+    row["session"] = identity.session
+    if sampled { recurring.append(row) } else { critical.append(row) }
+  }
+
+  func event(_ event: String, identity: Identity, sampled: Bool = false, _ fields: () -> [String: Any]) {
+    lock.lock(); defer { lock.unlock() }
+    guard let now = elapsed(at: CACurrentMediaTime() * 1000) else { return }
+    append(event, identity: identity, at: now, sampled: sampled, fields)
+  }
+
+  private func updateLiveProgress(_ phase: String, job: Job, at now: Double, terminal: Bool, result: Int32?) {
+    if terminal {
+      liveJobs.removeValue(forKey: job)
+      return
+    }
+    if liveJobs[job] == nil, liveJobs.count >= 32 {
+      // An old running operation may be blocking every new owner. Let queued
+      // work or an already-posted callback take the eviction instead.
+      droppedLiveJobs += 1
+      guard let oldest = liveJobs.lazy
+        .filter({ !$0.value.isRunning })
+        .min(by: { $0.value.monotonicMs < $1.value.monotonicMs })?.key else { return }
+      liveJobs.removeValue(forKey: oldest)
+    }
+    liveJobs[job] = Progress(phase: phase, monotonicMs: now, result: result)
+  }
+
+  func phase(_ phase: String, job: Job, sampled: Bool = false, terminal: Bool = false, result: Int32? = nil,
+             _ fields: () -> [String: Any] = { [:] }) {
+    lock.lock(); defer { lock.unlock() }
+    let now = CACurrentMediaTime() * 1000
+    let duration = elapsed(at: now)
+    updateLiveProgress(phase, job: job, at: now, terminal: terminal, result: result)
+    guard let duration else { return }
+    append("\(job.operation.rawValue).\(phase)", identity: job.identity, at: duration, sampled: sampled) {
+      var row = fields()
+      row["request"] = job.request
+      if let revision = job.revision { row["requestedRevision"] = revision }
+      if let result { row["result"] = result }
+      return row
+    }
+  }
+
+  func export() -> String {
+    lock.lock()
+    guard let captureID else { lock.unlock(); return "" }
+    if stopped == nil { stop(at: min(120_000, CACurrentMediaTime() * 1000 - started)) }
+    guard let duration = stopped, let finalWork = workAtStop else { lock.unlock(); return "" }
+    let initialWork = workAtStart
+    let origin = started
+    var events = critical.snapshot
+    var samples = recurring.snapshot
+    var droppedEvents = critical.dropped
+    var droppedSamples = recurring.dropped
+    lock.unlock()
+
+    let initialProgress = initialWork.rows(relativeTo: origin)
+    let progress = finalWork.rows(relativeTo: origin)
+    while true {
+      let payload: [String: Any] = [
+        "version": 1, "capture": captureID, "durationMs": duration, "events": events, "samples": samples,
+        "inFlightAtStart": initialProgress, "inFlight": progress, "droppedEvents": droppedEvents, "droppedSamples": droppedSamples,
+        "droppedInFlightBeforeStart": initialWork.dropped, "droppedInFlight": finalWork.dropped - initialWork.dropped
+      ]
+      guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return "" }
+      if data.count <= 192 * 1024 { return String(decoding: data, as: UTF8.self) }
+      if !samples.isEmpty {
+        let remove = min(16, samples.count)
+        samples.removeFirst(remove)
+        droppedSamples += remove
+      } else if !events.isEmpty {
+        let remove = min(16, events.count)
+        events.removeFirst(remove)
+        droppedEvents += remove
+      } else { return "" }
+    }
+  }
+}
 #endif
 
 // Only the serial queue touches Rust. Retirement is asynchronous and retains the
@@ -178,6 +383,9 @@ private final class RustOwner: @unchecked Sendable {
   #if DEBUG
   private var traceCapture: TraceCapture?
   private var traceSummaryRevision: UInt64?
+  let rotationIdentity: RotationTrace.Identity
+  private var inputBatch: UInt64 = 0 // Under gate.
+  private var tracedAnchorGeneration: UInt64?
   #endif
   // Bundle bytes are cached once, loaded on the worker, never resolved via Metro per frame.
   private static let fontBundle: Bundle? = {
@@ -243,11 +451,32 @@ private final class RustOwner: @unchecked Sendable {
   private var pendingSnap = false
   private var inputScheduled = false
 
-  init(layer: CAMetalLayer, report: @escaping @MainActor ([String: Any]) -> Void) {
+  init(layer: CAMetalLayer, viewID: UInt64, ownerID: UInt64, session: UInt64,
+       report: @escaping @MainActor ([String: Any]) -> Void) {
     assert(Thread.isMainThread, "RustOwner must be created on main")
     self.layer = layer
     self.report = report
+    #if DEBUG
+    self.rotationIdentity = RotationTrace.Identity(view: viewID, owner: ownerID, session: session)
+    #endif
   }
+  #if DEBUG
+  private func rotationJob(_ operation: RotationTrace.Operation, _ request: UInt64, revision: UInt64? = nil) -> RotationTrace.Job {
+    RotationTrace.Job(identity: rotationIdentity, operation: operation, request: request, revision: revision)
+  }
+
+  private func workerPhase(_ phase: String, _ job: RotationTrace.Job, sampled: Bool = false, terminal: Bool = false,
+                           result: Int32? = nil,
+                           _ details: () -> [String: Any] = { [:] }) {
+    RotationTrace.shared.phase(phase, job: job, sampled: sampled, terminal: terminal, result: result) {
+      var fields = details()
+      fields["generation"] = currentGeneration
+      fields["appliedGeneration"] = appliedGeneration
+      fields["renderEpoch"] = appliedRenderEpoch ?? 0
+      return fields
+    }
+  }
+  #endif
   private func permitted(rendering: Bool = false) -> Bool {
     gate.lock(); defer { gate.unlock() }
     return !retired && (!rendering || visible)
@@ -269,11 +498,22 @@ private final class RustOwner: @unchecked Sendable {
     emit(["state": "error", "message": "Lyrics renderer unavailable."])
     #endif
   }
-  private func applyAnchor(forceSnap: Bool = false) {
+  private func applyAnchor(forceSnap: Bool = false, batch: UInt64) {
     guard handle != 0, let anchor else { return }
     let snap = anchor.snap || forceSnap
+    #if DEBUG
+    let job = rotationJob(.anchor, batch)
+    let recurring = tracedAnchorGeneration == anchor.generation
+    tracedAnchorGeneration = anchor.generation
+    workerPhase("start", job, sampled: recurring) { ["anchorGeneration": anchor.generation, "sequence": anchor.sequence] }
+    #endif
     let result = kr_set_anchor(handle, anchor.generation, anchor.sequence, anchor.positionMs,
                                anchor.nativeMs, CACurrentMediaTime() * 1000, anchor.playing, anchor.rate, snap)
+    #if DEBUG
+    workerPhase("end", job, sampled: recurring && result >= 0, terminal: true, result: result) {
+      ["anchorGeneration": anchor.generation, "sequence": anchor.sequence, "playing": anchor.playing]
+    }
+    #endif
     if result < 0 { failure() }
     if result == 0, snap, let appliedRenderEpoch {
       emit(["state": "snapApplied", "sequence": anchor.sequence, "renderEpoch": appliedRenderEpoch])
@@ -336,11 +576,29 @@ private final class RustOwner: @unchecked Sendable {
     }
     let schedule = !inputScheduled
     inputScheduled = true
+    #if DEBUG
+    if schedule { inputBatch &+= 1 }
+    let batch = inputBatch
+    #else
+    let batch: UInt64 = 0
+    #endif
     gate.unlock()
+    #if DEBUG
+    let job = rotationJob(.input, batch)
+    if schedule {
+      RotationTrace.shared.phase("queued", job: job, sampled: update == nil) {
+        ["update": update != nil, "anchorGeneration": anchor?.generation ?? 0, "sequence": anchor?.sequence ?? 0]
+      }
+    } else {
+      RotationTrace.shared.event("inputCoalesced", identity: rotationIdentity, sampled: update == nil) {
+        ["request": batch, "update": update != nil, "anchorGeneration": anchor?.generation ?? 0, "sequence": anchor?.sequence ?? 0]
+      }
+    }
+    #endif
     guard schedule else { return }
-    queue.async { self.drainInput() }
+    queue.async { self.drainInput(batch: batch) }
   }
-  private func drainInput() {
+  private func drainInput(batch: UInt64) {
     gate.lock()
     let update = pendingUpdate
     let anchor = pendingAnchor
@@ -348,16 +606,32 @@ private final class RustOwner: @unchecked Sendable {
     pendingSnap = false
     pendingUpdate = nil; pendingAnchor = nil; inputScheduled = false
     gate.unlock()
+    #if DEBUG
+    let job = rotationJob(.input, batch)
+    let sampled = update == nil
+    workerPhase("start", job, sampled: sampled) {
+      ["update": update != nil, "anchorGeneration": anchor?.generation ?? 0, "sequence": anchor?.sequence ?? 0]
+    }
+    defer { workerPhase("end", job, sampled: sampled, terminal: true) }
+    #endif
     guard permitted() else { return }
     if let update {
-      applyUpdate(update, queuedAnchor: anchor, forceSnap: forceSnap)
+      applyUpdate(update, queuedAnchor: anchor, forceSnap: forceSnap, batch: batch)
     } else if let anchor, !failed, anchor.generation == currentGeneration,
               anchor.sequence > (self.anchor?.sequence ?? 0) {
       self.anchor = anchor
-      applyAnchor(forceSnap: forceSnap)
+      applyAnchor(forceSnap: forceSnap, batch: batch)
+    } else {
+      #if DEBUG
+      if let anchor {
+        workerPhase("skipped", rotationJob(.anchor, batch), sampled: true, terminal: true) {
+          ["anchorGeneration": anchor.generation, "sequence": anchor.sequence, "failed": failed]
+        }
+      }
+      #endif
     }
   }
-  private func applyUpdate(_ update: SurfaceInput, queuedAnchor: Anchor?, forceSnap: Bool) {
+  private func applyUpdate(_ update: SurfaceInput, queuedAnchor: Anchor?, forceSnap: Bool, batch: UInt64) {
     #if DEBUG
     dispatchPrecondition(condition: .onQueue(queue))
     assert(!Thread.isMainThread, "GPU creation and resize must stay on worker")
@@ -368,7 +642,7 @@ private final class RustOwner: @unchecked Sendable {
     if let identity, identity.generation < self.currentGeneration { return }
     if self.failed {
       guard let identity, identity.generation > self.currentGeneration else { return }
-      if self.handle != 0 { _ = kr_destroy(self.handle); self.handle = 0 }
+      if self.handle != 0 { destroyHandle(batch: batch) }
       self.failed = false; self.appliedTrack = ""; self.appliedGeneration = 0; self.appliedRenderEpoch = nil
     }
     self.track = track
@@ -390,22 +664,44 @@ private final class RustOwner: @unchecked Sendable {
         self.emit(["state": "error", "message": "Bundled CJK lyric font unavailable; rebuild with KineSyncLyricsFonts.bundle"])
         return
       }
+      #if DEBUG
+      let job = rotationJob(.create, batch)
+      workerPhase("start", job) { ["width": width, "height": height, "scale": Double(scale)] }
+      #endif
       self.handle = kr_create(Unmanaged.passUnretained(self.layer).toOpaque(), width, height, Float(scale))
+      #if DEBUG
+      workerPhase("end", job, terminal: true) { ["created": handle != 0] }
+      #endif
       if self.handle == 0 { self.failure(); return }
       #if DEBUG
       if let capture = self.traceCapture { self.applyFrameTrace(capture) }
       #endif
       if !self.installFonts() { return }
     } else if self.size != size || self.scale != scale {
-      if kr_resize(self.handle, width, height, Float(scale)) < 0 { self.failure(); return }
+      #if DEBUG
+      let job = rotationJob(.resize, batch)
+      workerPhase("start", job) { ["width": width, "height": height, "scale": Double(scale)] }
+      #endif
+      let result = kr_resize(self.handle, width, height, Float(scale))
+      #if DEBUG
+      workerPhase("end", job, terminal: true, result: result)
+      #endif
+      if result < 0 { self.failure(); return }
     }
     self.size = size
     self.scale = scale
     if !track.isEmpty && track != self.appliedTrack {
       let data = Data(track.utf8)
+      #if DEBUG
+      let job = rotationJob(.track, batch)
+      workerPhase("start", job) { ["packetEpoch": identity?.render_epoch ?? 0] }
+      #endif
       let result = data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> Int32 in
         kr_set_track(self.handle, buffer.baseAddress!.assumingMemoryBound(to: UInt8.self), buffer.count)
       }
+      #if DEBUG
+      workerPhase("end", job, terminal: true, result: result)
+      #endif
       if result < 0 { self.failure(); return }
       guard result == 0, let identity else { return }
       self.appliedTrack = track
@@ -413,7 +709,7 @@ private final class RustOwner: @unchecked Sendable {
       self.appliedRenderEpoch = identity.render_epoch
       self.emit(["state": "ready", "message": "Rust Metal surface and live track ready"])
     }
-    self.applyAnchor(forceSnap: forceSnap && queuedAnchor?.generation == self.currentGeneration)
+    self.applyAnchor(forceSnap: forceSnap && queuedAnchor?.generation == self.currentGeneration, batch: batch)
   }
   func setVisible(_ value: Bool) {
     // Immediate gate only; lifecycle never waits for GPU/worker completion on main.
@@ -468,12 +764,17 @@ private final class RustOwner: @unchecked Sendable {
   }
   #endif
 
-  func draw(targetMs: Double, resumeStepMs: Double, trace: TraceFrameRequest?,
+  func draw(targetMs: Double, resumeStepMs: Double, trace: TraceFrameRequest?, request: UInt64, revision: UInt64,
             completion: @escaping @MainActor (Int32, UInt64, Bool, Double) -> Void) {
     queue.async {
       #if DEBUG
       dispatchPrecondition(condition: .onQueue(self.queue))
       assert(!Thread.isMainThread, "GPU acquire and Outdated recovery must stay on worker")
+      let job = self.rotationJob(.draw, request, revision: revision)
+      self.workerPhase("start", job, sampled: true)
+      var enteredRender = false
+      var metricsResult: Int32?
+      var metrics = KRMetrics()
       #endif
       var result: Int32 = 1
       var renderedGeneration = self.currentGeneration
@@ -484,6 +785,15 @@ private final class RustOwner: @unchecked Sendable {
         let generation = renderedGeneration
         let settling = animating
         let wakeup = nextCue
+        #if DEBUG
+        self.workerPhase("completionQueued", job, sampled: status >= 0 && (metricsResult ?? 0) >= 0, result: status) {
+          ["renderedGeneration": generation, "enteredRender": enteredRender,
+           "metricsResult": metricsResult ?? -2, "metricsGeneration": metrics.generation,
+           "width": metrics.width, "height": metrics.height, "frames": metrics.frames,
+           "outstanding": metrics.outstanding, "completed": metrics.completed,
+           "animating": settling, "hasCue": wakeup.isFinite && wakeup >= 0]
+        }
+        #endif
         DispatchQueue.main.async { completion(status, generation, settling, wakeup) }
       }
       guard self.permitted(rendering: true), !self.failed, self.handle != 0 else { return }
@@ -491,6 +801,8 @@ private final class RustOwner: @unchecked Sendable {
       // Never replay a target which became stale while input/resize work ran.
       let frameTarget = max(targetMs, sampled)
       #if DEBUG
+      enteredRender = true
+      self.workerPhase("render", job, sampled: true)
       if let trace, let capture = self.traceCapture, capture.token == trace.token,
          capture.generation == self.currentGeneration {
         result = kr_frame_trace_render(self.handle, frameTarget, sampled, resumeStepMs, trace.id, trace.segment)
@@ -502,7 +814,15 @@ private final class RustOwner: @unchecked Sendable {
       #endif
       if result < 0 { self.failure(); return }
       var m = KRMetrics()
-      if kr_metrics(self.handle, &m) < 0 { self.failure(); return }
+      #if DEBUG
+      self.workerPhase("metrics", job, sampled: true)
+      #endif
+      let status = kr_metrics(self.handle, &m)
+      #if DEBUG
+      metricsResult = status
+      metrics = m
+      #endif
+      if status < 0 { self.failure(); return }
       if result == 0 { renderedGeneration = m.generation }
       animating = m.animating != 0
       nextCue = m.next_cue_native_ms
@@ -516,10 +836,27 @@ private final class RustOwner: @unchecked Sendable {
     pendingSnap = false
     gate.unlock()
     guard shouldRetire else { return }
+    #if DEBUG
+    RotationTrace.shared.phase("queued", job: rotationJob(.destroy, 0))
+    #endif
     // Closure owns self/layer until queued work drains. No sync wait on UIKit.
     queue.async {
-      if self.handle != 0 { _ = kr_destroy(self.handle); self.handle = 0 }
+      self.destroyHandle(batch: 0)
     }
+  }
+
+  private func destroyHandle(batch: UInt64) {
+    #if DEBUG
+    let job = rotationJob(.destroy, batch)
+    workerPhase("start", job) { ["hasHandle": handle != 0] }
+    #endif
+    let result = handle == 0 ? 0 : kr_destroy(handle)
+    handle = 0
+    #if DEBUG
+    workerPhase("end", job, terminal: true, result: result)
+    #else
+    _ = result
+    #endif
   }
 }
 
@@ -693,6 +1030,10 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   private var traceCallbackID: UInt64 = 0
   private var frameTrace: CallbackTrace?
   private var traceTimer: Timer?
+  private let rotationViewID = RotationTrace.shared.makeID()
+  private var rotationOwnerID: UInt64 = 0
+  private var rotationDrawID: UInt64 = 0
+  private var lastRotationSchedule = ""
   #endif
   private let metal = MetalHost()
   private let target = DisplayTarget()
@@ -791,18 +1132,48 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window == nil {
+      #if DEBUG
+      rotationEvent("windowDetached")
+      #endif
       panIdentity = nil
       link?.invalidate(); link = nil
       cancelRetry()
       cancelCue()
       owner?.dispose(); owner = nil
       session &+= 1; busy = false; animating = false
+      #if DEBUG
+      rotationOwnerID = 0
+      #endif
     } else if owner == nil {
       session &+= 1
       let epoch = session
       displayedGeneration = 0
       failed = false; surfaceWaiting = false; metal.isHidden = true; markDirty()
-      owner = RustOwner(layer: metal.layer as! CAMetalLayer) { [weak self] event in
+      #if DEBUG
+      rotationOwnerID = RotationTrace.shared.makeID()
+      let identity = rotationIdentity
+      let viewID = identity.view
+      let ownerID = identity.owner
+      #else
+      let viewID: UInt64 = 0
+      let ownerID: UInt64 = 0
+      #endif
+      owner = RustOwner(layer: metal.layer as! CAMetalLayer, viewID: viewID, ownerID: ownerID, session: epoch) { [weak self] event in
+        #if DEBUG
+        let reported = event["generation"] as? UInt64
+        let reason = self.map { $0.session != epoch ? "staleSession" : (reported != $0.generation ? "staleGeneration" : "accepted") } ?? "viewGone"
+        let state: String
+        switch event["state"] as? String {
+        case "error": state = "error"
+        case "ready": state = "ready"
+        case "snapApplied": state = "snapApplied"
+        default: state = "other"
+        }
+        RotationTrace.shared.event("ownerStatus", identity: identity, sampled: reason == "accepted" && state == "snapApplied") {
+          ["state": state, "reason": reason, "reportedGeneration": reported ?? 0,
+           "currentSession": self?.session ?? 0, "currentGeneration": self?.generation ?? 0]
+        }
+        #endif
         guard let self, self.session == epoch,
               (event["generation"] as? UInt64) == self.generation else { return }
         if event["state"] as? String == "error" {
@@ -815,6 +1186,9 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         }
         self.onStatus(event)
       }
+      #if DEBUG
+      rotationEvent("ownerAttached")
+      #endif
       refresh()
     }
     #if DEBUG
@@ -827,6 +1201,9 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     metal.frame = bounds
     metal.contentScaleFactor = window?.screen.scale ?? UIScreen.main.scale
     markDirty()
+    #if DEBUG
+    rotationEvent("layout")
+    #endif
     refresh()
     lifecycle()
   }
@@ -850,6 +1227,9 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     }
     failed = false; surfaceWaiting = false
     track = value; markDirty()
+    #if DEBUG
+    rotationEvent("trackAccepted")
+    #endif
     refresh()
     #if DEBUG
     syncFrameTrace()
@@ -1000,14 +1380,27 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       onStatus(["state": "error", "generation": generation, "message": "Invalid Rust playback anchor"])
       return
     }
-    guard next.generation == generation, next.sequence > sequence else { return }
+    guard next.generation == generation, next.sequence > sequence else {
+      #if DEBUG
+      rotationEvent("viewAnchorRejected", sampled: true) {
+        ["inputGeneration": next.generation, "inputSequence": next.sequence]
+      }
+      #endif
+      return
+    }
     sequence = next.sequence; anchor = next; markDirty()
+    #if DEBUG
+    rotationEvent("viewAnchorAccepted", sampled: true)
+    #endif
     owner?.setAnchor(next)
     lifecycle()
   }
   func setActive(_ value: Bool) {
     enabled = value
     if value { markDirty(); refresh() }
+    #if DEBUG
+    rotationEvent("activeChanged")
+    #endif
     lifecycle()
   }
   func setFollowing(_ value: Bool, epoch: Double, generation commandGeneration: Double, gesture: Bool) {
@@ -1143,6 +1536,34 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   private var surfaceVisible: Bool {
     window != nil && foreground && enabled && !failed && bounds.width > 0 && bounds.height > 0
   }
+  #if DEBUG
+  private var rotationIdentity: RotationTrace.Identity {
+    RotationTrace.Identity(view: rotationViewID, owner: rotationOwnerID, session: session)
+  }
+
+  private func rotationState() -> [String: Any] {
+    let drawable = (metal.layer as! CAMetalLayer).drawableSize
+    return [
+      "orientation": window?.windowScene?.interfaceOrientation.rawValue ?? 0,
+      "bounds": [Double(bounds.width), Double(bounds.height)],
+      "drawable": [Double(drawable.width), Double(drawable.height)],
+      "scale": Double(metal.contentScaleFactor), "generation": generation, "renderEpoch": renderEpoch ?? 0,
+      "revision": frameRevision, "displayedGeneration": displayedGeneration,
+      "anchorGeneration": anchor?.generation ?? 0, "anchorSequence": sequence, "playing": anchor?.playing ?? false,
+      "visible": surfaceVisible, "foreground": foreground, "active": enabled, "hidden": metal.isHidden,
+      "failed": failed, "dirty": dirty, "animating": animating, "busy": busy,
+      "link": link != nil, "linkPaused": link?.isPaused ?? false,
+      "cuePending": cueWork != nil, "hasCue": nextCueNativeMs.isFinite && nextCueNativeMs >= 0,
+      "retryPending": retryWork != nil, "retryCount": retryCount, "retryBlocked": retryBlocked
+    ]
+  }
+
+  private func rotationEvent(_ event: String, sampled: Bool = false, _ extra: () -> [String: Any] = { [:] }) {
+    RotationTrace.shared.event(event, identity: rotationIdentity, sampled: sampled) {
+      rotationState().merging(extra()) { _, detail in detail }
+    }
+  }
+  #endif
   private func lifecycle() {
     let visible = surfaceVisible
     owner?.setVisible(visible)
@@ -1169,6 +1590,20 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         scheduleCue()
       }
     }
+    #if DEBUG
+    let reason: String
+    if !visible { reason = "invisible" }
+    else if retryBlocked { reason = "awaitInput" }
+    else if retryWork != nil { reason = "awaitRetry" }
+    else if link != nil { reason = dirty ? "dirty" : "animating" }
+    else if busy { reason = "awaitCompletion" }
+    else if cueWork != nil { reason = "awaitCue" }
+    else { reason = "noCue" }
+    if lastRotationSchedule != reason {
+      lastRotationSchedule = reason
+      rotationEvent("schedule", sampled: reason == "dirty" || reason == "animating") { ["reason": reason] }
+    }
+    #endif
   }
   private func cancelCue() {
     cueWork?.cancel(); cueWork = nil; cueDeadline = -1
@@ -1193,10 +1628,16 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
             (self.anchor?.rate ?? 0) > 0 else { return }
       self.cancelCue()
       self.markDirty()
+      #if DEBUG
+      self.rotationEvent("cueFired", sampled: true)
+      #endif
       self.lifecycle()
     }
     cueDeadline = deadline
     cueWork = work
+    #if DEBUG
+    rotationEvent("cueScheduled", sampled: true) { ["delayMs": delay * 1000] }
+    #endif
     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
   }
   fileprivate func tick(_ display: CADisplayLink) {
@@ -1212,6 +1653,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     if busy {
       #if DEBUG
       _ = recordTrace(display, start, .busy)
+      rotationEvent("busyTick", sampled: true) { ["request": rotationDrawID] }
       #endif
       return
     }
@@ -1234,10 +1676,36 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     resumePending = false
     #if DEBUG
     let trace = recordTrace(display, start, .request)
+    rotationDrawID &+= 1
+    let request = rotationDrawID
+    let job = RotationTrace.Job(identity: owner.rotationIdentity, operation: .draw, request: request, revision: requestedRevision)
+    RotationTrace.shared.phase("queued", job: job, sampled: true) { rotationState() }
     #else
     let trace: TraceFrameRequest? = nil
+    let request: UInt64 = 0
     #endif
-    owner.draw(targetMs: display.targetTimestamp * 1000, resumeStepMs: resumeStepMs, trace: trace) { [weak self] result, renderedGeneration, settling, nextCue in
+    owner.draw(targetMs: display.targetTimestamp * 1000, resumeStepMs: resumeStepMs, trace: trace, request: request, revision: requestedRevision) { [weak self] result, renderedGeneration, settling, nextCue in
+      #if DEBUG
+      let reason: String
+      if let self {
+        if self.session != epoch { reason = "staleSession" }
+        else if self.failed { reason = "failed" }
+        else if self.frameRevision != requestedRevision { reason = "staleRevision" }
+        else if renderedGeneration != self.generation { reason = "staleGeneration" }
+        else if !self.surfaceVisible { reason = "invisible" }
+        else { reason = "accepted" }
+      } else { reason = "viewGone" }
+      RotationTrace.shared.phase("callback", job: job, sampled: reason == "accepted", terminal: true, result: result) {
+        var fields = self?.rotationState() ?? [:]
+        fields["reason"] = reason
+        fields["currentSession"] = self?.session ?? 0
+        fields["currentOwner"] = self?.rotationOwnerID ?? 0
+        fields["renderedGeneration"] = renderedGeneration
+        fields["settling"] = settling
+        fields["resultHasCue"] = nextCue.isFinite && nextCue >= 0
+        return fields
+      }
+      #endif
       guard let self, self.session == epoch else { return }
       self.busy = false
       guard !self.failed else { return }
@@ -1296,9 +1764,15 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
             self.surfaceVisible, self.retryWork != nil else { return }
       self.retryWork = nil
       self.lifecycle()
+      #if DEBUG
+      self.rotationEvent("retryFired", sampled: recovering)
+      #endif
     }
     retryWork = work
     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    #if DEBUG
+    rotationEvent("retryScheduled", sampled: recovering) { ["delayMs": delay * 1000, "recovering": recovering] }
+    #endif
   }
   deinit {
     cueWork?.cancel()

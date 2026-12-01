@@ -5,6 +5,7 @@ const path = require('node:path');
 
 const swift = fs.readFileSync(path.join(__dirname, '../modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
 const view = swift.slice(swift.indexOf('final class KineSyncRustLyricsView:'));
+const releaseView = view.replace(/^ *#if DEBUG\r?\n[\s\S]*?^ *#endif\r?\n/gm, '');
 const retry = view.slice(view.indexOf('  private func scheduleRetry('), view.indexOf('  deinit {'));
 const swiftExpression = expression => expression.replace(/\bnil\b/g, 'null');
 const swiftGuard = expression => expression.split(',').map(part => swiftExpression(part.trim())).join(' && ');
@@ -62,13 +63,13 @@ assert.doesNotMatch(retry, /retryBlocked|metal\.isHidden|\.draw\(/, 'status 2 on
 assert.match(retry, /dirty = true[\s\S]*self\.retryWork = nil\s*self\.lifecycle\(\)[\s\S]*retryWork = work\s*DispatchQueue\.main\.asyncAfter\(deadline: \.now\(\) \+ delay, execute: work\)/);
 assert.match(view, /if visible && retryWork == nil && !retryBlocked && \(dirty \|\| animating\)/);
 assert.match(view, /owner\.draw\(targetMs: display\.targetTimestamp \* 1000/);
-assert.match(view, /owner\.draw\([^\n]+in\s*guard let self, self\.session == epoch else \{ return \}\s*self\.busy = false\s*guard !self\.failed else \{ return \}\s*if result == 3/,
+assert.match(releaseView, /owner\.draw\([^\n]+in\s*guard let self, self\.session == epoch else \{ return \}\s*self\.busy = false\s*guard !self\.failed else \{ return \}\s*if result == 3/,
   'an in-flight frame clears busy for its session and cannot apply a result after a fatal error');
 assert.match(view, /result == 2 \{\s*self\.scheduleRetry\(revision: requestedRevision, epoch: epoch\)/);
 assert.match(view, /result == 1 \{\s*\/\/[^\n]+\s*self\.retryBlocked = true/);
 assert.match(view, /result == 0 \{[\s\S]*self\.retryCount = 0\s*self\.metal\.isHidden = false[\s\S]*self\.surfaceWaiting = false/);
 assert.match(view, /if !visible \{ cancelRetry\(\)/, 'inactive, hidden and failed surfaces cancel');
-assert.match(view, /if window == nil \{\s*panIdentity = nil\s*link\?\.invalidate\(\); link = nil\s*cancelRetry\(\)\s*cancelCue\(\)/,
+assert.match(releaseView, /if window == nil \{\s*panIdentity = nil\s*link\?\.invalidate\(\); link = nil\s*cancelRetry\(\)\s*cancelCue\(\)/,
   'detach invalidates pan ownership and cancels the display link, retries and cues');
 assert.match(view, /frameRevision &\+= 1\s*retryCount = 0\s*retryBlocked = false\s*cancelRetry\(\)/, 'new input cancels');
 assert.match(view, /private func cancelRetry\(\) \{\s*retryWork\?\.cancel\(\); retryWork = nil/, 'cancellation clears the pending work');
@@ -79,6 +80,29 @@ assert.equal((acceptTrack.match(/metal\.isHidden = true/g) ?? []).length, 1, 'sa
 assert.match(view, /self\.frameRevision == requestedRevision, renderedGeneration == self\.generation, self\.surfaceVisible/);
 assert.match(swift, /if result == 0 \{ renderedGeneration = m\.generation \}/, 'present callbacks carry the Rust generation');
 assert.match(view, /self\.generation == requestedGeneration, self\.displayedGeneration == requestedGeneration/);
+
+// Keep the rotation log exportable while the shared render queue is blocked.
+const rotation = swift.slice(swift.indexOf('private final class RotationTrace:'), swift.indexOf('// Only the serial queue touches Rust.'));
+assert.match(swift, /AsyncFunction\("exportRotationTrace"\) \{ \(\) -> String in RotationTrace\.shared\.export\(\) \}/);
+assert.match(rotation, /"inFlight": progress/);
+assert.match(rotation, /"inFlightAtStart": initialProgress/);
+assert.match(rotation, /if data\.count <= 192 \* 1024/);
+assert.doesNotMatch(rotation, /queue\.async|kr_[a-z_]+\(/);
+const captureStart = rotation.slice(rotation.indexOf('  func start()'), rotation.indexOf('  private func stop('));
+assert.match(captureStart, /workAtStart = WorkSnapshot\(jobs: liveJobs, dropped: droppedLiveJobs\)/,
+  'start and restart snapshot work already queued or running');
+assert.doesNotMatch(captureStart, /liveJobs\s*=|liveJobs\.remove/,
+  'start and restart leave the live jobs intact');
+assert.match(rotation, /let duration = elapsed\(at: now\)\s*updateLiveProgress\(phase, job: job, at: now, terminal: terminal, result: result\)\s*guard let duration else \{ return \}/,
+  'live worker phases are tracked even with capture off');
+assert.match(rotation, /var isRunning: Bool \{ phase == "start" \|\| phase == "render" \|\| phase == "metrics" \}/);
+assert.match(rotation, /if liveJobs\[job\] == nil, liveJobs\.count >= 32 \{[\s\S]*?liveJobs\.lazy\s*\.filter\(\{ !\$0\.value\.isRunning \}\)\s*\.min\(by: \{ \$0\.value\.monotonicMs < \$1\.value\.monotonicMs \}\)\?\.key else \{ return \}\s*liveJobs\.removeValue\(forKey: oldest\)/,
+  'queued remount churn evicts only non-running jobs within the count limit');
+assert.match(rotation, /if stopped == nil \{ stop\(at: min\(120_000,[^\n]+\) \}/,
+  'repeat exports use the snapshot taken when the capture ended');
+assert.match(view, /phase\("queued", job: job[\s\S]*?owner\.draw\(/);
+assert.match(swift, /workerPhase\("start", job, sampled: true\)[\s\S]*?workerPhase\("completionQueued", job/);
+assert.match(view, /reason = "staleSession"[\s\S]*?reason = "staleRevision"[\s\S]*?reason = "staleGeneration"[\s\S]*?phase\("callback", job: job/);
 
 const androidDir = '../modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics';
 const android = fs.readFileSync(path.join(__dirname, androidDir, 'KineSyncRustLyricsView.kt'), 'utf8');

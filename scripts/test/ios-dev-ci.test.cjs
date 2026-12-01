@@ -324,6 +324,11 @@ test('live Rust track protocol preserves source atoms and sends anchors only for
   assert.throws(() => buildRustTrack('current-song', 9, lyrics, { ...prepared,
     backgrounds: [[{ start: 20, end: 10, text: 'bg', words: [] }], []] }), /background vocal timing/);
 });
+function withoutSwiftDebug(source) {
+  return source.replace(/^[ \t]*#if DEBUG\r?\n([\s\S]*?)^[ \t]*#endif\r?\n/gm,
+    (_, branches) => branches.split(/^[ \t]*#else\r?\n/m)[1] ?? '');
+}
+
 test('native lifecycle source harness flushes inactive updates and paces surface recovery', () => {
   // Explicit source-level harness: executes the simple Swift activation body after
   // syntax translation, and checks asynchronous scheduling contracts. Not an iOS runtime test.
@@ -334,7 +339,7 @@ test('native lifecycle source harness flushes inactive updates and paces surface
     while (depth && at < swift.length) { if (swift[at] === '{') depth++; if (swift[at] === '}') depth--; at++; }
     return swift.slice(open + 1, at - 1);
   }
-  const activation = body('setActive').replace(/if value \{/g, 'if (value) {');
+  const activation = withoutSwiftDebug(body('setActive')).replace(/if value \{/g, 'if (value) {');
   for (const firstAttach of [false, true]) {
     const calls = [];
     const state = { enabled: false, dirty: false, viewGeneration: 9, nativeGeneration: firstAttach ? 0 : 8, nativeAnchor: null,
@@ -348,10 +353,10 @@ test('native lifecycle source harness flushes inactive updates and paces surface
     assert.equal(state.dirty, true); assert.deepEqual(calls, ['dirty', 'refresh', 'lifecycle']);
   }
   const tick = body('tick'), retry = body('scheduleRetry'), mark = body('markDirty'), lifecycle = body('lifecycle');
-  assert.match(tick, /owner\.draw\(targetMs: display\.targetTimestamp \* 1000, resumeStepMs: resumeStepMs(?:, trace: trace)?\) \{ \[weak self\] result, renderedGeneration, settling, nextCue/);
-  assert.match(tick, /#if DEBUG\s+let trace = recordTrace\(display, start, \.request\)\s+#else\s+let trace: TraceFrameRequest\? = nil\s+#endif/);
+  assert.match(tick, /owner\.draw\(targetMs: display\.targetTimestamp \* 1000, resumeStepMs: resumeStepMs, trace: trace, request: request, revision: requestedRevision\) \{ \[weak self\] result, renderedGeneration, settling, nextCue/);
+  assert.match(tick, /#if DEBUG\s+let trace = recordTrace\(display, start, \.request\)[^#]+#else\s+let trace: TraceFrameRequest\? = nil\s+let request: UInt64 = 0\s+#endif/);
   assert.match(swift, /#if DEBUG\s+Prop\("traceSession"\)[^\n]+\s+Prop\("tracePanelVisible"\)/);
-  assert.match(swift, /#if DEBUG\s+if let trace, let capture = self\.traceCapture, capture\.token == trace\.token,\s+capture\.generation == self\.currentGeneration \{\s+result = kr_frame_trace_render/);
+  assert.match(swift, /#if DEBUG\s+enteredRender = true\s+self\.workerPhase\("render", job, sampled: true\)\s+if let trace, let capture = self\.traceCapture, capture\.token == trace\.token,\s+capture\.generation == self\.currentGeneration \{\s+result = kr_frame_trace_render/);
   assert.match(body('syncTraceTimer'), /if tracePanelVisible, frameTrace != nil[\s\S]*?traceTimer\?\.invalidate\(\)/);
   assert.match(swift, /#if DEBUG\s+Events\("onStatus", "onFrameTrace", "onFrameTraceReset"\)\s+#else\s+Events\("onStatus"\)/);
   const attach = swift.slice(swift.indexOf('  override func didMoveToWindow()'), swift.indexOf('  override func layoutSubviews()'));
@@ -637,7 +642,7 @@ test('native frame source contract uses display targets, one draw and asynchrono
   assert.equal(needsFrame(false, false), false);
   assert.equal(needsFrame(false, true), true);
   assert.equal(needsFrame(true, false), true);
-  const busy = swift.search(/if busy \{\s+#if DEBUG\s+_ = recordTrace\(display, start, \.busy\)\s+#endif\s+return\s+\}/);
+  const busy = swift.search(/if busy \{\s+#if DEBUG\s+_ = recordTrace\(display, start, \.busy\)\s+rotationEvent\("busyTick", sampled: true\)[^\n]+\s+#endif\s+return\s+\}/);
   const draw = swift.indexOf('owner.draw(targetMs:');
   assert.ok(busy >= 0 && draw > busy);
   assert.match(swift, /busy = true; dirty = false\s+let epoch = session\s+let requestedRevision = frameRevision/);
@@ -647,13 +652,14 @@ test('native frame source contract uses display targets, one draw and asynchrono
   assert.match(swift, /min\(120, window\?\.screen.maximumFramesPerSecond \?\? 60\)/);
   assert.ok(!swift.includes('queue.sync'));
   assert.match(swift, /private static let worker = DispatchQueue/);
-  assert.match(swift, /if kr_metrics\(self\.handle, &m\) < 0 \{ self\.failure\(\); return \}\s+if result == 0 \{ renderedGeneration = m\.generation \}\s+animating = m\.animating != 0\s+nextCue = m\.next_cue_native_ms/,
+  const releaseSwift = withoutSwiftDebug(swift);
+  assert.match(releaseSwift, /let status = kr_metrics\(self\.handle, &m\)\s+if status < 0 \{ self\.failure\(\); return \}\s+if result == 0 \{ renderedGeneration = m\.generation \}\s+animating = m\.animating != 0\s+nextCue = m\.next_cue_native_ms/,
     'metrics failure returns before reading metrics, and only a successful present takes its generation from Rust');
-  assert.match(swift, /let generation = renderedGeneration\s+let settling = animating\s+let wakeup = nextCue\s+DispatchQueue\.main\.async \{ completion\(status, generation, settling, wakeup\) \}/);
-  assert.match(swift, /queue.async \{\s*if self.handle != 0 \{ _ = kr_destroy/);
+  assert.match(releaseSwift, /let generation = renderedGeneration\s+let settling = animating\s+let wakeup = nextCue\s+DispatchQueue\.main\.async \{ completion\(status, generation, settling, wakeup\) \}/);
+  assert.match(releaseSwift, /queue\.async \{\s*self\.destroyHandle\(batch: 0\)\s*\}[\s\S]*?private func destroyHandle\(batch: UInt64\) \{\s*let result = handle == 0 \? 0 : kr_destroy\(handle\)/);
   // Execute the actual coalescing body with only Swift syntax/queue primitives
   // translated. 10,000 input bursts must occupy one pending worker task.
-  const enqueue = swift.slice(swift.indexOf('    gate.lock()', swift.indexOf('private func enqueue(')), swift.indexOf('  private func drainInput()'))
+  const enqueue = releaseSwift.slice(releaseSwift.indexOf('    gate.lock()', releaseSwift.indexOf('private func enqueue(')), releaseSwift.indexOf('  private func drainInput('))
     .replace(/\n  \}\n$/, '')
     .replaceAll('gate.lock()', '').replaceAll('gate.unlock()', '')
     .replace('guard !retired else { ; return }', 'if (retired) { return }')
@@ -662,7 +668,8 @@ test('native frame source contract uses display targets, one draw and asynchrono
       'if (anchor && anchor.sequence > (pendingAnchor?.sequence ?? 0)) {')
     .replace('let schedule =', 'const schedule =')
     .replace('guard schedule else { return }', 'if (!schedule) { return }')
-    .replace('queue.async { self.drainInput() }', 'tasks.push(() => self.drainInput())');
+    .replace('let batch: UInt64 = 0', 'const batch = 0')
+    .replace('queue.async { self.drainInput(batch: batch) }', 'tasks.push(() => self.drainInput(batch))');
   const pending = { retired: false, inputScheduled: false, pendingUpdate: null, pendingAnchor: null, pendingSnap: false, tasks: [], self: { drainInput() {} } };
   const offer = new Function('state', 'update', 'anchor', `with (state) { ${enqueue} }`);
   for (let i = 1; i <= 10000; i++) offer(pending, { generation: 7, frame: i }, { generation: 7, sequence: i, snap: i === 1 });
@@ -750,7 +757,8 @@ test('Rust lyric surface keeps a full-size viewport, soft moving edge and real d
   assert.ok(!player.includes('!(__DEV__ && rustRenderer && !tour.active) && <Reanimated.View'));
   const view = fs.readFileSync(path.join(repo, 'ExpoLyrics/components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
   const overlay = fs.readFileSync(path.join(repo, 'ExpoLyrics/components/lyrics/rust/rust-fps-overlay.tsx'), 'utf8');
-  assert.match(view, /<NativeView\b[\s\S]*?\/> : null\}\s*<\/View>\s*\{__DEV__ && showRustDebugOverlay && !unavailable \? <RustFpsOverlay/);
+  assert.match(view, /<NativeView\b[\s\S]*?\/> : null\}\s*<\/View>\s*\{debugOverlay\}/);
+  assert.match(view, /const debugOverlay = __DEV__ && showRustDebugOverlay && \(!rotationOnly \|\| rotationTrace\)\s*\? <RustFpsOverlay/);
   assert.doesNotMatch(view, /<ScrollView|fpsStrip/);
   assert.match(overlay, /<View pointerEvents="box-none" style=\{\[styles\.position,[^\n]+\]\} onLayout=\{measureBounds\}/);
   assert.match(overlay, /position: \{ position: 'absolute'/);
