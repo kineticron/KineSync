@@ -124,7 +124,7 @@ public final class KineSyncRustLyricsModule: Module {
   }
 }
 
-private struct Anchor: Decodable {
+private struct Anchor: Decodable, Sendable {
   let generation: UInt64
   let sequence: UInt64
   let positionMs: Double
@@ -132,6 +132,7 @@ private struct Anchor: Decodable {
   let playing: Bool
   let rate: Double
   let snap: Bool
+  let wakeID: UInt64?
 }
 private struct TrackIdentity: Decodable {
   let generation: UInt64
@@ -378,6 +379,7 @@ private final class RustOwner: @unchecked Sendable {
   private var appliedRenderEpoch: UInt64?
   private var appliedTrack = ""
   private var anchor: Anchor?
+  private var appliedWakeAnchor: Anchor?
   private var size = CGSize.zero
   private var scale: CGFloat = 1
   #if DEBUG
@@ -515,6 +517,7 @@ private final class RustOwner: @unchecked Sendable {
     }
     #endif
     if result < 0 { failure() }
+    if result == 0 { appliedWakeAnchor = anchor.wakeID == nil ? nil : anchor }
     if result == 0, snap, let appliedRenderEpoch {
       emit(["state": "snapApplied", "sequence": anchor.sequence, "renderEpoch": appliedRenderEpoch])
     }
@@ -777,7 +780,7 @@ private final class RustOwner: @unchecked Sendable {
   #endif
 
   func draw(targetMs: Double, resumeStepMs: Double, trace: TraceFrameRequest?, request: UInt64, revision: UInt64,
-            completion: @escaping @MainActor (Int32, UInt64, Bool, Double) -> Void) {
+            completion: @escaping @MainActor (Int32, UInt64, Bool, Double, Anchor?) -> Void) {
     queue.async {
       #if DEBUG
       dispatchPrecondition(condition: .onQueue(self.queue))
@@ -792,11 +795,13 @@ private final class RustOwner: @unchecked Sendable {
       var renderedGeneration = self.currentGeneration
       var animating = false
       var nextCue = -1.0
+      var wakeAnchor: Anchor?
       defer {
         let status = result
         let generation = renderedGeneration
         let settling = animating
         let wakeup = nextCue
+        let acceptedWake = wakeAnchor
         #if DEBUG
         self.workerPhase("completionQueued", job, sampled: status >= 0 && (metricsResult ?? 0) >= 0, result: status) {
           ["renderedGeneration": generation, "enteredRender": enteredRender,
@@ -806,7 +811,7 @@ private final class RustOwner: @unchecked Sendable {
            "animating": settling, "hasCue": wakeup.isFinite && wakeup >= 0]
         }
         #endif
-        DispatchQueue.main.async { completion(status, generation, settling, wakeup) }
+        DispatchQueue.main.async { completion(status, generation, settling, wakeup, acceptedWake) }
       }
       guard self.permitted(rendering: true), !self.failed, self.handle != 0 else { return }
       let sampled = CACurrentMediaTime() * 1000
@@ -838,6 +843,9 @@ private final class RustOwner: @unchecked Sendable {
       if result == 0 { renderedGeneration = m.generation }
       animating = m.animating != 0
       nextCue = m.next_cue_native_ms
+      if result == 0, self.appliedWakeAnchor?.generation == renderedGeneration {
+        wakeAnchor = self.appliedWakeAnchor
+      }
     }
   }
   func dispose() {
@@ -1054,6 +1062,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   private var session: UInt64 = 0
   private var generation: UInt64 = 0
   private var sequence: UInt64 = 0
+  private var reportedWakeSequence: UInt64 = 0
   private var track = ""
   private var trackId = ""
   private var renderEpoch: UInt64?
@@ -1223,6 +1232,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     guard value.utf8.count <= 2_000_000,
           let data = value.data(using: .utf8), let identity = try? JSONDecoder().decode(TrackIdentity.self, from: data), identity.generation > generation else { return }
     generation = identity.generation; sequence = 0; anchor = nil; animating = false
+    reportedWakeSequence = 0
     ownershipEpoch = 0; ownershipFloor = 0; touchActive = false
     releasePending = false; releaseRecaptured = false
     // Only a track identity change restores follow. Translation, credit and
@@ -1390,12 +1400,13 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     }
   }
   #endif
-  func setAnchor(_ value: String) {
+  // The return value advertises receipt support. Only wakeDrawAccepted acknowledges a draw.
+  func setAnchor(_ value: String) -> Bool {
     guard let data = value.data(using: .utf8), let next = try? JSONDecoder().decode(Anchor.self, from: data) else {
       failed = true; metal.isHidden = true
       lifecycle()
       onStatus(["state": "error", "generation": generation, "message": "Invalid Rust playback anchor"])
-      return
+      return true
     }
     guard next.generation == generation, next.sequence > sequence else {
       #if DEBUG
@@ -1403,7 +1414,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         ["inputGeneration": next.generation, "inputSequence": next.sequence]
       }
       #endif
-      return
+      return true
     }
     sequence = next.sequence; anchor = next; markDirty()
     #if DEBUG
@@ -1411,6 +1422,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     #endif
     owner?.setAnchor(next)
     lifecycle()
+    return true
   }
   func setActive(_ value: Bool) {
     enabled = value
@@ -1703,7 +1715,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     let trace: TraceFrameRequest? = nil
     let request: UInt64 = 0
     #endif
-    owner.draw(targetMs: display.targetTimestamp * 1000, resumeStepMs: resumeStepMs, trace: trace, request: request, revision: requestedRevision) { [weak self] result, renderedGeneration, settling, nextCue in
+    owner.draw(targetMs: display.targetTimestamp * 1000, resumeStepMs: resumeStepMs, trace: trace, request: request, revision: requestedRevision) { [weak self] result, renderedGeneration, settling, nextCue, wakeAnchor in
       #if DEBUG
       let reason: String
       if let self {
@@ -1745,6 +1757,13 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         self.nextCueNativeMs = nextCue
         self.retryCount = 0
         self.metal.isHidden = false
+        if let wakeAnchor, let wakeID = wakeAnchor.wakeID,
+           self.anchor?.wakeID == wakeID, self.sequence == wakeAnchor.sequence,
+           self.reportedWakeSequence != wakeAnchor.sequence {
+          self.reportedWakeSequence = wakeAnchor.sequence
+          self.onStatus(["state": "wakeDrawAccepted", "generation": renderedGeneration,
+                         "wakeID": wakeID, "sequence": wakeAnchor.sequence])
+        }
         if self.surfaceWaiting || self.displayedGeneration != renderedGeneration {
           self.surfaceWaiting = false
           self.displayedGeneration = renderedGeneration

@@ -26,7 +26,7 @@ assert.equal(store.getState().step, 'artwork');
 // Execute the actual HomeScreen handlers with transport methods that fail if called in the tour.
 const source = fs.readFileSync(path.join(root, 'app/(tabs)/index.tsx'), 'utf8');
 const ast = ts.createSourceFile('index.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = ['handlePlaybackPlayPause', 'handlePlaybackResync', 'handlePlaybackPrevious', 'handlePlaybackNext', 'handleLyricLinePress', 'handleSeek', 'handleShowFullscreenAlbum', 'handleShowLyrics', 'handleTranslate', 'handleResumeAutoFollow', 'handleToggleAutoHidePlaybackControls'];
+const names = ['handlePlaybackPlayPause', 'handlePlaybackResync', 'handlePlaybackPrevious', 'handlePlaybackNext', 'handleLyricLinePress', 'handleSeek', 'handleShowFullscreenAlbum', 'handleShowLyrics', 'revealLyrics', 'handleTranslate', 'handleResumeAutoFollow', 'handleToggleAutoHidePlaybackControls'];
 const callbacks = {};
 function visit(node) {
   if (ts.isVariableDeclaration(node) && names.includes(node.name.getText(ast))) {
@@ -50,6 +50,8 @@ const handlers = {
   setAutoHidePlaybackControls: liveCommand, autoHidePlaybackControlsRef: { current: false },
   setScrubPreviewPositionMs: setter, setAutoFollowEnabled: setter, setResumeAutoFollowSignal: setter,
   setAlbumArtworkMorphing: setter, setFullscreenAlbumMode: setter, setTopBarMounted: setter,
+  setAlbumLyricsParked: setter, fullscreenAlbumProgress: { get: () => 0 }, FULLSCREEN_LYRICS_HIDE_PROGRESS: 0.32,
+  cancelAlbumWake: setter, pendingAlbumWake: { current: null }, wakeDrawSupported: false,
   showControls: setter, albumArtworkMorphingRef: { current: false }, fullscreenAlbumModeRef: { current: false },
   currentTrack: { durationMs: 25000 }, autoFollowEnabled: true, isPlaying: true,
   Date, performance: { now: () => time }, result: {},
@@ -61,6 +63,7 @@ for (const [name, callback] of Object.entries(callbacks)) {
 assert.equal(Object.keys(handlers.result).length, names.length);
 const actions = handlers.result;
 handlers.handleSeek = actions.handleSeek;
+handlers.revealLyrics = actions.revealLyrics;
 actions.handleShowFullscreenAlbum(); assert.equal(store.getState().step, 'lyrics');
 actions.handleShowLyrics(); assert.equal(store.getState().step, 'seek');
 actions.handleLyricLinePress({ lineStartTime: 5000 });

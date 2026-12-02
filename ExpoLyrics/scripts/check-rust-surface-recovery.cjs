@@ -172,4 +172,24 @@ assert.match(androidOwner, /if \(result == 0\) renderedGeneration = m\[RustBridg
 assert.match(android, /if \(failed \|\| session != requestedSession \|\| generation != requestedGeneration \|\| displayedGeneration != requestedGeneration\) \{\s*promise.resolve\(-1\)/);
 assert.match(swift, /if result == 0, snap, let appliedRenderEpoch \{\s*emit\(\["state": "snapApplied", "sequence": anchor\.sequence, "renderEpoch": appliedRenderEpoch\]\)/);
 assert.match(androidOwner, /if \(result == 0 && snap && appliedRenderEpoch != 0L\) \{\s*emit\(mapOf\("state" to "snapApplied", "sequence" to a\.sequence, "renderEpoch" to appliedRenderEpoch\)\)/);
+
+assert.match(swift, /if result == 0 \{ appliedWakeAnchor = anchor\.wakeID == nil \? nil : anchor \}/);
+assert.match(swift, /if result == 0, self\.appliedWakeAnchor\?\.generation == renderedGeneration \{\s*wakeAnchor = self\.appliedWakeAnchor/);
+const swiftDraw = releaseView.slice(releaseView.indexOf('    owner.draw(targetMs:'));
+assert.match(swiftDraw, /self\.session == epoch[\s\S]*?guard !self\.failed[\s\S]*?self\.frameRevision == requestedRevision, renderedGeneration == self\.generation, self\.surfaceVisible[\s\S]*?else if result == 0 \{[\s\S]*?self\.anchor\?\.wakeID == wakeID, self\.sequence == wakeAnchor\.sequence,[\s\S]*?self\.reportedWakeSequence = wakeAnchor\.sequence\s*self\.onStatus\(\["state": "wakeDrawAccepted"/);
+assert.match(androidOwner, /if \(result == 0\) appliedWakeAnchor = a\.takeIf \{ it\.wakeID != null \}/);
+assert.match(androidOwner, /if \(result == 0\) wakeAnchor = appliedWakeAnchor\?\.takeIf \{ it\.generation == renderedGeneration \}/);
+const androidFrame = android.slice(android.indexOf('  private fun onFrame('), android.indexOf('  private fun markDirty('));
+assert.match(androidFrame, /if \(session != epoch\) return[\s\S]*?if \(failed\) return[\s\S]*?frameRevision != requestedRevision \|\| r\.generation != generation[\s\S]*?when \(r\.status\)[\s\S]*?0 -> \{[\s\S]*?reportedWakeSequence = wake\.sequence\s*onStatus\(mapOf\("state" to "wakeDrawAccepted"/);
+const androidWakePredicate = androidFrame.match(/if \((attached && foreground && enabled && wake != null[\s\S]*?)\) \{/)[1];
+const canReportWake = new Function('attached', 'foreground', 'enabled', 'wake', 'anchor', 'sequence', 'reportedWakeSequence',
+  `return ${androidWakePredicate};`);
+const freshWake = { wakeID: 3, sequence: 10 };
+assert.equal(canReportWake(true, true, true, freshWake, freshWake, 10, 0), true);
+for (const state of [
+  [false, true, true, freshWake, freshWake, 10, 0], [true, false, true, freshWake, freshWake, 10, 0],
+  [true, true, false, freshWake, freshWake, 10, 0], [true, true, true, null, freshWake, 10, 0],
+  [true, true, true, freshWake, { wakeID: 4, sequence: 10 }, 10, 0],
+  [true, true, true, freshWake, freshWake, 11, 0], [true, true, true, freshWake, freshWake, 10, 10],
+]) assert.equal(canReportWake(...state), false, 'stale, duplicate or occluded work cannot acknowledge a wake');
 console.log('Rust iOS surface recovery PASS');

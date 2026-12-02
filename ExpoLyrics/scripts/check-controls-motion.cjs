@@ -104,6 +104,8 @@ function motionHarness(initial) {
     ...common, controlsOpacity: geometry, controlsStageProgress: stage,
     liveReducedMotion: false, fullscreenAlbumModeRef: { current: false },
     setControlsInteractive: next => { interactive = next; }, setControlsVisible: next => { visible = next; },
+    setDockClockParked: () => {},
+    dockClockParkedRef: { current: false }, dockRevealPending: { current: false },
     cancelAnimation: progress => { progress.current = progress.get(); progress.animation = null; },
     controlsShowEdge, CONTROLS_EASE: controlsEase, ReanimatedEasing: { linear: 'linear' },
     withDelay: (delay, animation) => ({ ...animation, delay }),
@@ -204,12 +206,16 @@ for (const phase of ['hidden', 'shown', 'showing', 'hiding', 'backdrop']) {
   }
   const mode = {
     fullscreenAlbumModeRef: album.context.fullscreenAlbumModeRef,
+    fullscreenAlbumProgress: { get: () => 0 },
+    FULLSCREEN_LYRICS_HIDE_PROGRESS: 0.32,
     albumArtworkMorphingRef: { current: false },
     usePlayerTourStore: { getState: () => ({ advance() {} }) },
-    setAlbumArtworkMorphing() {}, setScrubPreviewPositionMs() {}, setTopBarMounted() {},
+    setAlbumArtworkMorphing() {}, setAlbumLyricsParked() {}, setScrubPreviewPositionMs() {}, setTopBarMounted() {},
+    cancelAlbumWake() {}, pendingAlbumWake: { current: null }, wakeDrawSupported: false,
     setFullscreenAlbumMode: value => { album.context.fullscreenAlbumModeRef.current = value; },
     showControls: () => album.animate(true),
   };
+  if (declarations.revealLyrics) mode.revealLyrics = evaluate(callback('revealLyrics'), mode);
   const enter = evaluate(callback('handleShowFullscreenAlbum'), mode);
   const leave = evaluate(callback('handleShowLyrics'), mode);
   const before = [album.geometry.get(), album.stage.get()];
@@ -872,13 +878,16 @@ for (const scenario of ['normal', 'restoring', 'empty']) for (const bottomInset 
     controlsOpacity: h.geometry, dockTop: { value: 844 },
     dockLayout: { current: { y: 844, childY: 0 } },
     fullscreenAlbumModeRef: { current: false }, albumArtworkMorphingRef: { current: false },
+    fullscreenAlbumProgress: { get: () => 0 }, FULLSCREEN_LYRICS_HIDE_PROGRESS: 0.32,
     setControlsDockHeight: value => { context.controlsDockHeight = value; },
     setFullscreenAlbumMode: value => { context.fullscreenAlbumModeRef.current = value; },
     setAlbumArtworkMorphing: value => { context.albumArtworkMorphingRef.current = value; },
-    setScrubPreviewPositionMs: () => {}, setTopBarMounted: () => {},
+    setAlbumLyricsParked: () => {}, setScrubPreviewPositionMs: () => {}, setTopBarMounted: () => {},
+    cancelAlbumWake() {}, pendingAlbumWake: { current: null }, wakeDrawSupported: false,
     usePlayerTourStore: { getState: () => ({ advance() {} }) },
     showControls: () => { h.context.fullscreenAlbumModeRef.current = true; h.animate(true); },
   };
+  if (declarations.revealLyrics) context.revealLyrics = evaluate(callback('revealLyrics'), context);
   const measure = evaluate(callback('handleControlsDockLayout'), context);
   const enter = evaluate(callback('handleShowFullscreenAlbum'), context);
   const leave = evaluate(callback('handleShowLyrics'), context);

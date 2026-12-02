@@ -228,7 +228,7 @@ test('timeline release carries its original epoch and installs the seek clock be
   const { usePlaybackTimelineClock } = load('components/lyrics/use-playback-timeline-clock.ts', {
     performance: { now: h.clock.now },
   }, {
-    react: { useCallback: value => value },
+    react: { useCallback: value => value, useRef: current => ({ current }), useLayoutEffect: effect => effect() },
     'expo-router': { useFocusEffect: effect => effect() },
     'react-native': { AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } },
     'react-native-reanimated': { useSharedValue: shared, cancelAnimation() {}, withTiming: value => value, Easing: {} },

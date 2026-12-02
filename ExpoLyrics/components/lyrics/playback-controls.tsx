@@ -94,6 +94,7 @@ type PlaybackControlsProps = {
   fullscreenAlbumProgress: SharedValue<number>;
   controlsProgress?: SharedValue<number>;
   controlsCoverage?: SharedValue<{ top: number; bottom: number; originY: number }>;
+  timelineClockEnabled?: boolean;
   layout?: PlaybackControlsLayout;
   previewPlaybackSource?: PreviewPlaybackSource;
   tourStep?: PlayerTourStep;
@@ -305,6 +306,7 @@ export const PlaybackControls = memo(function PlaybackControls({
   fullscreenAlbumProgress,
   controlsProgress,
   controlsCoverage,
+  timelineClockEnabled,
   layout = 'default',
   previewPlaybackSource,
   tourStep,
@@ -533,6 +535,7 @@ onPressIn={onUserInteraction}
         onLayout={event => { timelineAccess.layout.value = { top: event.nativeEvent.layout.y, height: event.nativeEvent.layout.height }; }}
         style={[{ gap: isOverlay ? 2 : 10 }, timelineRevealStyle]}>
       <PlaybackTimeline
+        timelineClockEnabled={timelineClockEnabled}
         controlsDisabled={controlsDisabled || seekDisabled}
         pending={pendingCommands?.seekPending}
         previewPlaybackSource={previewPlaybackSource}
@@ -659,10 +662,11 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
   interactionCoverage,
   compact = false,
   previewPlaybackSource,
+  timelineClockEnabled,
   seekEpoch,
 }: Pick<
   PlaybackControlsProps,
-  'controlsDisabled' | 'durationMs' | 'onScrubPreview' | 'onSeek' | 'onUserInteraction' | 'previewPlaybackSource'
+  'controlsDisabled' | 'durationMs' | 'onScrubPreview' | 'onSeek' | 'onUserInteraction' | 'previewPlaybackSource' | 'timelineClockEnabled'
 > & {
   pending?: boolean;
   seekEpoch: number | null;
@@ -683,7 +687,7 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
   const pendingSeekPositionMsShared = useSharedValue<number | null>(null);
   const maxDuration = Math.max(1, durationMs || 1);
   const { position: playbackPositionShared, sync: syncTimelineClock } =
-    usePlaybackTimelineClock(maxDuration, previewPlaybackSource);
+    usePlaybackTimelineClock(maxDuration, previewPlaybackSource, timelineClockEnabled);
 
   useEffect(() => {
     if (!controlsDisabled) return;

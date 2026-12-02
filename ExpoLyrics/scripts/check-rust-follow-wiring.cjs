@@ -101,7 +101,7 @@ const timingSource = buildSync({ entryPoints: [path.join(app, 'lib/lyrics-timing
 const timing = { exports: {} };
 vm.runInNewContext(timingSource, { module: timing, exports: timing.exports, require, Intl });
 const compiled = transformSync(fs.readFileSync(path.join(app, 'components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8'), { loader: 'tsx', format: 'cjs', jsx: 'automatic' }).code;
-const jsx = (type, props) => ({ type, props: props || {} });
+const jsx = (type, props, key) => ({ type, props: props || {}, key });
 const gestureModule = require('../lib/rust-lyrics-gesture.js');
 const followModule = require('../lib/rust-lyrics-follow.js');
 const line = { lineStartTime: 0, lineEndTime: 1000, translatedText: 'Translation', syllables: [{ text: 'Word', startTime: 0, endTime: 1000 }] };
@@ -115,6 +115,7 @@ function subscribeStore(listener) {
   return () => { storeListeners.delete(listener); };
 }
 let layoutEffects = [];
+let passiveEffects = [];
 const react = {
   memo: fn => fn,
   useMemo(fn, deps) {
@@ -142,7 +143,7 @@ const react = {
     }
     return hooks[index].snapshot = getSnapshot();
   },
-  useEffect: () => {},
+  useEffect: effect => passiveEffects.push(effect),
   useLayoutEffect(effect, deps) {
     const index = hookIndex++;
     const previous = hooks[index];
@@ -157,7 +158,8 @@ const react = {
 const imports = {
   react,
   'react/jsx-runtime': { jsx, jsxs: jsx },
-  'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: 'ios' }, AppState: {},
+  'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: 'ios' },
+    AppState: { addEventListener: () => ({ remove() {} }) },
     StyleSheet: { create: x => x }, useWindowDimensions: () => ({ width: 390, height: 640 }),
     Linking: { openURL: () => Promise.resolve() }, PanResponder: { create: handlers => ({ panHandlers: handlers }) } },
   'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 1000, contentTransitionAvailable: () => true }), requireNativeViewManager: () => 'NativeView' },
@@ -196,13 +198,16 @@ function createWiring(style = 'spicy', platform = 'ios', hitTest = () => Promise
   let latestNativeView;
   let acknowledgeSnaps = true;
   const presses = [];
+  const wakeReceipts = [];
   const props = { active: true, tapToSeekEnabled: true, autoFollowEnabled: true,
     shouldRevealTap: () => reveal, onLinePress: line => presses.push(line),
-    onAutoFollowChange: enabled => { parentFollow = enabled; }, onUserInteraction: () => {}, resumeAutoFollowSignal: 0 };
+    onAutoFollowChange: enabled => { parentFollow = enabled; }, onUserInteraction: () => {}, resumeAutoFollowSignal: 0,
+    onAlbumWakeReady: id => wakeReceipts.push(id) };
   const render = () => {
     for (const listener of storeListeners) listener();
     hookIndex = 0;
     layoutEffects = [];
+    passiveEffects = [];
     const rendered = nodes(RustLyricsView(props));
     latestNativeView = rendered.find(node => node.type === 'NativeView');
     for (const applyEffect of layoutEffects) applyEffect();
@@ -251,10 +256,19 @@ function createWiring(style = 'spicy', platform = 'ios', hitTest = () => Promise
     latestNativeView.props.onStatus({ nativeEvent: { state: 'snapApplied', generation: anchor.generation, sequence: anchor.sequence, renderEpoch: epoch } });
   };
   return {
-    generation, native, commands, status, anchors, bridge, presses,
+    generation, native, commands, status, anchors, bridge, presses, wakeReceipts,
     acknowledgeSnap,
     deferSnapAcks: () => { acknowledgeSnaps = false; },
     setReveal: value => { reveal = value; },
+    setParked: (value, wakeID = null) => {
+      props.active = !value;
+      props.deferPlaybackAnchors = value;
+      props.albumWakeID = wakeID;
+      return render().find(node => node.type === 'NativeView');
+    },
+    setPreview: value => { props.previewPositionMs = value; render(); },
+    setPreviewSource: source => { props.previewPositionSource = source; render(); },
+    attachAnchorSubscription: () => passiveEffects.find(effect => effect.toString().includes('wakeAnchorSent'))(),
     deactivate: () => {
       props.active = false;
       assert.equal(findPan(render()), undefined, 'inactive surfaces lose the responder');
@@ -288,6 +302,108 @@ function baseline(wiring) {
   const command = wiring.commands.pop();
   assert.ok(command && command.value === true);
   assert.equal(apply(wiring.native, command), true);
+}
+
+{
+  const wiring = createWiring();
+  wiring.deferSnapAcks();
+  baseline(wiring);
+  const activeAnchorCount = wiring.anchors.length;
+  const parked = wiring.setParked(true);
+  store.anchorPositionMs = 100;
+  wiring.setPreview(3000);
+  wiring.setPreview(undefined);
+  parked.props.onStatus({ nativeEvent: { state: 'ready', generation: wiring.generation } });
+  assert.equal(wiring.anchors.length, activeAnchorCount, 'parked revisions and scrub updates send no anchor');
+  const resumed = wiring.setParked(false);
+  assert.notEqual(parked.key, undefined, 'test observes the native surface key');
+  assert.equal(resumed.key, parked.key, 'wake keeps the same native surface identity');
+  assert.equal(wiring.anchors.length, activeAnchorCount + 1, 'wake submits the current playback once in layout');
+  assert.equal(wiring.anchors.at(-1).generation, wiring.generation);
+  assert.equal(wiring.anchors.at(-1).positionMs, 100, 'cancelled preview yields to the latest paused anchor');
+  assert.equal(wiring.anchors.at(-1).playing, false);
+  assert.equal(wiring.anchors.at(-1).snap, true, 'wake replays an unapplied snap even with a small correction');
+  store = { ...store, anchorPositionMs: 2900 };
+  const disconnect = wiring.attachAnchorSubscription();
+  assert.equal(wiring.anchors.at(-1).positionMs, 2900, 'subscription setup catches a paused seek after the wake layout');
+  disconnect();
+
+  wiring.setParked(true);
+  wiring.setPreview(7500);
+  wiring.setParked(false);
+  assert.equal(wiring.anchors.at(-1).positionMs, 7500, 'wake honors the latest held scrub preview');
+  parked.props.onStatus({ nativeEvent: { state: 'ready', generation: wiring.generation } });
+  assert.equal(wiring.anchors.at(-1).positionMs, 7500, 'a queued ready callback uses the current scrub preview');
+}
+
+{
+  const wiring = createWiring();
+  baseline(wiring);
+  let preview = null;
+  wiring.setPreviewSource({ getSnapshot: () => preview, subscribe: () => () => {} });
+  wiring.setParked(true);
+  wiring.setParked(false, 12);
+  const receipt = anchor => wiring.status({
+    state: 'wakeDrawAccepted', generation: anchor.generation, sequence: anchor.sequence, wakeID: anchor.wakeID,
+  });
+
+  const first = wiring.anchors.at(-1);
+  store = { ...store, anchorPositionMs: 8900 };
+  receipt(first);
+  assert.deepEqual(wiring.wakeReceipts, [], 'a pre-subscription receipt cannot reveal after a paused seek');
+  const replacement = wiring.anchors.at(-1);
+  assert.equal(replacement.positionMs, 8900);
+  assert.equal(replacement.wakeID, 12);
+  assert.ok(replacement.sequence > first.sequence);
+
+  preview = 8250;
+  receipt(replacement);
+  assert.deepEqual(wiring.wakeReceipts, [], 'a preview change before React commits also makes the receipt stale');
+  const previewAnchor = wiring.anchors.at(-1);
+  assert.equal(previewAnchor.positionMs, 8250);
+  assert.equal(previewAnchor.wakeID, 12);
+  assert.ok(previewAnchor.sequence > replacement.sequence);
+  const disconnect = wiring.attachAnchorSubscription();
+  assert.equal(wiring.anchors.at(-1), previewAnchor, 'subscription setup reuses the reconciled anchor');
+  receipt(first); receipt(replacement);
+  assert.deepEqual(wiring.wakeReceipts, []);
+  receipt(previewAnchor); receipt(previewAnchor);
+  assert.deepEqual(wiring.wakeReceipts, [12], 'only the accepted current input releases the cover');
+  disconnect();
+}
+
+{
+  const wiring = createWiring();
+  baseline(wiring);
+  wiring.setParked(true);
+  wiring.setParked(false, 12);
+  const first = wiring.anchors.at(-1);
+  assert.equal(first.wakeID, 12, 'the wake anchor is tagged on the retained native surface');
+  const receipt = (anchor, state = 'wakeDrawAccepted') => wiring.status({
+    state, generation: anchor.generation, sequence: anchor.sequence, wakeID: anchor.wakeID,
+  });
+  wiring.setPreview(8250);
+  const latest = wiring.anchors.at(-1);
+  assert.equal(latest.positionMs, 8250);
+  assert.equal(latest.wakeID, 12);
+  receipt(first);
+  receipt(latest, 'presented');
+  assert.deepEqual(wiring.wakeReceipts, [], 'a stale anchor or generic present event cannot release the cover');
+  wiring.setParked(true);
+  receipt(latest);
+  assert.deepEqual(wiring.wakeReceipts, [], 'retiring the request rejects a queued receipt');
+  wiring.setParked(false, 13);
+  const reopened = wiring.anchors.at(-1);
+  receipt({ ...reopened, generation: reopened.generation - 1 });
+  receipt(latest);
+  assert.deepEqual(wiring.wakeReceipts, []);
+  receipt(reopened); receipt(reopened);
+  assert.deepEqual(wiring.wakeReceipts, [13], 'the exact current wake anchor releases the cover once');
+  wiring.setParked(true);
+  wiring.setParked(false, 14);
+  wiring.status({ state: 'error', generation: wiring.generation });
+  assert.equal(wiring.setParked(false, 14), undefined, 'failed surfaces use the existing unavailable fallback');
+  assert.deepEqual(wiring.wakeReceipts, [13, 14], 'the unavailable fallback does not wait for a drawable');
 }
 
 for (const style of ['spicy', 'amll']) {

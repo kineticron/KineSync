@@ -43,7 +43,7 @@ const draw = owner.match(/\bfun draw\([^\n]+ = worker\.post \{([\s\S]*?)\n  \}/)
 if (!/private val metricsBuffer = DoubleArray\(RustBridge\.METRIC_SLOT_COUNT\)/.test(owner) ||
     /\bDoubleArray\s*\(/.test(draw) ||
     !/val m = metricsBuffer\s+if \(!RustBridge\.fillMetrics\(handle, m\)\) \{ failure\(\); return@post \}\s+if \(result == 0\) renderedGeneration = m\[RustBridge\.M_GENERATION\]\.toLong\(\)\s+animating = m\[/.test(draw) ||
-    !/FrameResult\(result, renderedGeneration, animating, nextCue\)/.test(draw)) {
+    !/FrameResult\(result, renderedGeneration, animating, nextCue, wakeAnchor\)/.test(draw)) {
   errs.push("worker draw must reuse the owner metrics buffer and handle failure before reading slots");
 }
 if (/textureView\.visibility\s*=/.test(view)) errs.push("TextureView must stay VISIBLE; use alpha");

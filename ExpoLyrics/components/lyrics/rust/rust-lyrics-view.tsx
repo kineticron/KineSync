@@ -26,9 +26,9 @@ type NativeApi = {
   hasRotationTrace?(): boolean;
   exportRotationTrace?(): Promise<string>;
 };
-type NativeStatus = { state: string; message?: string; generation: number; ownershipEpoch?: number; sequence?: number; renderEpoch?: number };
+type NativeStatus = { state: string; message?: string; generation: number; ownershipEpoch?: number; sequence?: number; renderEpoch?: number; wakeID?: number };
 type NativeRef = {
-  setAnchor(value: string): Promise<void>;
+  setAnchor(value: string): Promise<boolean | void>;
   setFollowing(value: boolean, epoch: number, generation: number, gesture: boolean): Promise<void>;
   reserveTouchEpoch(value: boolean, epoch: number, generation: number): Promise<void>;
   scrollBy(dy: number, epoch: number, generation: number): Promise<void>;
@@ -133,9 +133,10 @@ const emptyScrubPreview: ScrubPreviewSource = {
   subscribe: () => () => {},
 };
 
-export const RustLyricsView = memo(function RustLyricsView({ active, previewPositionMs: seekPreviewPositionMs, previewPositionSource, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
+export const RustLyricsView = memo(function RustLyricsView({ active, deferPlaybackAnchors = false, albumWakeID = null, onAlbumWakeReady, onWakeDrawSupported, previewPositionMs: seekPreviewPositionMs, previewPositionSource, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
   demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
-  active: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
+  active: boolean; deferPlaybackAnchors?: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
+  albumWakeID?: number | null; onAlbumWakeReady?: (wakeID: number) => void; onWakeDrawSupported?: (supported: boolean) => void;
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
   demoInteractive?: boolean;
   fontScale?: number; showTranslatedText?: boolean;
@@ -237,6 +238,13 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
   const { payload } = revision;
   const native = useRef<NativeRef | null>(null);
   const mounted = useRef(true);
+  const anchorsParked = useRef(deferPlaybackAnchors);
+  const wakeSupportReported = useRef(false);
+  const pendingWakeDraw = useRef<{
+    id: number; sequence: number; playback: PlaybackState | null;
+    preview: number | null | undefined; previewSource?: ScrubPreviewSource;
+  } | null>(null);
+  const wakeReady = useRef(onAlbumWakeReady);
   const sequence = useRef(0);
   const pendingSnap = useRef<{ epoch: number; surfaceEpoch: number; generation: number; sequence: number } | null>(null);
   const visual = useRef<(VisualAnchor & { epoch: number; surfaceEpoch: number; previewPositionMs?: number | null }) | null>(null);
@@ -384,29 +392,30 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
   }, [followEnabled, resumeAutoFollowSignal, revision.generation, sendFollow, surfaceEpoch, trackId]);
   const demoPlaying = isDemo && active && demoPlayback?.isPlaying === true;
   const sendAnchor = useCallback((retrySnap = false) => {
-    if (!mounted.current || !api || !native.current || payload.error || identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch) return;
+    if (anchorsParked.current || !mounted.current || !api || !native.current || payload.error || identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch) return;
     const state = isDemo ? null : usePlaybackStore.getState();
     if (state && (state.currentTrack?.id !== trackId || trackIdentity.getSnapshot().epoch !== renderKey)) return;
+    const anchorPreview = albumWakeID !== null && previewPositionSource ? previewPositionSource.getSnapshot() : previewPositionMs;
     const started = performance.now();
     let next: Pick<VisualAnchor, 'positionMs' | 'nativeMs' | 'playing' | 'snap'>;
     if (!state) {
       const elapsed = demoPlayback?.isPlaying ? Math.max(0, started - demoPlayback.anchorMonotonicMs) : 0;
       const projected = (demoPlayback?.anchorPositionMs ?? 0) + elapsed;
-      const positionMs = Math.max(0, Math.min(demoDurationMs, previewPositionMs ?? projected));
+      const positionMs = Math.max(0, Math.min(demoDurationMs, anchorPreview ?? projected));
       const nativeMs = api.monotonicMs();
-      const playing = demoPlaying && previewPositionMs == null && positionMs < demoDurationMs;
+      const playing = demoPlaying && anchorPreview == null && positionMs < demoDurationMs;
       const previous = demoVisual.current;
       const snap = !previous || previous.epoch !== revision.epoch || previous.surfaceEpoch !== surfaceEpoch ||
-        previous.previewPositionMs !== previewPositionMs ||
+        previous.previewPositionMs !== anchorPreview ||
         Math.abs(positionMs - previous.positionMs - (previous.playing ? (nativeMs - previous.nativeMs) * rate : 0)) > 250;
-      demoVisual.current = { epoch: revision.epoch, surfaceEpoch, positionMs, nativeMs, playing, previewPositionMs };
+      demoVisual.current = { epoch: revision.epoch, surfaceEpoch, positionMs, nativeMs, playing, previewPositionMs: anchorPreview };
       next = { positionMs, nativeMs, playing, snap };
     } else {
       const prior = visual.current;
       const previous = prior?.surfaceEpoch === surfaceEpoch && prior.epoch === revision.epoch ? prior : null;
-      const live = nextVisualAnchor(state, started, api.monotonicMs(), rate, previous, previewPositionMs);
-      if (previewPositionMs != null && previous?.previewPositionMs === previewPositionMs) live.snap = false;
-      visual.current = { ...live, epoch: revision.epoch, surfaceEpoch, previewPositionMs };
+      const live = nextVisualAnchor(state, started, api.monotonicMs(), rate, previous, anchorPreview);
+      if (anchorPreview != null && previous?.previewPositionMs === anchorPreview) live.snap = false;
+      visual.current = { ...live, epoch: revision.epoch, surfaceEpoch, previewPositionMs: anchorPreview };
       next = live;
     }
     const { positionMs, nativeMs, playing } = next;
@@ -414,26 +423,71 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     const sameInstance = pending !== null && pending.epoch === revision.epoch && pending.surfaceEpoch === surfaceEpoch;
     if (!sameInstance) pendingSnap.current = null;
     const snap = next.snap || (sameInstance && (retrySnap || pending.generation !== revision.generation));
-    const command = { generation: revision.generation, sequence: ++sequence.current, positionMs, nativeMs, playing, rate, snap };
+    const command = { generation: revision.generation, sequence: ++sequence.current, positionMs, nativeMs, playing, rate, snap,
+      ...(albumWakeID === null ? {} : { wakeID: albumWakeID }) };
+    if (albumWakeID !== null) pendingWakeDraw.current = {
+      id: albumWakeID, sequence: command.sequence, playback: state, preview: anchorPreview, previewSource: previewPositionSource,
+    };
     if (snap && contentTransitionSupported) {
       pendingSnap.current = { epoch: revision.epoch, surfaceEpoch, generation: command.generation, sequence: command.sequence };
     }
-    void native.current.setAnchor(JSON.stringify(command)).catch(error => {
+    void native.current.setAnchor(JSON.stringify(command)).then(support => {
+      if (support === true && mounted.current && onWakeDrawSupported && !wakeSupportReported.current) {
+        wakeSupportReported.current = true;
+        onWakeDrawSupported(true);
+      }
+    }, error => {
       if (identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch) return;
       commandFailed(error);
     });
-  }, [commandFailed, demoDurationMs, demoPlayback, demoPlaying, isDemo, payload.error, previewPositionMs, rate, renderKey, revision.epoch, revision.generation, surfaceEpoch, trackId, trackIdentity]);
+    return state;
+  }, [albumWakeID, commandFailed, demoDurationMs, demoPlayback, demoPlaying, isDemo, onWakeDrawSupported, payload.error, previewPositionMs, previewPositionSource, rate, renderKey, revision.epoch, revision.generation, surfaceEpoch, trackId, trackIdentity]);
+  const currentAnchorSender = useRef<typeof sendAnchor | null>(null);
+  const wakeAnchorSent = useRef<{ sender: typeof sendAnchor; playback: PlaybackState | null } | null>(null);
+  useLayoutEffect(() => {
+    const wasParked = anchorsParked.current;
+    anchorsParked.current = deferPlaybackAnchors;
+    currentAnchorSender.current = sendAnchor;
+    wakeReady.current = onAlbumWakeReady;
+    if (albumWakeID === null) pendingWakeDraw.current = null;
+    wakeAnchorSent.current = null;
+    if ((!wasParked && albumWakeID === null) || deferPlaybackAnchors || showingFallback || showStaticLyrics) return;
+    // Submit the latest anchor before the parent's reveal starts, including a pending snap.
+    const playback = sendAnchor(true);
+    if (playback !== undefined) wakeAnchorSent.current = { sender: sendAnchor, playback };
+  }, [albumWakeID, deferPlaybackAnchors, onAlbumWakeReady, sendAnchor, showingFallback, showStaticLyrics]);
   useEffect(() => {
-    if (showingFallback || showStaticLyrics) return;
-    sendAnchor();
-    if (isDemo) return;
-    const unsubscribe = usePlaybackStore.subscribe((state, previous) => { if (anchorChanged(state, previous)) sendAnchor(); });
-    const appState = AppState.addEventListener('change', state => { if (state === 'active') sendAnchor(); });
+    if (deferPlaybackAnchors || showingFallback || showStaticLyrics) return;
+    const sent = wakeAnchorSent.current;
+    wakeAnchorSent.current = null;
+    if (isDemo) {
+      if (sent?.sender !== sendAnchor) sendAnchor();
+      return;
+    }
+    const unsubscribe = usePlaybackStore.subscribe((state, previous) => { if (anchorChanged(state, previous)) currentAnchorSender.current?.(); });
+    const appState = AppState.addEventListener('change', state => { if (state === 'active') currentAnchorSender.current?.(); });
+    if (sent?.sender !== sendAnchor || !sent.playback || anchorChanged(usePlaybackStore.getState(), sent.playback)) sendAnchor();
     return () => { unsubscribe(); appState.remove(); };
-  }, [active, isDemo, sendAnchor, showingFallback, showStaticLyrics]);
+  }, [active, deferPlaybackAnchors, isDemo, sendAnchor, showingFallback, showStaticLyrics]);
   const onStatus = useCallback(({ nativeEvent }: { nativeEvent: NativeStatus }) => {
     if (!mounted.current || identity.current.generation !== revision.generation || identity.current.surfaceEpoch !== surfaceEpoch || nativeEvent.generation !== revision.generation) return;
     if (!isDemo && trackIdentity.getSnapshot().epoch !== renderKey) return;
+    if (nativeEvent.state === 'wakeDrawAccepted') {
+      const pending = pendingWakeDraw.current;
+      if (pending && pending.id === nativeEvent.wakeID && pending.sequence === nativeEvent.sequence) {
+        pendingWakeDraw.current = null;
+        // Native can respond before the waking subscription or preview render catches up.
+        if ((pending.playback && anchorChanged(usePlaybackStore.getState(), pending.playback)) ||
+            (pending.previewSource && pending.previewSource.getSnapshot() !== pending.preview)) {
+          const sender = currentAnchorSender.current;
+          const playback = sender?.(true);
+          if (sender && playback !== undefined) wakeAnchorSent.current = { sender, playback };
+          return;
+        }
+        wakeReady.current?.(pending.id);
+      }
+      return;
+    }
     if (nativeEvent.state === 'snapApplied') {
       const pending = pendingSnap.current;
       if (pending?.epoch === revision.epoch && pending.epoch === nativeEvent.renderEpoch && pending.surfaceEpoch === surfaceEpoch &&
@@ -460,9 +514,9 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
       // now. Reassert the current intent rather than a render-captured value.
       const command = follow.current.reassert(revision.generation);
       sendFollow(command);
-      sendAnchor(true);
+      currentAnchorSender.current?.(true);
     }
-  }, [arrival, follow, isDemo, renderKey, revision.epoch, revision.generation, sendFollow, sendAnchor, surfaceEpoch, trackIdentity]);
+  }, [arrival, follow, isDemo, renderKey, revision.epoch, revision.generation, sendFollow, surfaceEpoch, trackIdentity]);
   const onFrameTrace = useCallback(({ nativeEvent }: { nativeEvent: TraceEvent }) => {
     const capture = activeTrace.current;
     if (!mounted.current || identity.current.surfaceEpoch !== surfaceEpoch || nativeEvent.surface !== surfaceEpoch ||
@@ -550,6 +604,12 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     if (!showRustDebugOverlay) trace.visibleSince = Infinity;
     else if (trace.visibleSince === Infinity) trace.visibleSince = api?.monotonicMs() ?? 0;
   }
+  const renderNative = payload.json && !unavailable && !failed && NativeView;
+  useLayoutEffect(() => {
+    if (active && albumWakeID !== null && (showingFallback || showStaticLyrics || !renderNative)) {
+      onAlbumWakeReady?.(albumWakeID);
+    }
+  }, [active, albumWakeID, onAlbumWakeReady, renderNative, showingFallback, showStaticLyrics]);
   const rotationOnly = showStaticLyrics || !!unavailable;
   const debugOverlay = __DEV__ && showRustDebugOverlay && (!rotationOnly || rotationTrace)
     ? <RustFpsOverlay key={`${revision.generation}:${surfaceEpoch}:${traceRun}`}
@@ -568,7 +628,6 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
     const content = debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
     return renderContainer ? renderContainer(content, false) : content;
   }
-  const renderNative = payload.json && !unavailable && !failed && NativeView;
   const content = <View style={styles.root}>
     <View style={styles.gestureWrap} pointerEvents={interactive ? undefined : 'none'} {...(nativeGestureReady ? panResponder.panHandlers : {})}>
       {(unavailable || failed) ? <Text style={styles.rendererError}>

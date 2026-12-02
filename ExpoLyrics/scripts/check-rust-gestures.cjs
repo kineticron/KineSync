@@ -102,7 +102,8 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
   assert.match(view, /current\.generation !== gestureGeneration && current\.epoch === revision\.epoch && current\.surfaceEpoch === surfaceEpoch/);
   assert.match(view, /nativeEvent\.state === 'follow'/, 'JS mirrors native follow recapture');
   assert.match(view, /follow\.current\.accept\(nativeEvent\.ownershipEpoch \?\? -1, revision\.generation\)/, 'stale release events are rejected by ownership epoch');
-  assert.match(view, /follow\.current\.reassert\(revision\.generation\);\s*sendFollow\(command\);\s*sendAnchor\(true\)/, 'ready reasserts follow before replaying any pending seek');
+  assert.match(view, /currentAnchorSender\.current = sendAnchor/, 'ready can reach the current committed anchor sender');
+  assert.match(view, /follow\.current\.reassert\(revision\.generation\);\s*sendFollow\(command\);\s*currentAnchorSender\.current\?\.\(true\)/, 'ready reasserts follow before replaying any pending seek');
   assert.match(view, /follow\.current\.sync\(trackId \? String\(revision\.epoch\) : '', followEnabled\)/,
     'coalesced track switches reset follow even when the final song ID is unchanged');
 }

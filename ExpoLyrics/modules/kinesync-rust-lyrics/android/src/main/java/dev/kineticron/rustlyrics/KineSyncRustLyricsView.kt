@@ -30,6 +30,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   private var session = 0L
   private var generation = 0L
   private var sequence = 0L
+  private var reportedWakeSequence = 0L
   private var track = ""
   private var trackId = ""
   private var renderEpoch = 0L
@@ -188,6 +189,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     val nextTrackId = try { packet.getString("track_id") } catch (_: Exception) { return }
     val nextEpoch = packet.optLong("render_epoch", 0L)
     generation = id; sequence = 0; anchor = null; animating = false
+    reportedWakeSequence = 0L
     ownershipEpoch = 0
     clearGesture()
     // Only a track identity change restores follow. Translation, credit and
@@ -206,21 +208,23 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     val o = owner ?: return promise.reject("ERR_RUST_LAYOUT", "Rust owner unavailable", null)
     o.copyLayout { r -> if (r != null) promise.resolve(r) else promise.reject("ERR_RUST_LAYOUT", "No prepared Rust layout receipt", null) }
   }
-  fun setAnchor(value: String) {
+  // The return value advertises receipt support. Only wakeDrawAccepted acknowledges a draw.
+  fun setAnchor(value: String): Boolean {
     val next = try {
       val j = JSONObject(value)
       Anchor(j.getLong("generation"), j.getLong("sequence"), j.getDouble("positionMs"), j.getDouble("nativeMs"),
-        j.getBoolean("playing"), j.getDouble("rate"), j.getBoolean("snap"))
+        j.getBoolean("playing"), j.getDouble("rate"), j.getBoolean("snap"), j.optLong("wakeID").takeIf { it > 0 })
     } catch (_: Exception) {
       displayedGeneration = -1L
       failed = true; updatePresentationVisibility(); lifecycle()
       onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))
-      return
+      return true
     }
-    if (next.generation != generation || next.sequence <= sequence) return
+    if (next.generation != generation || next.sequence <= sequence) return true
     sequence = next.sequence; anchor = next; markDirty()
     owner?.setAnchor(next)
     lifecycle()
+    return true
   }
   fun setActive(value: Boolean) {
     enabled = value
@@ -424,6 +428,13 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
       0 -> {
         nextCueNativeMs = r.nextCueMs
         retryCount = 0
+        val wake = r.wakeAnchor
+        if (attached && foreground && enabled && wake != null && wake.wakeID != null &&
+            anchor?.wakeID == wake.wakeID && sequence == wake.sequence && reportedWakeSequence != wake.sequence) {
+          reportedWakeSequence = wake.sequence
+          onStatus(mapOf("state" to "wakeDrawAccepted", "generation" to r.generation,
+              "wakeID" to wake.wakeID, "sequence" to wake.sequence))
+        }
         if (surfaceWaiting || displayedGeneration != r.generation) {
           surfaceWaiting = false; displayedGeneration = r.generation
           onStatus(mapOf("state" to "presented", "generation" to r.generation, "message" to "Rust submitted a present call for the current track"))

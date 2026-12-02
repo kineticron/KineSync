@@ -175,6 +175,53 @@ assert.equal(timings.at(-1).options.duration, 94000, 'foreground projects the la
 stopClock();
 assert.equal(listeners.size + appListeners.size, 0, 'unfocused/unmounted timeline releases subscriptions');
 
+const beforeParkedClock = timings.length;
+renderToStaticMarkup(React.createElement(() => { usePlaybackTimelineClock(100000, undefined, false); return null; }));
+const stopParkedClock = focusEffects.pop()();
+assert.equal(listeners.size + appListeners.size, 0, 'a clipped clock subscribes to neither playback nor AppState');
+update({ isPlaying: false, anchorPositionMs: 7500 });
+assert.equal(timings.length, beforeParkedClock, 'a clipped clock schedules no tween');
+stopParkedClock();
+renderToStaticMarkup(React.createElement(() => { ({ position } = usePlaybackTimelineClock(100000)); return null; }));
+const stopResumedClock = focusEffects.pop()();
+assert.equal(position.value, 7500, 'showing again reads the latest paused position');
+assert.equal(timings.length, beforeParkedClock, 'resuming a paused clock does not animate');
+stopResumedClock();
+update({ isPlaying: true, anchorPositionMs: 5000 });
+
+{
+  const reactMock = mocks.react;
+  const animationMock = mocks['react-native-reanimated'];
+  const originalRef = reactMock.useRef, originalLayout = reactMock.useLayoutEffect;
+  const originalShared = animationMock.useSharedValue;
+  const refs = [], layout = [];
+  let index = 0;
+  const shared = sharedValue(0);
+  reactMock.useRef = current => refs[index++] ??= { current };
+  reactMock.useLayoutEffect = effect => layout.push(effect);
+  animationMock.useSharedValue = () => shared;
+  const renderWake = enabled => {
+    index = 0;
+    renderToStaticMarkup(React.createElement(() => { usePlaybackTimelineClock(100000, undefined, enabled); return null; }));
+    layout.splice(0).forEach(effect => effect());
+    return focusEffects.pop();
+  };
+  update({ isPlaying: false, anchorPositionMs: 1000 });
+  const closeParked = renderWake(false)();
+  const attach = renderWake(true);
+  assert.equal(shared.value, 1000, 'same-instance wake samples in layout');
+  assert.equal(listeners.size, 0, 'passive subscription has deliberately not run');
+  update({ anchorPositionMs: 9000 });
+  closeParked();
+  const closeActive = attach();
+  assert.equal(shared.value, 9000, 'attach reconciles a paused seek between layout and passive setup');
+  closeActive();
+  reactMock.useRef = originalRef;
+  reactMock.useLayoutEffect = originalLayout;
+  animationMock.useSharedValue = originalShared;
+  update({ isPlaying: true, anchorPositionMs: 5000 });
+}
+
 const { PlaybackTimeline } = load('components/lyrics/playback-controls.tsx');
 let sought = null, preview = null;
 let previewAnchor;

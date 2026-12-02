@@ -22,6 +22,7 @@ const code = buildSync({
 function load(available, live) {
   const effects = [];
   const hooks = [];
+  const layoutEffects = [];
   let hookIndex = 0;
   const jsx = (type, props) => ({ type, props });
   const rejectLiveInput = () => assert.fail('A demo must neither read nor subscribe to the live player');
@@ -46,7 +47,7 @@ function load(available, live) {
         }
         return hooks[index].snapshot = getSnapshot();
       },
-      useEffect: fn => effects.push(fn), useLayoutEffect: () => {},
+      useEffect: fn => effects.push(fn), useLayoutEffect: fn => layoutEffects.push(fn),
     },
     'react/jsx-runtime': { jsx, jsxs: jsx },
     'react-native': {
@@ -75,6 +76,7 @@ function load(available, live) {
       return module.exports.RustLyricsView(props);
     },
     effects,
+    commitLayout: () => layoutEffects.splice(0).forEach(effect => effect()),
   };
 }
 
@@ -86,7 +88,7 @@ function nodes(node, type) {
 
 const options = { active: true, tapToSeekEnabled: false, demoDurationMs: 25000, showTranslatedText: true, fontScale: 0.82 };
 for (const demoStyle of ['spicy', 'amll']) {
-  const { RustLyricsView, DEMO_LYRICS, effects } = load(true);
+  const { RustLyricsView, DEMO_LYRICS, effects, commitLayout } = load(true);
   const tree = RustLyricsView({ ...options, demoStyle, demoLyrics: DEMO_LYRICS,
     demoPlayback: { anchorPositionMs: 0, anchorMonotonicMs: 2000, isPlaying: true } });
   const [native] = nodes(tree, 'NativeView');
@@ -105,6 +107,7 @@ for (const demoStyle of ['spicy', 'amll']) {
     setAnchor: async value => { anchors.push(JSON.parse(value)); },
     setFollowing: async () => {},
   };
+  commitLayout();
   effects.forEach(effect => effect());
   native.props.onStatus({ nativeEvent: { state: 'ready', generation: packet.generation } });
   assert.equal(anchors.length, 2);
@@ -118,6 +121,7 @@ for (const demoStyle of ['spicy', 'amll']) {
   const [scrub] = nodes(scrubTree, 'NativeView');
   const scrubGeneration = JSON.parse(scrub.props.trackJson).generation;
   scrub.props.ref.current = native.props.ref.current;
+  commitLayout();
   scrub.props.onStatus({ nativeEvent: { state: 'ready', generation: scrubGeneration } });
   assert.equal(anchors.at(-1).positionMs, 7000);
   assert.equal(anchors.at(-1).playing, false);

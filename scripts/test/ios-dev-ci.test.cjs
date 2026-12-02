@@ -655,7 +655,7 @@ test('native frame source contract uses display targets, one draw and asynchrono
   const releaseSwift = withoutSwiftDebug(swift);
   assert.match(releaseSwift, /let status = kr_metrics\(self\.handle, &m\)\s+if status < 0 \{ self\.failure\(\); return \}\s+if result == 0 \{ renderedGeneration = m\.generation \}\s+animating = m\.animating != 0\s+nextCue = m\.next_cue_native_ms/,
     'metrics failure returns before reading metrics, and only a successful present takes its generation from Rust');
-  assert.match(releaseSwift, /let generation = renderedGeneration\s+let settling = animating\s+let wakeup = nextCue\s+DispatchQueue\.main\.async \{ completion\(status, generation, settling, wakeup\) \}/);
+  assert.match(releaseSwift, /let generation = renderedGeneration\s+let settling = animating\s+let wakeup = nextCue\s+let acceptedWake = wakeAnchor\s+DispatchQueue\.main\.async \{ completion\(status, generation, settling, wakeup, acceptedWake\) \}/);
   assert.match(releaseSwift, /queue\.async \{\s*self\.destroyHandle\(batch: 0\)\s*\}[\s\S]*?private func destroyHandle\(batch: UInt64\) \{\s*let result = handle == 0 \? 0 : kr_destroy\(handle\)/);
   // Execute the actual coalescing body with only Swift syntax/queue primitives
   // translated. 10,000 input bursts must occupy one pending worker task.

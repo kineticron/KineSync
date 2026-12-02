@@ -10,10 +10,12 @@ import android.view.Surface
 
 internal data class Anchor(
   val generation: Long, val sequence: Long, val positionMs: Double,
-  val nativeMs: Double, val playing: Boolean, val rate: Double, val snap: Boolean,
+  val nativeMs: Double, val playing: Boolean, val rate: Double, val snap: Boolean, val wakeID: Long?,
 )
 
-internal data class FrameResult(val status: Int, val generation: Long, val animating: Boolean, val nextCueMs: Double)
+internal data class FrameResult(
+  val status: Int, val generation: Long, val animating: Boolean, val nextCueMs: Double, val wakeAnchor: Anchor?,
+)
 
 /**
  * Every Rust call runs on one shared worker thread, never on UI. Retirement is
@@ -53,6 +55,7 @@ internal class RustOwner(
   private var appliedRenderEpoch = 0L
   private var appliedTrack = ""
   private var anchor: Anchor? = null
+  private var appliedWakeAnchor: Anchor? = null
   private var width = 0
   private var height = 0
   private var scale = 0f
@@ -83,6 +86,7 @@ internal class RustOwner(
     val result = RustBridge.setAnchor(handle, a.generation, a.sequence, a.positionMs, a.nativeMs, RustBridge.nowMs(),
         a.playing, a.rate, snap)
     if (result < 0) failure()
+    if (result == 0) appliedWakeAnchor = a.takeIf { it.wakeID != null }
     if (result == 0 && snap && appliedRenderEpoch != 0L) {
       emit(mapOf("state" to "snapApplied", "sequence" to a.sequence, "renderEpoch" to appliedRenderEpoch))
     }
@@ -193,6 +197,7 @@ internal class RustOwner(
   fun draw(targetMs: Double, resumeStepMs: Double, done: (FrameResult) -> Unit) = worker.post {
     var result = 1; var animating = false; var nextCue = -1.0
     var renderedGeneration = currentGeneration
+    var wakeAnchor: Anchor? = null
     try {
       if (!permitted(true) || failed || handle == 0L) return@post
       val sampled = RustBridge.nowMs()
@@ -203,6 +208,7 @@ internal class RustOwner(
       if (result == 0) renderedGeneration = m[RustBridge.M_GENERATION].toLong()
       animating = m[RustBridge.M_ANIMATING] != 0.0
       nextCue = m[RustBridge.M_NEXT_CUE]
+      if (result == 0) wakeAnchor = appliedWakeAnchor?.takeIf { it.generation == renderedGeneration }
       if (BuildConfig.DEBUG && result == 0) {
         val now = RustBridge.nowMs() / 1000
         if (now - lastMetrics < 1) return@post
@@ -230,7 +236,7 @@ internal class RustOwner(
         ))
       }
     } finally {
-      val r = FrameResult(result, renderedGeneration, animating, nextCue)
+      val r = FrameResult(result, renderedGeneration, animating, nextCue, wakeAnchor)
       main.post { done(r) }
     }
   }

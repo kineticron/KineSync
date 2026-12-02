@@ -128,7 +128,7 @@ function readRouting(node) {
   ts.forEachChild(node, readRouting);
 }
 readRouting(home);
-const routingBody = ['showLyricsRenderer', 'rustLyricsView', 'lyricsRenderer']
+const routingBody = ['playerVisible', 'showLyricsRenderer', 'lyricsOccluded', 'rustLyricsView', 'lyricsRenderer']
   .map(name => `const ${routingDeclarations.get(name)};`).join('\n');
 const routingCode = ts.transpileModule(
   `(() => {\n${routingBody}\nreturn lyricsRenderer;\n})();`,
@@ -146,7 +146,9 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
     jsx: (type, props) => ({ type, props }),
     RustLyricsView: 'rust',
     isLandscape, lyricsStyle, lyricsMounted: true, showEmptyState: false, isScreenFocused: true,
-    fullscreenAlbumMode: false, tour: { active: true, foreground: true, onboardingVisible: false },
+    fullscreenAlbumMode: false, albumLyricsParked: false, scannerCoversPlayer: false,
+    wakeDrawSupported: true, albumWakeID: null, completeAlbumWake: handler, setWakeDrawSupported: handler,
+    tour: { active: true, foreground: true, onboardingVisible: false },
     showTranslatedText: true, scrubPreview: { getSnapshot: () => 7250 }, tapToSeekEnabled: true,
     autoFollowEnabled: true, resumeAutoFollowSignal: 2,
     previewPlayback: { anchorPositionMs: 7100 }, DEMO_LYRICS: lines, TOUR_DURATION_MS: 25000,
@@ -156,6 +158,30 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
   const view = vm.runInNewContext(routingCode, context);
   assert.equal(view.type, 'rust', 'Rust mounts as soon as lyrics are visible without backend hydration');
   assert.equal(view.props.active, true);
+  context.scannerCoversPlayer = true;
+  const coveredView = vm.runInNewContext(routingCode, context);
+  assert.equal(coveredView.type, 'rust', 'opaque scanner coverage retains the same renderer branch');
+  assert.equal(coveredView.props.active, false);
+  assert.equal(coveredView.props.deferPlaybackAnchors, true);
+  context.scannerCoversPlayer = false;
+  context.fullscreenAlbumMode = true;
+  assert.equal(vm.runInNewContext(routingCode, context).props.active, true, 'visible fullscreen entry frames can still draw');
+  context.albumLyricsParked = true;
+  const fullscreenView = vm.runInNewContext(routingCode, context);
+  assert.equal(fullscreenView.type, 'rust');
+  assert.equal(fullscreenView.props.active, isLandscape);
+  assert.equal(fullscreenView.props.deferPlaybackAnchors, !isLandscape);
+  context.wakeDrawSupported = false;
+  assert.equal(vm.runInNewContext(routingCode, context).props.active, true, 'older native clients remain warm under the cover');
+  context.wakeDrawSupported = true;
+  context.albumWakeID = 7;
+  const waking = vm.runInNewContext(routingCode, context);
+  assert.equal(waking.props.active, true, 'wake intent reactivates while the cover is still up');
+  assert.equal(waking.props.albumWakeID, isLandscape ? null : 7);
+  context.albumWakeID = null;
+  context.fullscreenAlbumMode = false;
+  assert.equal(vm.runInNewContext(routingCode, context).props.active, true, 'uncover intent wakes even with a queued parked state');
+  context.albumLyricsParked = false;
   assert.equal(view.props.demoPlayback, context.previewPlayback);
   assert.equal(view.props.previewPositionSource, context.scrubPreview);
   assert.equal(view.props.previewPositionMs, undefined);
