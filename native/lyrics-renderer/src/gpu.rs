@@ -80,6 +80,7 @@ pub struct Gpu {
     sharp_view: TextureView,
     overlay: Texture,
     overlay_view: TextureView,
+    overlay_needs_clear: bool,
     target: Texture,
     target_view: TextureView,
     filter: Filter,
@@ -90,6 +91,25 @@ pub struct Gpu {
     error: Arc<Mutex<Option<String>>>,
     pub adapter: String,
     pub capabilities: u32,
+}
+
+fn overlay_texture(device: &Device, width: u32, height: u32) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some("unfiltered-footer"),
+        size: Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::STORAGE_BINDING
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
 }
 
 fn texture(device: &Device, width: u32, height: u32, label: &str) -> Texture {
@@ -418,7 +438,7 @@ impl Gpu {
         )?;
         let sharp = texture(&device, width, height, "vello-sharp");
         let target = texture(&device, width, height, "final-composite");
-        let overlay = texture(&device, width, height, "unfiltered-footer");
+        let overlay = overlay_texture(&device, width, height);
         let overlay_view = overlay.create_view(&Default::default());
         let filter = Filter::new(&device, &sharp, &overlay, &target, width, height, scale);
         let sharp_view = sharp.create_view(&Default::default());
@@ -459,6 +479,7 @@ impl Gpu {
             sharp_view,
             overlay,
             overlay_view,
+            overlay_needs_clear: true,
             target,
             target_view,
             filter,
@@ -489,7 +510,8 @@ impl Gpu {
         self.sharp = texture(&self.device, width, height, "resized-sharp");
         self.target = texture(&self.device, width, height, "resized-composite");
         self.sharp_view = self.sharp.create_view(&Default::default());
-        self.overlay = texture(&self.device, width, height, "resized-footer");
+        self.overlay = overlay_texture(&self.device, width, height);
+        self.overlay_needs_clear = true;
         self.overlay_view = self.overlay.create_view(&Default::default());
         self.target_view = self.target.create_view(&Default::default());
         self.filter = Filter::new(
@@ -575,18 +597,22 @@ impl Gpu {
                 antialiasing_method: AaConfig::Area,
             },
         )?;
-        self.renderer.render_to_texture(
-            &self.device,
-            &self.queue,
-            overlay.unwrap_or(&Scene::new()),
-            &self.overlay_view,
-            &RenderParams {
-                base_color: Color::TRANSPARENT,
-                width: self.width,
-                height: self.height,
-                antialiasing_method: AaConfig::Area,
-            },
-        )?;
+        let overlay = overlay.filter(|scene| !scene.encoding().is_empty());
+        if let Some(overlay) = overlay {
+            self.overlay_needs_clear = true;
+            self.renderer.render_to_texture(
+                &self.device,
+                &self.queue,
+                overlay,
+                &self.overlay_view,
+                &RenderParams {
+                    base_color: Color::TRANSPARENT,
+                    width: self.width,
+                    height: self.height,
+                    antialiasing_method: AaConfig::Area,
+                },
+            )?;
+        }
         let values = [
             protection.0,
             protection.1,
@@ -601,6 +627,16 @@ impl Gpu {
         self.queue
             .write_buffer(&self.filter.blur, 0, &blur_strength);
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        if overlay.is_none() && self.overlay_needs_clear {
+            // The composite always samples this texture. Clear it once on
+            // allocation or after credits, on the same queue as the composite.
+            encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("clear empty footer"),
+                color_attachments: &[Some(surface_attachment(&self.overlay_view))],
+                ..Default::default()
+            });
+            self.overlay_needs_clear = false;
+        }
         self.filter.encode(
             &mut encoder,
             self.width,
@@ -1557,6 +1593,76 @@ mod ownership_tests {
                 "footer must be pixel-identical with blur/glow enabled, without widening the band"
             );
         }
+        let blit = SurfaceBlit::new(&gpu.device, TextureFormat::Rgba8Unorm, &gpu.target_view);
+        let history = BlendHistory::new(&gpu, &blit);
+        let output = gpu.device.create_texture(&TextureDescriptor {
+            label: Some("credits blend proof"),
+            size: gpu.target.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let output_view = output.create_view(&Default::default());
+        let mut capture = gpu.device.create_command_encoder(&Default::default());
+        capture.copy_texture_to_texture(
+            gpu.target.as_image_copy(),
+            history.textures[0].as_image_copy(),
+            gpu.target.size(),
+        );
+        blit.copy(&mut capture, &output_view);
+        gpu.queue.submit([capture.finish()]);
+
+        let outgoing_credits = gpu.read_texture(&output).unwrap();
+        assert!(outgoing_credits.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        for empty_overlay in [Some(&Scene::new()), None] {
+            gpu.render_frame_with_overlay(
+                &Scene::new(),
+                Some(&overlay),
+                (0.0, 20.0),
+                1.0,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(gpu.read_pixels().unwrap() == reference);
+            gpu.render_frame_with_overlay(
+                &Scene::new(),
+                empty_overlay,
+                (0.0, 20.0),
+                1.0,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(gpu.read_pixels().unwrap().iter().all(|&byte| byte == 0));
+            assert!(!gpu.overlay_needs_clear);
+        }
+        for amount in [0.0, 1.0] {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let index = history.encode(&mut encoder, 0, amount);
+            blit.copy_from(&mut encoder, &output_view, &history.blit[index]);
+            gpu.queue.submit([encoder.finish()]);
+            let pixels = gpu.read_texture(&output).unwrap();
+            if amount == 0.0 {
+                assert!(
+                    pixels == outgoing_credits,
+                    "outgoing credits remain in the blend history"
+                );
+            } else {
+                assert!(pixels.iter().all(|&byte| byte == 0));
+            }
+        }
+        gpu.resize(392, 256, 1.0).unwrap();
+        gpu.render_frame(&Scene::new(), (0.0, 20.0), false, false, false, false)
+            .unwrap();
+        assert!(gpu.read_pixels().unwrap().iter().all(|&byte| byte == 0));
+        assert!(!gpu.overlay_needs_clear);
+        gpu.resize(390, 256, 1.0).unwrap();
         for title in ["No synced lyrics yet", "This song is an instrumental"] {
             for subtitle in [
                 "Loading best lyrics source on mobile...",
