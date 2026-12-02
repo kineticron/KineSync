@@ -7,11 +7,11 @@ const { DatabaseSync } = require('node:sqlite');
 
 // Exercise the real SQL and transactions using SQLite, adapting only Expo's
 // native async boundary so these checks can also run on desktop CI.
-function loadMobileVault({ legacy = null, filename = ':memory:', resolveImportedTrack = async track => track } = {}) {
+function loadMobileVault({ legacy = null, filename = ':memory:', resolveImportedTrack = async track => track, timers = { setTimeout, clearTimeout }, now = Date.now, beforeQuery = () => {} } = {}) {
   let database;
   let backup = legacy;
   const queries = [];
-  const context = { exports: {}, setTimeout, clearTimeout, require(name) {
+  const context = { exports: {}, ...timers, Date: { now }, require(name) {
     if (name === '@react-native-async-storage/async-storage') return { getItem: async () => backup, setItem: async (_key, value) => { backup = value; } };
     if (name === '@/lib/lyrics-policy') return require('../../lib/lyrics-policy');
     if (name === '@/lib/vault-spotify-match') return { resolveImportedVaultTrack: resolveImportedTrack };
@@ -19,10 +19,10 @@ function loadMobileVault({ legacy = null, filename = ':memory:', resolveImported
     return { openDatabaseAsync: async () => {
       database = new DatabaseSync(filename);
       return {
-        execAsync: async sql => { queries.push(sql); database.exec(sql); },
-        runAsync: async (sql, ...params) => { queries.push(sql); return database.prepare(sql).run(...params); },
-        getFirstAsync: async (sql, ...params) => { queries.push(sql); return database.prepare(sql).get(...params) || null; },
-        getAllAsync: async (sql, ...params) => { queries.push(sql); return database.prepare(sql).all(...params); },
+        execAsync: async sql => { queries.push(sql); beforeQuery(sql); database.exec(sql); },
+        runAsync: async (sql, ...params) => { queries.push(sql); beforeQuery(sql); return database.prepare(sql).run(...params); },
+        getFirstAsync: async (sql, ...params) => { queries.push(sql); beforeQuery(sql); return database.prepare(sql).get(...params) || null; },
+        getAllAsync: async (sql, ...params) => { queries.push(sql); beforeQuery(sql); return database.prepare(sql).all(...params); },
         closeAsync: async () => { database.close(); database = undefined; },
       };
     } };

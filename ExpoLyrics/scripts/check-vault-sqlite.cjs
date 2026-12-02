@@ -14,6 +14,154 @@ const legacy = JSON.stringify([{ vaultId: 'legacy-id', savedAt: 1,
   track: { ...track, durationMs: 5000, artworkUrl: 'data:image/png;base64,AAAA' },
   lyrics, metadata: { ttml: { content: original } }, originalSource: 'ttml-import' }]);
 
+const drain = () => new Promise(resolve => setImmediate(resolve));
+
+function maintenanceHarness(beforeQuery) {
+  let timer;
+  let now = Date.now();
+  const harness = loadMobileVault({ beforeQuery, now: () => now, timers: {
+    setTimeout(callback, delay) { timer = { callback, deadline: now + delay }; return timer; },
+    clearTimeout(handle) { if (timer === handle) timer = undefined; },
+  } });
+  return {
+    ...harness,
+    get database() { return harness.database; },
+    get deadline() { return timer?.deadline; },
+    get now() { return now; },
+    async advanceTo(time) {
+      assert.ok(time >= now);
+      now = time;
+      if (timer && timer.deadline <= now) {
+        const { callback } = timer;
+        timer = undefined;
+        callback();
+        await drain();
+      }
+    },
+    async saveExpiring(spotifyTrackId, expiresAt) {
+      return harness.vault.saveMobileVaultLyrics({
+        track: { ...track, title: spotifyTrackId, spotifyTrackId }, lyrics, originalSource: 'spicy-lyrics-line',
+        metadata: { attribution: { source: 'spicy_lyrics', community: true },
+          spicyApi: { fetchedAt: now, expiresAt } },
+      });
+    },
+  };
+}
+
+async function checkMaintenanceRecovery() {
+  let fail;
+  const harness = maintenanceHarness(sql => {
+    if (fail?.test(sql)) { fail = undefined; throw new Error('Transient SQLite error'); }
+  });
+  let attempts = 0;
+  const stop = harness.vault.startMobileVaultRefresh(async () => { attempts++; return null; });
+  try {
+    await drain();
+    assert.equal(harness.deadline, undefined);
+    const expiry = harness.now + 120_000;
+    await harness.saveExpiring('expiring', expiry);
+    assert.equal(harness.deadline, expiry);
+    fail = /^SELECT min/;
+    await harness.vault.readVaultCatalog();
+    assert.equal(harness.deadline, expiry, 'A failed deadline read preserves the old wake');
+    await harness.advanceTo(expiry - 1);
+    assert.equal(attempts, 0);
+    fail = /^SELECT vault_id, track FROM vault_entries/;
+    await harness.advanceTo(expiry);
+    assert.equal(harness.deadline, expiry + 60_000, 'A failed wake gets one bounded retry');
+    assert.equal(attempts, 0);
+    await harness.advanceTo(expiry + 60_000);
+    assert.equal(attempts, 1);
+    assert.equal(harness.deadline, undefined, 'A successful retry returns the queue to idle');
+  } finally { stop(); harness.close(); }
+
+  let startupFailures = 2;
+  const startup = maintenanceHarness(sql => {
+    if (/^SELECT vault_id, track FROM vault_entries/.test(sql) && startupFailures-- > 0) {
+      throw new Error('Transient SQLite startup error');
+    }
+  });
+  const stopStartup = startup.vault.startMobileVaultRefresh(async () => null);
+  try {
+    await drain();
+    assert.equal(startup.deadline, startup.now + 60_000, 'Final scheduling failure has a retry even with no prior timer');
+    await startup.advanceTo(startup.deadline);
+    assert.equal(startup.deadline, undefined);
+    const farExpiry = startup.now + 29 * 86_400_000;
+    await startup.saveExpiring('far-expiry', farExpiry);
+    assert.equal(startup.deadline, startup.now + 2_147_483_647, 'Long timers are capped');
+  } finally { stopStartup(); startup.close(); }
+}
+
+async function checkRetryDeadline() {
+  const harness = maintenanceHarness();
+  const refreshed = [];
+  const fetch = async track => {
+    refreshed.push(track.spotifyTrackId);
+    if (refreshed.length === 1) throw new Error('Offline');
+    return null;
+  };
+  const expiry = harness.now + 10;
+  await harness.saveExpiring('retry', expiry);
+  const stop = harness.vault.startMobileVaultRefresh(fetch);
+  try {
+    await drain();
+    await harness.advanceTo(expiry);
+    const retryAt = expiry + 60_000;
+    assert.equal(harness.deadline, retryAt);
+    await harness.advanceTo(expiry + 5000);
+    await harness.vault.readVaultCatalog();
+    assert.equal(harness.deadline, retryAt, 'Reads must not postpone a pending retry');
+    const nextExpiry = expiry + 10_000;
+    await harness.saveExpiring('nearer-expiry', nextExpiry);
+    assert.equal(harness.deadline, nextExpiry, 'Earlier expiry takes precedence over pending retry');
+    await harness.advanceTo(nextExpiry);
+    assert.deepEqual(refreshed, ['retry', 'retry', 'nearer-expiry'],
+      'An earlier expiry may retry queued jobs as part of the same wake');
+    assert.equal(harness.deadline, undefined);
+  } finally { stop(); harness.close(); }
+}
+
+async function checkRefreshOwnership() {
+  const harness = maintenanceHarness();
+  const calls = [];
+  let stop;
+  try {
+    const firstExpiry = harness.now + 10;
+    const secondExpiry = harness.now + 20;
+    await harness.saveExpiring('first', firstExpiry);
+    await harness.saveExpiring('second', secondExpiry);
+    await harness.advanceTo(firstExpiry);
+    const fetch = track => new Promise(resolve => calls.push({ id: track.spotifyTrackId, resolve }));
+    const staleStop = harness.vault.startMobileVaultRefresh(fetch);
+    await drain();
+    assert.deepEqual(calls.map(call => call.id), ['first']);
+    staleStop();
+    stop = harness.vault.startMobileVaultRefresh(fetch);
+    await drain();
+    assert.deepEqual(calls.map(call => call.id), ['first', 'first']);
+    staleStop();
+    calls[0].resolve({ lyrics, source: 'lrc-red-karaoke' });
+    await drain();
+    assert.equal((await harness.vault.readVaultCatalog()).length, 1, 'Stopped generation cannot restore its old result');
+    await harness.advanceTo(secondExpiry);
+    await harness.vault.refreshMobileVault();
+    calls[1].resolve(null);
+    await drain();
+    assert.deepEqual(calls.map(call => call.id), ['first', 'first', 'second'],
+      'A foreground request during a refresh replays against the new expiry');
+    calls[2].resolve(null);
+    await drain();
+    assert.equal(harness.deadline, undefined);
+    assert.equal((await harness.vault.readVaultCatalog()).length, 0);
+  } finally {
+    stop?.();
+    calls.forEach(call => call.resolve(null));
+    await drain();
+    harness.close();
+  }
+}
+
 async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kinesync-mobile-sqlite-'));
   const filename = path.join(root, 'vault.sqlite');
@@ -60,6 +208,50 @@ async function main() {
     assert.ok(path.basename(root).startsWith('kinesync-mobile-sqlite-'));
     fs.rmSync(root, { recursive: true, force: true });
   }
+
+  let timer;
+  let attempts = 0;
+  const maintenance = loadMobileVault({ timers: {
+    setTimeout(callback, delay) { timer = { callback, delay }; return timer; },
+    clearTimeout(handle) { if (timer === handle) timer = undefined; },
+  } });
+  const stop = maintenance.vault.startMobileVaultRefresh(async () => {
+    if (++attempts === 1) throw new Error('Offline');
+    return null;
+  });
+  const drain = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    await drain();
+    assert.equal(timer, undefined, 'Empty vault must stay asleep');
+    await maintenance.vault.saveMobileVaultLyrics({ track, lyrics });
+    assert.equal(timer, undefined, 'Unrestricted entry needs no maintenance timer');
+    const expiry = Date.now() + 120_000;
+    await maintenance.vault.saveMobileVaultLyrics({
+      track: { ...track, spotifyTrackId: 'refresh-id' }, lyrics,
+      originalSource: "spicy-lyrics-line",
+      metadata: { attribution: { source: "spicy_lyrics", community: true },
+        spicyApi: { fetchedAt: Date.now(), expiresAt: expiry } },
+    });
+    assert.ok(timer.delay > 60_000 && timer.delay <= 120_000, 'Wake directly at expiry');
+    maintenance.database.exec("UPDATE vault_entries SET expires_at = 1 WHERE spotify_id = 'refresh-id'");
+    await maintenance.vault.refreshMobileVault();
+    assert.equal(await maintenance.vault.lookupMobileVaultLyrics(track), null, 'Expired lyrics cannot be used');
+    assert.equal(attempts, 1);
+    assert.ok(timer.delay > 0 && timer.delay <= 60_000, 'Failed job gets a retry deadline');
+    const { callback } = timer;
+    timer = undefined;
+    callback();
+    await drain();
+    assert.equal(attempts, 2);
+    assert.equal(timer, undefined, 'Completed queue returns to idle');
+  } finally {
+    stop();
+    maintenance.close();
+  }
+
+  await checkMaintenanceRecovery();
+  await checkRetryDeadline();
+  await checkRefreshOwnership();
 
   const broken = loadMobileVault({ legacy: '{broken' });
   await assert.rejects(broken.vault.readVaultEntries(), /JSON/);
