@@ -147,7 +147,7 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
     RustLyricsView: 'rust',
     isLandscape, lyricsStyle, lyricsMounted: true, showEmptyState: false, isScreenFocused: true,
     fullscreenAlbumMode: false, tour: { active: true, foreground: true, onboardingVisible: false },
-    showTranslatedText: true, scrubPreviewPositionMs: 7250, tapToSeekEnabled: true,
+    showTranslatedText: true, scrubPreview: { getSnapshot: () => 7250 }, tapToSeekEnabled: true,
     autoFollowEnabled: true, resumeAutoFollowSignal: 2,
     previewPlayback: { anchorPositionMs: 7100 }, DEMO_LYRICS: lines, TOUR_DURATION_MS: 25000,
     handleLyricLinePress: handler, handleLineLongPress: handler, handleAutoFollowChange: handler,
@@ -157,7 +157,8 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
   assert.equal(view.type, 'rust', 'Rust mounts as soon as lyrics are visible without backend hydration');
   assert.equal(view.props.active, true);
   assert.equal(view.props.demoPlayback, context.previewPlayback);
-  assert.equal(view.props.previewPositionMs, 7250);
+  assert.equal(view.props.previewPositionSource, context.scrubPreview);
+  assert.equal(view.props.previewPositionMs, undefined);
   assert.equal(view.props.autoFollowEnabled, true);
   assert.equal(view.props.showTranslatedText, true);
   assert.equal(view.props.demoStyle, lyricsStyle);
@@ -166,12 +167,9 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
     assert.equal(view.props[prop], handler, `Rust receives ${prop}`);
   }
   context.tour.active = false;
-  context.pendingCommands = { seekPreviewPositionMs: 18_000 };
-  assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, 7250, 'the live drag takes precedence');
-  context.scrubPreviewPositionMs = null;
-  assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, 18_000, 'lyrics retain the pending seek after release');
-  context.pendingCommands = {};
-  assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, undefined, 'confirmation returns lyrics to the source clock');
+  const seekingView = vm.runInNewContext(routingCode, context);
+  assert.equal(seekingView.props.previewPositionSource, context.scrubPreview,
+    'live and tour rendering use the same scoped effective-preview interface');
   if (!isLandscape && lyricsStyle === 'amll') {
     const entrance = Symbol('entrance'), exit = Symbol('exit');
     const portrait = {

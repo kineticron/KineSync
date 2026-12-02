@@ -212,8 +212,8 @@ test('timeline release carries its original epoch and installs the seek clock be
     ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const callbacks = {};
   const visit = node => {
-    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'finishScrub') {
-      callbacks.finish = node.initializer.arguments[0].getText(source);
+    if (ts.isVariableDeclaration(node) && ['finishScrub', 'cancelScrub', 'flushScrubPreview'].includes(node.name.getText(source))) {
+      callbacks[node.name.getText(source)] = node.initializer.arguments[0].getText(source);
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const name = node.expression.name.text;
@@ -250,15 +250,16 @@ test('timeline release carries its original epoch and installs the seek clock be
     interactionAllowed: undefined, interactionCoverage: undefined, controlsTouchIsCovered: () => true,
     controlsDisabled: false, trackWidth: 100, maxDuration: 100_000,
     isScrubbingShared: shared(false), scrubProgress: shared(0), scrubEpoch: shared(null),
+    scrubSequence: shared(0), scrubId: "test", activeScrub: { current: null },
     trackScaleY: shared(1), lastScrubJsCallAt: shared(0), pendingSeekPositionMsShared: hold,
-    seekEpoch: h.view().seekEpoch, syncTimelineClock: sync, setIsScrubbing() {}, flushScrubPreview() {},
+    seekEpoch: h.view().seekEpoch, syncTimelineClock: sync, setIsScrubbing() {},
     onScrubPreview() {}, onUserInteraction() {}, withTiming: value => value, runOnJS: fn => fn,
     onSeek: (positionMs, epoch) => h.queue.enqueue({ type: 'seek', positionMs }, epoch),
   };
   const evaluate = key => runInNewContext(ts.transpileModule(`(${callbacks[key]})`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText, context);
-  context.finishScrub = evaluate('finish');
+  for (const name of ['cancelScrub', 'finishScrub', 'flushScrubPreview']) context[name] = evaluate(name);
   const begin = evaluate('onBegin');
   const finalize = evaluate('onFinalize');
   begin({ x: 20, absoluteY: 0 });
@@ -267,12 +268,13 @@ test('timeline release carries its original epoch and installs the seek clock be
   context.seekEpoch = h.view().seekEpoch;
   finalize({ x: 30 }, true);
   assert.deepEqual(h.types(), [], 'release cannot retarget the gesture after playback changes');
-  assert.deepEqual(releases, [6000]);
+  assert.equal(releases.at(-1), 6000);
 
   begin({ x: 20, absoluteY: 0 });
+  releases.length = 0;
   finalize({ x: 30 }, true);
   assert.equal(h.sent[0].command.positionMs, 30_000);
-  assert.deepEqual(releases, [6000, 30_000], 'the new anchor is visible before release, without a render');
+  assert.deepEqual(releases, [30_000], 'the new anchor is visible before release, without a render');
   assert.equal(h.view().seekPreviewPositionMs, 30_000);
   h.clock.advance(PLAYBACK_CONFIRMATION_MS);
   assert.equal(position.value, 6000, 'the clock rolls back when the queued seek expires');

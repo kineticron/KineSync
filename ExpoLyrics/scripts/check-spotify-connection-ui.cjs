@@ -95,12 +95,14 @@ commandExports.registerPlaybackCommandTransport('mobile', {
 });
 const source = ts.createSourceFile('index.tsx', screenSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const names = ['handlePlaybackPlayPause', 'handlePlaybackPrevious', 'handlePlaybackNext', 'handleLyricLinePress',
-  'handleSeek', 'sendSeekToPlaybackSource', 'handleScrubPreview', 'finishSeekInteraction'];
+  'handleSeek', 'handleScrubSeek', 'sendSeekToPlaybackSource', 'handleScrubPreview', 'finishSeekInteraction'];
 const handlers = {};
 const playButtonState = [];
 const callbacks = {
   ...commandExports, handlers, Platform: platform,
   usePlaybackStore: { getState: () => playback }, usePlayerTourStore: { getState: () => tour },
+  isCurrentScrubScope: () => true, scrubSeekEpoch: undefined,
+  scrubPreview: { fromGesture() { return true; }, owns: token => token === "current" },
   controlsScrubActive: { current: false }, setScrubPreviewPositionMs() {}, setAutoFollowEnabled() {}, setResumeAutoFollowSignal() {},
   spotifyBrowserRef: { current: {
     togglePlayPause: () => submitPlaybackCommand('toggle'),
@@ -108,6 +110,7 @@ const callbacks = {
     skipNext: () => submitPlaybackCommand({ type: 'next' }),
   } },
 };
+callbacks.currentScrubPreview = { current: callbacks.scrubPreview };
 function visit(node) {
   if (ts.isVariableDeclaration(node) && ['controlsPlaying', 'playPauseDisabled'].includes(node.name.getText(source))) {
     playButtonState.push(`const ${node.getText(source)};`);
@@ -154,7 +157,7 @@ assert.equal(playbackCommands.getSnapshot().nextPending, false);
 assert.equal(playbackCommands.getSnapshot().seekPending, false);
 handlers.handlePlaybackNext();
 handlers.handleSeek(20_000);
-handlers.handleScrubPreview(20_000);
+handlers.handleScrubPreview(20_000, { token: "current", seekEpoch: null, phase: "begin" });
 assert.equal(callbacks.controlsScrubActive.current, false);
 assert.equal(playbackCommands.getSnapshot().nextPending, false);
 assert.equal(playbackCommands.getSnapshot().seekPending, false);
@@ -169,6 +172,25 @@ for (const [os, mode, connection] of [['web', 'mobile', 'disconnected'], ['ios',
   assert.equal(nativePlaybackBlocked('next'), false, 'mobile restrictions cannot steal desktop or browser routing');
 }
 assert.equal(playbackControlPosition(1000, pending), 15_000);
+assert.equal(playbackControlPosition(1000, { anchor: null }), 2999);
+livePosition = 3001;
+assert.equal(playbackControlPosition(1000, { anchor: null }), 3001,
+  'Previous must use projected time even before the threshold publication');
+const previousActions = [];
+callbacks.playbackCommands = { getSnapshot: () => ({}) };
+callbacks.bridgeClient = { skipPrevious: () => previousActions.push('skip') };
+callbacks.handleSeek = position => previousActions.push(position);
+Object.assign(playback, { playbackMode: 'desktop', playbackPosition: 1000 });
+livePosition = 3000;
+handlers.handlePlaybackPrevious();
+livePosition = 3001;
+handlers.handlePlaybackPrevious();
+assert.deepEqual(previousActions, ['skip', 0], 'Previous ignores stale snapshots on both sides of its cutoff');
+handlers.handleScrubSeek(8000, null, "stale");
+assert.deepEqual(previousActions, ['skip', 0], 'A release with an old gesture token cannot seek');
+callbacks.isCurrentScrubScope = () => false;
+handlers.handleScrubSeek(8000, null, "current");
+assert.deepEqual(previousActions, ['skip', 0], 'A scrub finalized after switching tour scope cannot seek');
 // 5. Verify persisted Settings toggle on actual Settings PAGE
 const exploreSource = fs.readFileSync(path.join(__dirname, '../app/(tabs)/explore.tsx'), 'utf8');
 assert(exploreSource.includes('showSpotifyStatusBar'), 'explore.tsx must bind showSpotifyStatusBar');

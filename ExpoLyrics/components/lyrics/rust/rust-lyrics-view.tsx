@@ -6,6 +6,7 @@ import { anchorChanged, createRustRenderIdentity, encodeRustTrack, nextVisualAnc
 import { acceptsTraceSummary, applyTraceReset, type LegacyMetrics, type TraceEvent, type TraceExport, type TraceGate, type TraceReset, type TraceUpdate } from '@/lib/rust-frame-trace';
 import { createRustLyricsGesture } from '@/lib/rust-lyrics-gesture';
 import { createRustLyricsFollow, type FollowCommand } from '@/lib/rust-lyrics-follow';
+import type { ScrubPreviewSource } from '@/lib/scrub-preview';
 import type { LyricLine } from '@/types/bridge';
 import type { PreviewPlaybackAnchor } from '@/components/lyrics/use-playback-timeline-clock';
 
@@ -127,9 +128,14 @@ type PacketRevision = {
   payload: { json: string; error: string };
 };
 
-export const RustLyricsView = memo(function RustLyricsView({ active, previewPositionMs, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
+const emptyScrubPreview: ScrubPreviewSource = {
+  getSnapshot: () => null,
+  subscribe: () => () => {},
+};
+
+export const RustLyricsView = memo(function RustLyricsView({ active, previewPositionMs: seekPreviewPositionMs, previewPositionSource, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
   demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
-  active: boolean; previewPositionMs?: number | null; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
+  active: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
   demoInteractive?: boolean;
   fontScale?: number; showTranslatedText?: boolean;
@@ -141,6 +147,9 @@ export const RustLyricsView = memo(function RustLyricsView({ active, previewPosi
   renderContainer?: (content: React.ReactElement | null, hasTimedNativeSurface: boolean) => React.ReactElement;
   fallbackContent?: React.ReactElement | null;
 }) {
+  const previewSource = previewPositionSource ?? emptyScrubPreview;
+  const effectivePreview = useSyncExternalStore(previewSource.subscribe, previewSource.getSnapshot, previewSource.getSnapshot);
+  const previewPositionMs = previewPositionSource ? effectivePreview : seekPreviewPositionMs;
   const isDemo = demoLyrics !== undefined;
   const showingFallback = fallbackContent !== undefined;
   const useFallbackPlayback = isDemo || showingFallback;

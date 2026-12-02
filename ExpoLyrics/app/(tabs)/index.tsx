@@ -18,6 +18,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -102,6 +103,7 @@ import {
 } from "@/lib/lyrics-sync";
 import { getPlaybackWindowState } from "@/lib/lyrics-layout";
 import { projectPosition } from "@/lib/rust-lyrics-protocol";
+import { createScrubPreview, type ScrubGesture } from "@/lib/scrub-preview";
 import { detectLyricsTimingMode } from "@/lib/lyrics-timing";
 import { isSpicyLyricsResponse, spicyLyricsExpiresAt } from "@/lib/lyrics-policy";
 import type { PlaybackMode } from "@/lib/playback-source";
@@ -309,7 +311,7 @@ type PlaybackControlsDockProps = {
   shareSelectionCount?: number;
   shareSelectionMode?: boolean;
   shareBusy?: boolean;
-  onScrubPreview?: (positionMs: number | null) => void;
+  onScrubPreview?: (positionMs: number | null, gesture: ScrubGesture) => void;
   showResumeAutoFollow?: boolean;
   onResumeAutoFollow?: () => void;
   onOpenShareMenu?: () => void;
@@ -317,7 +319,7 @@ type PlaybackControlsDockProps = {
   onPlayPauseResync?: () => void;
   onNext: () => void;
   onPrevious: () => void;
-  onSeek: (positionMs: number, expectedSeekEpoch?: number | null) => void;
+  onSeek: (positionMs: number, expectedSeekEpoch?: number | null, gestureToken?: string) => void;
   onRequestTranslate?: () => void;
   translationLoading?: boolean;
   autoHidePlaybackControls?: boolean;
@@ -516,15 +518,37 @@ export default function HomeScreen() {
     setAutoFollowEnabled(true);
   }, [currentTrack?.id]);
   const [controlsDockHeight, setControlsDockHeight] = useState(0);
-  const [scrubPreviewPositionMs, setScrubPreviewPositionMs] = useState<
-    number | null
-  >(null);
+  const scrubTourActive = tour.active;
+  const scrubTrackId = scrubTourActive ? undefined : liveTrack?.id;
+  const scrubSeekEpoch = pendingCommands?.seekEpoch;
+  const isCurrentScrubScope = useCallback(() =>
+    scrubTourActive === usePlayerTourStore.getState().active &&
+    (scrubTourActive || (scrubTrackId === usePlaybackStore.getState().currentTrack?.id &&
+      scrubSeekEpoch === playbackCommands.getSnapshot().seekEpoch)),
+  [scrubSeekEpoch, scrubTourActive, scrubTrackId]);
+  const scrubPreview = useMemo(() => createScrubPreview(isCurrentScrubScope, scrubTourActive ? undefined : {
+    getSnapshot: () => playbackCommands.getSnapshot().seekPreviewPositionMs,
+    subscribe: playbackCommands.subscribe,
+  }), [isCurrentScrubScope, scrubTourActive]);
+  const scrubActive = useSyncExternalStore(
+    scrubPreview.subscribeToActivity, scrubPreview.isActive, scrubPreview.isActive,
+  );
+  const currentScrubPreview = useRef(scrubPreview);
   const controlsScrubActive = useRef(false);
-  const handleScrubPreview = useCallback((positionMs: number | null) => {
-    if (positionMs !== null && nativePlaybackBlocked('seek')) return;
+  const setScrubPreviewPositionMs = useCallback((positionMs: number | null) => {
     controlsScrubActive.current = positionMs !== null;
-    setScrubPreviewPositionMs(positionMs);
+    currentScrubPreview.current.setPosition(positionMs);
   }, []);
+  const handleScrubPreview = useCallback((positionMs: number | null, gesture: ScrubGesture) => {
+    if (currentScrubPreview.current !== scrubPreview || !isCurrentScrubScope() ||
+        gesture.seekEpoch !== (scrubSeekEpoch ?? null) ||
+        (positionMs !== null && nativePlaybackBlocked('seek'))) return;
+    if (scrubPreview.fromGesture(positionMs, gesture)) controlsScrubActive.current = positionMs !== null;
+  }, [isCurrentScrubScope, scrubPreview, scrubSeekEpoch]);
+  useLayoutEffect(() => {
+    currentScrubPreview.current = scrubPreview;
+    controlsScrubActive.current = scrubPreview.isActive();
+  }, [scrubPreview]);
   const [selectedLineKeys, setSelectedLineKeys] = useState<Set<string>>(
     () => new Set(),
   );
@@ -537,7 +561,7 @@ export default function HomeScreen() {
     setScrubPreviewPositionMs(null);
     setAutoFollowEnabled(true);
     setSelectedLineKeys(new Set());
-  }, [tour.active]);
+  }, [tour.active, setScrubPreviewPositionMs]);
   const fullscreenAlbumProgress = useSharedValue(0);
   const topBarTrackPress = useSharedValue(0);
   const fullscreenMenuButtonScale = useSharedValue(1);
@@ -803,7 +827,7 @@ export default function HomeScreen() {
     controlsScrubActive.current = false;
     setScrubPreviewPositionMs(null);
     clearControlsIdleTimer();
-  }, [clearControlsIdleTimer]);
+  }, [clearControlsIdleTimer, setScrubPreviewPositionMs]);
 
   const animateControls = useCallback((shown: boolean) => {
     // Enable visible rows immediately. UI-thread row guards keep clipped or
@@ -946,9 +970,9 @@ export default function HomeScreen() {
   ]);
 
   useEffect(() => {
-    if (scrubPreviewPositionMs === null) scheduleControlsHide();
+    if (!scrubActive) scheduleControlsHide();
     else clearControlsIdleTimer();
-  }, [clearControlsIdleTimer, scheduleControlsHide, scrubPreviewPositionMs]);
+  }, [clearControlsIdleTimer, scheduleControlsHide, scrubActive]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', state => {
@@ -1007,7 +1031,7 @@ export default function HomeScreen() {
     setScrubPreviewPositionMs(null);
     setAutoFollowEnabled(true);
     setResumeAutoFollowSignal(value => value + 1);
-  }, []);
+  }, [setScrubPreviewPositionMs]);
 
   const handleSeek = useCallback((positionMs: number, expectedSeekEpoch?: number | null) => {
     if (typeof expectedSeekEpoch === 'number' && expectedSeekEpoch !== playbackCommands.getSnapshot().seekEpoch) return;
@@ -1019,6 +1043,13 @@ export default function HomeScreen() {
     }
     finishSeekInteraction();
   }, [finishSeekInteraction, sendSeekToPlaybackSource]);
+
+  const handleScrubSeek = useCallback((positionMs: number, expectedSeekEpoch?: number | null, gestureToken?: string) => {
+    if (currentScrubPreview.current === scrubPreview && isCurrentScrubScope() &&
+        gestureToken !== undefined && scrubPreview.owns(gestureToken)) {
+      handleSeek(positionMs, expectedSeekEpoch);
+    }
+  }, [handleSeek, isCurrentScrubScope, scrubPreview]);
 
   const handleLyricLinePress = useCallback((line: LyricLine) => {
     handleSeek(line.lineStartTime);
@@ -1192,7 +1223,7 @@ export default function HomeScreen() {
     setAutoFollowEnabled(true);
     setResumeAutoFollowSignal((value) => value + 1);
     usePlayerTourStore.getState().advance('autoScroll');
-  }, []);
+  }, [setScrubPreviewPositionMs]);
 
   const handleToggleAutoHidePlaybackControls = useCallback(() => {
     if (usePlayerTourStore.getState().active) { usePlayerTourStore.getState().toggleAutoHide(); return; }
@@ -1209,7 +1240,7 @@ export default function HomeScreen() {
     setFullscreenAlbumMode(true);
     showControls();
     setScrubPreviewPositionMs(null);
-  }, [showControls]);
+  }, [showControls, setScrubPreviewPositionMs]);
 
   const handleLandscapeArtworkPress = useCallback(() => {
     usePlayerTourStore.getState().advance('artwork');
@@ -1246,7 +1277,7 @@ export default function HomeScreen() {
         handleControlsInteraction();
       }
     },
-    [handleControlsInteraction],
+    [handleControlsInteraction, setScrubPreviewPositionMs],
   );
 
   const showLyricsRenderer = lyricsMounted && !showEmptyState && !tour.onboardingVisible;
@@ -1264,7 +1295,7 @@ export default function HomeScreen() {
       demoPlayback={previewPlayback}
       demoDurationMs={TOUR_DURATION_MS}
       showTranslatedText={showTranslatedText}
-      previewPositionMs={scrubPreviewPositionMs ?? pendingCommands?.seekPreviewPositionMs}
+      previewPositionSource={scrubPreview}
       tapToSeekEnabled={tapToSeekEnabled}
       autoFollowEnabled={autoFollowEnabled}
       resumeAutoFollowSignal={resumeAutoFollowSignal}
@@ -1554,7 +1585,7 @@ export default function HomeScreen() {
                     onPlayPauseResync={handlePlaybackResync}
                     onPrevious={handlePlaybackPrevious}
                     onNext={handlePlaybackNext}
-                    onSeek={handleSeek}
+                    onSeek={handleScrubSeek}
                     onUserInteraction={handleControlsInteraction}
                     fullscreenAlbumProgress={fullscreenAlbumProgress}
                   />
@@ -1575,14 +1606,14 @@ export default function HomeScreen() {
                     durationMs={currentTrack?.durationMs ?? 0}
                     onScrubPreview={handleScrubPreview}
                     showResumeAutoFollow={
-                      !autoFollowEnabled && scrubPreviewPositionMs === null
+                      !autoFollowEnabled && !scrubActive
                     }
                     onResumeAutoFollow={handleResumeAutoFollow}
                     onPlayPause={handlePlaybackPlayPause}
                     onPlayPauseResync={handlePlaybackResync}
                     onPrevious={handlePlaybackPrevious}
                     onNext={handlePlaybackNext}
-                    onSeek={handleSeek}
+                    onSeek={handleScrubSeek}
                     onRequestTranslate={handleTranslate}
                     translationLoading={translationLoading}
                     onUserInteraction={handleControlsInteraction}
@@ -1868,7 +1899,7 @@ export default function HomeScreen() {
             shareBusy={shareBusy}
             onScrubPreview={handleScrubPreview}
             showResumeAutoFollow={
-              !autoFollowEnabled && scrubPreviewPositionMs === null
+              !autoFollowEnabled && !scrubActive
             }
             onResumeAutoFollow={handleResumeAutoFollow}
             onOpenShareMenu={openShareMenu}
@@ -1876,7 +1907,7 @@ export default function HomeScreen() {
             onPlayPauseResync={handlePlaybackResync}
             onPrevious={handlePlaybackPrevious}
             onNext={handlePlaybackNext}
-            onSeek={handleSeek}
+            onSeek={handleScrubSeek}
             onRequestTranslate={handleTranslate}
             translationLoading={translationLoading}
             autoHidePlaybackControls={autoHidePlaybackControls}

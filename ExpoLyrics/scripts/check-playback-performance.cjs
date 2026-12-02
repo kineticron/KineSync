@@ -195,7 +195,7 @@ renderToStaticMarkup(React.createElement(PlaybackTimeline, {
     assert.equal(epoch, 4, 'the transformed release carries the starting playback epoch');
     previewAnchor = { anchorPositionMs: value, anchorMonotonicMs: clock.now(), isPlaying: true };
     previewListeners.forEach(listener => listener());
-  }, onScrubPreview: (value) => { preview = value; },
+  }, onScrubPreview: (value, gesture) => { preview = value; assert.equal(gesture.seekEpoch, 4); },
 }));
 const stopGestureClock = focusEffects.pop()();
 let gestureTime = 0;
@@ -253,6 +253,24 @@ gesture.onFinalize({ x: .3, absoluteY: 50 }, true); flushJS();
 assert.equal(sought, null, 'losing row eligibility cancels a native success instead of seeking invisibly');
 assert.equal(preview, null);
 interactionAllowed.value = true;
+for (const success of [false, true]) {
+  assert.equal(beginGesture({ x: .2, absoluteY: 50 }), true); flushJS();
+  gestureTime += 220;
+  gesture.onUpdate({ x: .25 });
+  gesture.onFinalize({ x: .3 }, success);
+  assert.equal(jsQueue.length, 2);
+  const delayedUpdate = jsQueue.shift();
+  const delayedFinal = jsQueue.shift();
+  assert.equal(beginGesture({ x: .4, absoluteY: 50 }), true); flushJS();
+  delayedUpdate();
+  delayedFinal();
+  assert.equal(preview, 40000, 'Old callbacks cannot change or clear the newer preview');
+  assert.equal(sought, null, 'An old release cannot dispatch a seek');
+  gesture.onFinalize({ x: .5 }, true); flushJS();
+  assert.equal(sought, 50_000, 'Only the current drag seeks, at its exact release coordinate');
+  assert.equal(preview, null);
+  sought = null;
+}
 stopGestureClock();
 assert.equal(previewListeners.size, 0, 'the timeline unsubscribes from optimistic anchors on blur');
 // Exercise production-transformed disabled timeline callbacks as well as the
@@ -364,4 +382,72 @@ assert.equal(actualStore.getState().playbackPosition, 3001, 'Foreground reconcil
 assert.equal(scheduledClock, undefined);
 storeModule.exports.stopPlaybackClock();
 console.log('Measured virtual-time budget: one previous-track cutoff publication and zero diagnostic clock updates per ten minutes.');
+const scrub = load('lib/scrub-preview.ts').createScrubPreview();
+let shellUpdates = 0;
+let rendererUpdates = 0;
+const stopShell = scrub.subscribeToActivity(() => shellUpdates++);
+const stopRenderer = scrub.subscribe(() => rendererUpdates++);
+const previewInterval = 220;
+scrub.setPosition(0);
+assert.equal(scrub.isActive(), true, 'Zero is a valid drag position');
+for (let elapsed = previewInterval; elapsed <= 10000; elapsed += previewInterval) {
+  scrub.setPosition(elapsed);
+}
+scrub.setPosition(9900);
+assert.equal(scrub.getSnapshot(), 9900);
+scrub.setPosition(null);
+assert.equal(scrub.isActive(), false);
+assert.equal(scrub.getSnapshot(), null);
+assert.equal(rendererUpdates, 47);
+assert.equal(shellUpdates, 2);
+stopShell();
+stopRenderer();
+scrub.setPosition(1);
+assert.equal(shellUpdates, 2, 'Unmounted controls receive no more drag events');
+assert.equal(rendererUpdates, 47);
+let epoch = 1;
+let pendingSeek;
+const pendingSeekListeners = new Set();
+const scoped = load('lib/scrub-preview.ts').createScrubPreview(() => epoch === 1, {
+  getSnapshot: () => pendingSeek,
+  subscribe(listener) {
+    pendingSeekListeners.add(listener);
+    return () => pendingSeekListeners.delete(listener);
+  },
+});
+const snapshots = [];
+let latest = scoped.getSnapshot();
+const unsubscribeScoped = scoped.subscribe(() => {
+  const next = scoped.getSnapshot();
+  if (next !== latest) snapshots.push(next);
+  latest = next;
+});
+scoped.setPosition(10_000);
+pendingSeek = 12_000;
+pendingSeekListeners.forEach(listener => listener());
+scoped.setPosition(null);
+assert.deepEqual(snapshots, [10_000, 12_000],
+  'A release exposes the pending seek directly without publishing a real-clock gap');
+pendingSeek = undefined;
+pendingSeekListeners.forEach(listener => listener());
+assert.deepEqual(snapshots, [10_000, 12_000, null], 'Confirmation or rejection releases the preview');
+scoped.setPosition(20_000);
+epoch++;
+assert.equal(scoped.getSnapshot(), null, 'An old same-track seek epoch cannot expose its drag before an effect');
+scoped.setPosition(25_000);
+assert.equal(scoped.getSnapshot(), null, 'A queued old-epoch callback cannot publish');
+unsubscribeScoped();
+assert.equal(pendingSeekListeners.size, 0);
+const sameEpoch = load('lib/scrub-preview.ts').createScrubPreview();
+const event = (token, phase) => ({ token, phase, seekEpoch: 4 });
+assert.equal(sameEpoch.fromGesture(10_000, event('one', 'begin')), true);
+assert.equal(sameEpoch.fromGesture(20_000, event('two', 'begin')), true);
+assert.equal(sameEpoch.fromGesture(null, event('one', 'end')), false);
+assert.equal(sameEpoch.fromGesture(15_000, event('one', 'update')), false);
+assert.equal(sameEpoch.owns('one'), false);
+assert.equal(sameEpoch.getSnapshot(), 20_000);
+assert.equal(sameEpoch.owns('two'), true);
+assert.equal(sameEpoch.fromGesture(null, event('two', 'end')), true);
+assert.equal(sameEpoch.getSnapshot(), null);
+console.log('Synthetic 10-second scrub: 47 renderer position notifications and two player-shell activity notifications (prior value-per-sample state: 47 updates).');
 console.log('Playback performance checks passed: anchor-only clock, focus/background cleanup, immediate scrub feedback, exact release seek, cancellation, transform fill, Android prebuild, and real packet jitter/seek/track changes.');

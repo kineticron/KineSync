@@ -55,7 +55,10 @@ function mount(initialAppState = 'active', overrides = {}) {
     isLandscapeRef: ref(state.isLandscape), fullscreenAlbumModeRef: ref(false),
     autoHidePlaybackControlsRef: ref(true), landscapeArtControlsVisibleRef: ref(false),
     CONTROLS_IDLE_TIMEOUT_MS: 2500, CONTROLS_EASE: 'configured cubic', ReanimatedEasing: { linear: 'linear' },
+    isCurrentScrubScope: () => !state.currentTrack,
     nativePlaybackBlocked: action => action === 'seek' && state.seekRestricted === true,
+    scrubSeekEpoch: undefined,
+    scrubPreview: { fromGesture(value) { set('scrubPreviewPositionMs', value); return true; } },
     setScrubPreviewPositionMs: value => set('scrubPreviewPositionMs', value),
     setControlsVisible: value => set('controlsVisible', value),
     setControlsInteractive: value => set('controlsInteractive', value),
@@ -80,13 +83,15 @@ function mount(initialAppState = 'active', overrides = {}) {
       }
     },
   };
+  context.currentScrubPreview = { current: context.scrubPreview };
   function set(key, value) {
     if (!Object.is(state[key], value)) { state[key] = value; dirty = true; }
   }
   const render = evaluate(`props => {
     const { controlsVisible, liveReducedMotion, isLandscape, fullscreenAlbumMode,
       autoHidePlaybackControls, landscapeArtControlsVisible, tourAutoHideDemo,
-      tour, scrubPreviewPositionMs } = props;
+      tour } = props;
+    const scrubActive = props.scrubPreviewPositionMs !== null;
     ${hookSource}
     return { scheduleControlsHide, handleControlsInteraction, showControls, hideControls, clearControlsIdleTimer };
   }`, context);
@@ -115,7 +120,7 @@ function mount(initialAppState = 'active', overrides = {}) {
       evaluate(screenHandler(name), context)({ nativeEvent: { touches } }); flush();
     },
     scrub(value) {
-      evaluate(declarations.handleScrubPreview.arguments[0].getText(ast), context)(value); flush();
+      evaluate(declarations.handleScrubPreview.arguments[0].getText(ast), context)(value, { token: "gesture", seekEpoch: null, phase: value === null ? "end" : "begin" }); flush();
     },
     interact() { api.handleControlsInteraction(); flush(); },
     app(value) { [...listeners].forEach(listener => listener(value)); flush(); },
@@ -131,6 +136,12 @@ function mount(initialAppState = 'active', overrides = {}) {
     unmount() { hooks.forEach(hook => hook.cleanup?.()); assert.equal(listeners.size, 0); },
   };
 }
+
+const changedTrack = mount();
+changedTrack.change({ currentTrack: { id: 'new-song' } });
+changedTrack.scrub(500);
+assert.equal(changedTrack.state.scrubPreviewPositionMs, null, 'A queued preview from the old track is ignored');
+changedTrack.unmount();
 
 // Visibility requests update touch and accessibility eligibility in the same
 // render, without waiting for either motion clock or an animation completion.

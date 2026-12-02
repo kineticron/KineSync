@@ -1587,7 +1587,7 @@ await check('health presentation distinguishes no device, offline, denial and si
  const controls=readFileSync('components/lyrics/playback-controls.tsx','utf8');
  assert(controls.includes('.enabled(!controlsDisabled)'));
  assert(controls.includes('accessibilityState={{ disabled, busy: pending }}'));
- assert(controls.includes('if (controlsDisabled) { setIsScrubbing(false)'));
+ assert.match(controls, /if \(!controlsDisabled\) \{[^}]*onSeek\(seekPositionMs, gesture\.seekEpoch, gesture\.token\)[^}]*\}\s*cancelScrub\(sequence\);/);
  for(const operation of ['previousDisabled','nextDisabled','playPauseDisabled']) assert(controls.includes('disabled={controlsDisabled || '+operation+'}'));
  assert(controls.includes('controlsDisabled={controlsDisabled || seekDisabled}'));
  for(const command of ['previous','next','play','seek']) assert(controls.includes('pending={pendingCommands?.'+command+'Pending}'));

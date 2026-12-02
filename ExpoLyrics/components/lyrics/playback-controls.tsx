@@ -1,10 +1,12 @@
 import { controlsRowIsExposed, controlsStage, controlsTouchIsCovered } from '@/lib/controls-motion';
+import type { ScrubGesture } from '@/lib/scrub-preview';
 import { usePlaybackStore } from '@/store/playback-store';
 import Ionicons from '@react-native-vector-icons/ionicons';
 import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -71,7 +73,7 @@ type PlaybackControlsProps = {
   shareSelectionCount?: number;
   shareSelectionMode?: boolean;
   shareBusy?: boolean;
-  onScrubPreview?: (positionMs: number | null) => void;
+  onScrubPreview?: (positionMs: number | null, gesture: ScrubGesture) => void;
   showResumeAutoFollow?: boolean;
   onResumeAutoFollow?: () => void;
   onOpenShareMenu?: () => void;
@@ -79,7 +81,7 @@ type PlaybackControlsProps = {
   onPlayPauseResync?: () => void;
   onNext: () => void;
   onPrevious: () => void;
-  onSeek: (positionMs: number, expectedSeekEpoch?: number | null) => void;
+  onSeek: (positionMs: number, expectedSeekEpoch?: number | null, gestureToken?: string) => void;
   onRequestTranslate?: () => void;
   translationLoading?: boolean;
   autoHidePlaybackControls?: boolean;
@@ -672,6 +674,9 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
   const [isScrubbing, setIsScrubbing] = useState(false);
   const scrubProgress = useSharedValue(0);
   const scrubEpoch = useSharedValue<number | null>(null);
+  const scrubSequence = useSharedValue(0);
+  const scrubId = useId();
+  const activeScrub = useRef<ScrubGesture | null>(null);
   const trackScaleY = useSharedValue(1);
   const lastScrubJsCallAt = useSharedValue(0);
   const isScrubbingShared = useSharedValue(false);
@@ -682,9 +687,12 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
 
   useEffect(() => {
     if (!controlsDisabled) return;
+    scrubSequence.value += 1;
     setIsScrubbing(false); isScrubbingShared.value = false; pendingSeekPositionMsShared.value = null;
-    onScrubPreview?.(null);
-  }, [controlsDisabled, isScrubbingShared, pendingSeekPositionMsShared, onScrubPreview]);
+    const gesture = activeScrub.current;
+    activeScrub.current = null;
+    if (gesture) onScrubPreview?.(null, { ...gesture, phase: 'end' });
+  }, [controlsDisabled, isScrubbingShared, pendingSeekPositionMsShared, onScrubPreview, scrubSequence]);
 
   const displayPositionShared = useDerivedValue(() => {
     if (isScrubbingShared.value) {
@@ -701,10 +709,18 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
   }, [maxDuration]);
 
   const flushScrubPreview = useCallback(
-    (ratio: number) => {
-      onScrubPreview?.(ratio * maxDuration);
+    (ratio: number, sequence: number, startedEpoch: number | null, phase: 'begin' | 'update') => {
+      if (sequence !== scrubSequence.value) return;
+      const gesture = { token: `${scrubId}:${sequence}`, seekEpoch: startedEpoch, phase };
+      if (phase === 'begin') {
+        activeScrub.current = gesture;
+        setIsScrubbing(true);
+      } else if (activeScrub.current?.token !== gesture.token) {
+        return;
+      }
+      onScrubPreview?.(ratio * maxDuration, gesture);
     },
-    [maxDuration, onScrubPreview],
+    [maxDuration, onScrubPreview, scrubId, scrubSequence],
   );
 
   useEffect(() => {
@@ -719,24 +735,29 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
     };
   }, [isScrubbing, onUserInteraction]);
 
-  const finishScrub = useCallback(
-    (seekPositionMs: number, startedEpoch: number | null) => {
-      if (controlsDisabled) { setIsScrubbing(false); pendingSeekPositionMsShared.value = null; onScrubPreview?.(null); return; }
-      onUserInteraction?.();
-      setIsScrubbing(false);
-      onSeek(seekPositionMs, startedEpoch);
-      // Read the published anchor before releasing the UI-thread hold.
-      syncTimelineClock();
-      pendingSeekPositionMsShared.value = null;
-      onScrubPreview?.(null);
-    },
-    [controlsDisabled, onScrubPreview, onSeek, onUserInteraction, pendingSeekPositionMsShared, syncTimelineClock],
-  );
-
-  const cancelScrub = useCallback(() => {
+  const cancelScrub = useCallback((sequence: number) => {
+    const gesture = activeScrub.current;
+    if (sequence !== scrubSequence.value || gesture?.token !== `${scrubId}:${sequence}`) return;
+    activeScrub.current = null;
     setIsScrubbing(false);
-    onScrubPreview?.(null);
-  }, [onScrubPreview]);
+    pendingSeekPositionMsShared.value = null;
+    onScrubPreview?.(null, { ...gesture, phase: 'end' });
+  }, [onScrubPreview, pendingSeekPositionMsShared, scrubId, scrubSequence]);
+
+  const finishScrub = useCallback(
+    (seekPositionMs: number, sequence: number) => {
+      const gesture = activeScrub.current;
+      if (sequence !== scrubSequence.value || gesture?.token !== `${scrubId}:${sequence}`) return;
+      if (!controlsDisabled) {
+        onUserInteraction?.();
+        onSeek(seekPositionMs, gesture.seekEpoch, gesture.token);
+        // Read the published anchor before releasing the UI-thread hold.
+        syncTimelineClock();
+      }
+      cancelScrub(sequence);
+    },
+    [cancelScrub, controlsDisabled, onSeek, onUserInteraction, scrubId, scrubSequence, syncTimelineClock],
+  );
 
   const scrubGesture = useMemo(
     () =>
@@ -759,15 +780,16 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
           );
           isScrubbingShared.value = true;
           scrubEpoch.value = seekEpoch;
+          scrubSequence.value += 1;
+          pendingSeekPositionMsShared.value = null;
           scrubProgress.value = ratio;
           trackScaleY.value = 1.65;
           lastScrubJsCallAt.value = Date.now();
           if (onUserInteraction) runOnJS(onUserInteraction)();
-          runOnJS(setIsScrubbing)(true);
-          runOnJS(flushScrubPreview)(ratio);
+          runOnJS(flushScrubPreview)(ratio, scrubSequence.value, scrubEpoch.value, 'begin');
         })
         .onUpdate((event) => {
-          if (interactionAllowed && !interactionAllowed.value) return;
+          if (!isScrubbingShared.value || (interactionAllowed && !interactionAllowed.value)) return;
           const ratio = Math.max(
             0,
             Math.min(1, event.x / Math.max(1, trackWidth)),
@@ -776,7 +798,7 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
           const now = Date.now();
           if (now - lastScrubJsCallAt.value >= SCRUB_LYRIC_PREVIEW_INTERVAL_MS) {
             lastScrubJsCallAt.value = now;
-            runOnJS(flushScrubPreview)(ratio);
+            runOnJS(flushScrubPreview)(ratio, scrubSequence.value, scrubEpoch.value, 'update');
           }
         })
         .onFinalize((event, success) => {
@@ -789,10 +811,10 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
             const positionMs = ratio * maxDuration;
             pendingSeekPositionMsShared.value = positionMs;
             isScrubbingShared.value = false;
-            runOnJS(finishScrub)(positionMs, scrubEpoch.value);
+            runOnJS(finishScrub)(positionMs, scrubSequence.value);
           } else {
             isScrubbingShared.value = false;
-            runOnJS(cancelScrub)();
+            runOnJS(cancelScrub)(scrubSequence.value);
           }
         }),
     [
@@ -809,6 +831,7 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
       pendingSeekPositionMsShared,
       scrubEpoch,
       scrubProgress,
+      scrubSequence,
       seekEpoch,
       trackScaleY,
       trackWidth,
