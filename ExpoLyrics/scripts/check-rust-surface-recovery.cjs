@@ -112,10 +112,52 @@ assert.match(menu, /name: 'Share Rust rotation log',[\s\S]*?shouldCollapse: fals
   'snapshot the freeze before presenting Share and keep the presenting window open');
 assert.doesNotMatch(menu, /frameTraceSupported|setTraceRun|setShowRustDebugOverlay|native\.current|readySurface|recreateSurface/);
 const panel = view.slice(view.indexOf('  func setTracePanelVisible('), view.indexOf('  private func recordTrace('));
-assert.match(panel, /if tracePanelVisible, frameTrace != nil, let owner/);
 assert.doesNotMatch(panel, /markDirty\(|lifecycle\(|\.draw\(|refresh\(/);
+const syncTraceTimer = panel.slice(panel.indexOf('  private func syncTraceTimer('));
+assert.match(syncTraceTimer, /if tracePanelVisible, frameTrace != nil, surfaceVisible, let owner/);
+assert.match(syncTraceTimer, /guard traceTimer == nil else \{ return \}\s*traceSummaryRevision &\+= 1\s*owner\.setTraceSummaryRevision\(traceSummaryRevision\)[\s\S]*RunLoop\.main\.add\(timer, forMode: \.common\)\s*traceTimer = timer/,
+  'arming registers one timer and publishes a fresh worker revision');
+assert.match(syncTraceTimer, /else if traceTimer != nil \{\s*traceTimer\?\.invalidate\(\)\s*traceTimer = nil\s*traceSummaryRevision &\+= 1\s*owner\?\.setTraceSummaryRevision\(nil\)/,
+  'parking removes the timer and invalidates both main and worker summary revisions');
+const lifecycle = view.slice(view.indexOf('  private func lifecycle('), view.indexOf('  private func cancelCue('));
+assert.match(lifecycle, /#if DEBUG\s*syncTraceTimer\(\)/, 'lifecycle visibility changes reconcile the DEBUG timer');
+assert.match(view, /func setActive\(_ value: Bool\) \{\s*enabled = value[\s\S]*?\n    lifecycle\(\)/,
+  'park and resume both reach lifecycle reconciliation');
+assert.match(view, /func background\(\) \{ foreground = false; lifecycle\(\) \}/);
+assert.match(view, /func foregrounded\(\) \{ foreground = true; markDirty\(\); refresh\(\); lifecycle\(\) \}/);
+const canArmSummary = new Function('tracePanelVisible', 'frameTrace', 'surfaceVisible', 'owner',
+  `return ${swiftGuard(syncTraceTimer.match(/if (.+) \{/)[1].replace('let owner', 'owner != nil'))};`);
+const activeSummary = [true, {}, visibleFor(visible), {}];
+assert.equal(canArmSummary(...activeSummary), true, 'a visible surface with capture and panel can resume polling');
+for (const [index, value] of [false, null, visibleFor({ ...visible, enabled: false }), null].entries()) {
+  const state = activeSummary.slice();
+  state[index] = value;
+  assert.equal(canArmSummary(...state), false, 'each missing arm condition prevents polling');
+}
+
+const workerSummaryGuard = swift.match(/func canCopyTrace\([^\n]+\) -> Bool \{[\s\S]*?return ([^\n]+)/)[1];
+const canCopySummary = new Function('retired', 'traceSummaryRevision', 'summaryRevision',
+  `return ${swiftExpression(workerSummaryGuard)};`);
+const pulse = view.slice(view.indexOf('  fileprivate func tracePulse('), view.indexOf('  func exportFrameTrace('));
+assert.match(pulse, /let summaryRevision = traceSummaryRevision[\s\S]*?copyFrameTrace\([^\n]*summaryRevision: summaryRevision/);
+const deliverGuard = pulse.match(/guard (self\.foreground,[\s\S]*?) else \{ return \}/)[1];
+const canDeliverSummary = new Function('self', 'summaryRevision', 'trace', `return ${swiftGuard(deliverGuard)};`);
+const trace = { capture: { generation: 7 } };
+const delivery = { foreground: true, tracePanelVisible: true, traceSummaryRevision: 1, generation: 7 };
+assert.equal(canCopySummary(false, 1, 1), true);
+assert.equal(canDeliverSummary(delivery, 1, trace), true);
+assert.equal(canCopySummary(false, null, 1), false, 'parking rejects a queued summary at the worker');
+assert.equal(canDeliverSummary({ ...delivery, traceSummaryRevision: 2 }, 1, trace), false,
+  'parking rejects a summary already in flight');
+assert.equal(canCopySummary(false, 3, 1), false, 'resume rejects work queued before parking');
+assert.equal(canDeliverSummary({ ...delivery, traceSummaryRevision: 3 }, 1, trace), false,
+  'resume rejects a callback from the old timer');
+assert.equal(canCopySummary(false, 3, 3), true);
+assert.equal(canDeliverSummary({ ...delivery, traceSummaryRevision: 3 }, 3, trace), true);
+assert.equal(canCopySummary(false, null, null), true, 'explicit frame trace export does not need a summary revision');
 const summary = swift.slice(swift.indexOf('  func copyFrameTrace('), swift.indexOf('  func draw('));
 assert.match(summary, /summaryRevision\.map[\s\S]*?phase\("queued", job: summaryJob[\s\S]*?queue\.async[\s\S]*?workerPhase\("start", summaryJob[\s\S]*?kr_frame_trace_copy_json[\s\S]*?workerPhase\("end", summaryJob/);
+assert.match(summary, /if self\.canCopyTrace\(summaryRevision\), self\.handle != 0/);
 assert.doesNotMatch(summary, /kr_render|kr_frame_trace_render|kr_resize/);
 
 const androidDir = '../modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics';

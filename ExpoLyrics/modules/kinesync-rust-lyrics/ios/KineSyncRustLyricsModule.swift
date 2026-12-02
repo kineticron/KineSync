@@ -1289,7 +1289,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   }
 
   private func syncTraceTimer() {
-    if tracePanelVisible, frameTrace != nil, let owner {
+    if tracePanelVisible, frameTrace != nil, surfaceVisible, let owner {
       guard traceTimer == nil else { return }
       traceSummaryRevision &+= 1
       owner.setTraceSummaryRevision(traceSummaryRevision)
@@ -1609,6 +1609,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       }
     }
     #if DEBUG
+    syncTraceTimer()
     let reason: String
     if !visible { reason = "invisible" }
     else if retryBlocked { reason = "awaitInput" }

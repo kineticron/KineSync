@@ -1,5 +1,5 @@
 import { Canvas, Fill, FilterMode, Image, ImageShader, MipmapMode, Shader, Skia, type SkData } from '@shopify/react-native-skia';
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AccessibilityInfo, AppState, PixelRatio, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
 import Animated, {
   cancelAnimation, Easing, makeMutable, useAnimatedStyle, useDerivedValue, useFrameCallback, useReducedMotion,
@@ -12,7 +12,7 @@ import { ArtworkBackgroundFallback, type ArtworkBackgroundProps } from './artwor
 import { kawarpRenderSize, KAWARP_FRAME_MS, KAWARP_TEXTURE_SIZE, KAWARP_TRANSITION_MS } from './kawarp-shaders';
 import { prepareKawarpArtwork, type PreparedArtwork } from './kawarp-artwork-loader';
 
-type Scene = PreparedArtwork & { blend: SharedValue<number>; generation: number };
+type Scene = PreparedArtwork & { blend: SharedValue<number>; generation: number; uri: string; density: number };
 const SAMPLING = { filter: FilterMode.Linear, mipmap: MipmapMode.None } as const;
 const TRANSITION_EASE = Easing.bezier(0.45, 0, 0.55, 1);
 
@@ -23,7 +23,8 @@ export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing,
   const [foreground, setForeground] = useState(AppState.currentState === 'active');
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [scene, setScene] = useState<Scene | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failedUri, setFailedUri] = useState<string | null>(null);
+  const failed = failedUri !== null;
   const [preparing, setPreparing] = useState(false);
   const [transitioning, setTransitioning] = useState(true);
   const sceneRef = useRef<Scene | null>(null);
@@ -31,9 +32,13 @@ export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing,
   const time = useSharedValue(0);
   const elapsed = useSharedValue(0);
   const appearance = useSharedValue(1);
-  const visible = active && foreground && launchVisible;
+  // Prepare under the launch transition so the first visible frame can use warm artwork.
+  const canPrepare = active && foreground;
+  const visible = canPrepare && launchVisible;
   const density = PixelRatio.get();
   const layoutReady = size.width > 0 && size.height > 0;
+  const preparationRequest = useMemo(() => ({ canPrepare, density, layoutReady, uri }), [canPrepare, density, layoutReady, uri]);
+  const committedRequest = useRef<typeof preparationRequest | null>(null);
   const renderSize = useMemo(() => kawarpRenderSize(size.width, size.height, density), [density, size.height, size.width]);
   const preparationSize = useRef(renderSize);
   preparationSize.current = renderSize;
@@ -53,6 +58,11 @@ export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing,
   const canvasHeight = useDerivedValue(() => canvasSize.get().height > 0 ? Math.max(1, Math.floor(canvasSize.get().height / renderSize.scale)) : renderSize.height);
   const uniforms = useDerivedValue(() => ({ resolution: [canvasWidth.get(), canvasHeight.get()], time: time.get(), blend: 1 }));
 
+  useLayoutEffect(() => {
+    committedRequest.current = preparationRequest;
+    return () => { committedRequest.current = null; };
+  }, [preparationRequest]);
+
   useEffect(() => {
     const app = AppState.addEventListener('change', state => setForeground(state === 'active'));
     const motion = AccessibilityInfo.addEventListener('reduceMotionChanged', setReducedMotion);
@@ -60,24 +70,37 @@ export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing,
   }, []);
 
   useEffect(() => {
-    if (!uri || !layoutReady) return;
+    if (committedRequest.current !== preparationRequest) return;
+    const { canPrepare, density, layoutReady, uri } = preparationRequest;
+    const current = sceneRef.current;
+    const alreadyPrepared = current?.uri === uri && current.density === density;
+    if (!canPrepare || !uri || !layoutReady || alreadyPrepared) {
+      setPreparing(false);
+      if (canPrepare && (!uri || alreadyPrepared)) setFailedUri(null);
+      return;
+    }
     let cancelled = false;
+    const isCurrent = () => !cancelled && committedRequest.current === preparationRequest;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15_000);
-    setFailed(false);
+    setFailedUri(null);
     async function load() {
       try {
         let data = encoded.current?.uri === uri ? encoded.current.data : null;
         if (!data) {
           const response = uri.startsWith('data:') ? null : await fetch(uri, { signal: controller.signal });
+          if (!isCurrent()) return;
           if (response && !response.ok) throw new Error('Cannot fetch artwork background');
-          data = uri.startsWith('data:')
-            ? Skia.Data.fromBase64(uri.slice(uri.indexOf(',') + 1))
-            : Skia.Data.fromBytes(new Uint8Array(await response!.arrayBuffer()));
-          if (cancelled) return;
+          if (response) {
+            const bytes = await response.arrayBuffer();
+            if (!isCurrent()) return;
+            data = Skia.Data.fromBytes(new Uint8Array(bytes));
+          } else {
+            data = Skia.Data.fromBase64(uri.slice(uri.indexOf(',') + 1));
+          }
           encoded.current = { uri, data };
         }
-        if (cancelled) return;
+        if (!isCurrent()) return;
         setPreparing(true);
         const old = sceneRef.current;
         if (old) cancelAnimation(old.blend);
@@ -86,21 +109,21 @@ export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing,
         const prepared = await prepareKawarpArtwork(data, old && {
           texture: old.texture, frame: old.frame, previousFrame: old.previousFrame, effects: old.effects,
         }, progress, time.get(), frameSize.width, frameSize.height, density);
-        if (cancelled) return;
-        const next = { ...prepared, blend: makeMutable(0), generation: (old?.generation ?? 0) + 1 };
+        if (!isCurrent()) return;
+        const next = { ...prepared, blend: makeMutable(0), generation: (old?.generation ?? 0) + 1, uri, density };
         sceneRef.current = next;
         setTransitioning(true);
         setScene(next);
       } catch {
-        if (!cancelled) setFailed(true);
+        if (isCurrent()) setFailedUri(uri);
       } finally {
         clearTimeout(timeout);
-        if (!cancelled) setPreparing(false);
+        if (isCurrent()) setPreparing(false);
       }
     }
     void load();
     return () => { cancelled = true; controller.abort(); clearTimeout(timeout); };
-  }, [density, layoutReady, time, uri]);
+  }, [preparationRequest, time]);
 
   const finishFade = useCallback((generation: number) => {
     if (sceneRef.current?.generation === generation) setTransitioning(false);
@@ -141,7 +164,7 @@ export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing,
     setSize(old => old.width === width && old.height === height ? old : { width, height });
   }, []);
 
-  if (failed && !scene) return <ArtworkBackgroundFallback uri={uri} playing={playing} active={active} />;
+  if (failedUri && !scene) return <ArtworkBackgroundFallback uri={failedUri} playing={playing} active={active} />;
   return <View pointerEvents="none" aria-hidden onLayout={onLayout} style={styles.root}>
     <PromotionalBackdrop />
     <Animated.View style={[StyleSheet.absoluteFill, appearanceStyle]}>

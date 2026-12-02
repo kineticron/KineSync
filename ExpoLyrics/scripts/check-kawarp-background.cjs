@@ -211,12 +211,19 @@ checkInstalledMeasurementLifecycle();
 
 async function checkLifecycle() {
   let cursor = 0, dirty = false, tree, props = { uri: 'https://art/first', playing: true, active: false };
-  const slots = [], pending = [], requests = new Map(), jobs = [], listeners = new Map(), frames = [];
-  const transitions = [], blends = [], disposed = [];
+  const slots = [], pending = [], layout = [], requests = new Map(), jobs = [], listeners = new Map(), frames = [];
+  const transitions = [], blends = [], disposed = [], encoded = [];
   const memo = (fn, deps) => {
     const index = cursor++, old = slots[index];
     if (!old || !deps || deps.some((value, i) => !Object.is(old.deps?.[i], value))) slots[index] = { value: fn(), deps };
     return slots[index].value;
+  };
+  const effect = queue => (fn, deps) => {
+    const index = cursor++, old = slots[index];
+    if (!old || deps.some((value, i) => !Object.is(old.deps[i], value))) {
+      slots[index] = { deps, cleanup: old?.cleanup };
+      queue.push(() => { slots[index].cleanup?.(); slots[index].cleanup = fn(); });
+    }
   };
   const React = {
     memo: fn => fn, useMemo: memo, useCallback: (fn, deps) => memo(() => fn, deps),
@@ -226,13 +233,7 @@ async function checkLifecycle() {
       return [state.value, value => { const next = typeof value === 'function' ? value(state.value) : value;
         if (next !== state.value) { state.value = next; dirty = true; } }];
     },
-    useEffect: (fn, deps) => {
-      const index = cursor++, old = slots[index];
-      if (!old || deps.some((value, i) => !Object.is(old.deps[i], value))) {
-        slots[index] = { deps, cleanup: old?.cleanup };
-        pending.push(() => { slots[index].cleanup?.(); slots[index].cleanup = fn(); });
-      }
-    },
+    useEffect: effect(pending), useLayoutEffect: effect(layout),
   };
   const shared = value => ({ value, get() { return this.value; }, set(next) {
     if (next && typeof next === 'object' && 'target' in next) {
@@ -263,19 +264,28 @@ async function checkLifecycle() {
     'react-native-reanimated': Reanimated,
     'react-native-worklets': { scheduleOnRN: (fn, ...args) => fn(...args) },
     '@shopify/react-native-skia': { Canvas: 'Canvas', Image: 'Image', Fill: 'Fill', ImageShader: 'ImageShader', Shader: 'Shader',
-      FilterMode: {}, MipmapMode: {}, Skia: { Data: { fromBytes: bytes => image(['first', 'latest', 'stale'][bytes[0]]) },
+      FilterMode: {}, MipmapMode: {}, Skia: { Data: { fromBytes: bytes => {
+        const data = image(['first', 'latest', 'stale'][bytes[0]]);
+        encoded.push(data);
+        return data;
+      } },
         Image: { MakeImageFromEncoded() { throw new Error('Decode must not run on RN'); } } } },
     './kawarp-artwork-loader': { prepareKawarpArtwork: (...args) => new Promise((resolve, reject) => jobs.push({ args, resolve, reject })) },
     './artwork-background-fallback': { ArtworkBackgroundFallback: 'Fallback' },
     '@/components/ui/launch-visibility': {}, '@/components/ui/promotional-backdrop': { PromotionalBackdrop: 'Promotional' },
   }, process.env.BACKGROUND_SOURCE_REV ? execFileSync('git', ['show', `${process.env.BACKGROUND_SOURCE_REV}:ExpoLyrics/components/lyrics/artwork-background.tsx`], { cwd: root, encoding: 'utf8' }) : undefined, { AbortController, setTimeout, clearTimeout,
     fetch: (uri, { signal }) => new Promise((resolve, reject) => requests.set(uri, { resolve, reject, signal })) }).ArtworkBackground;
-  const render = updates => {
+  const render = (updates, { deferPassive = false } = {}) => {
     props = { ...props, ...updates };
     let count = 0;
-    do { assert.ok(count++ < 12); dirty = false; cursor = 0; tree = component(props); pending.splice(0).forEach(fn => fn()); } while (dirty);
+    do {
+      assert.ok(count++ < 12); dirty = false; cursor = 0; tree = component(props);
+      layout.splice(0).forEach(fn => fn());
+      if (!deferPassive) pending.splice(0).forEach(fn => fn());
+    } while (dirty);
   };
-  const settle = async () => { await new Promise(setImmediate); render(); };
+  const flush = () => new Promise(setImmediate);
+  const settle = async () => { await flush(); render(); };
   const nodes = (node, type) => !node ? [] : Array.isArray(node) ? node.flatMap(child => nodes(child, type))
     : [...(node.type === type ? [node] : []), ...nodes(node.props?.children, type)];
   const resolveArtwork = (uri, id) => requests.get(uri).resolve({ ok: true, arrayBuffer: async () => Uint8Array.of(id).buffer });
@@ -417,6 +427,50 @@ async function checkLifecycle() {
   assert.equal(requests.size, requestsBeforeResize);
   assert.equal(jobs.length, jobsBeforeResize, 'Rotation reuses the prepared texture and effects');
   assert.equal(blends.length, blendsBeforeResize, 'Rotation never publishes a replacement scene');
+
+  const fetchUri = 'https://art/pending-body';
+  render({ uri: fetchUri });
+  const pendingFetch = requests.get(fetchUri);
+  let resolveBody;
+  pendingFetch.resolve({ ok: true, arrayBuffer: () => new Promise(resolve => { resolveBody = resolve; }) });
+  await flush();
+  assert.equal(typeof resolveBody, 'function');
+  const encodedBeforeHide = encoded.length;
+  render({ active: false }, { deferPassive: true });
+  assert.equal(pendingFetch.signal.aborted, false, 'the old passive cleanup has deliberately not run');
+  resolveBody(Uint8Array.of(2).buffer); await flush();
+  assert.equal(encoded.length, encodedBeforeHide, 'body resolving after hide cannot populate the cache');
+  assert.equal(jobs.length, jobsBeforeResize, 'body resolving after hide cannot dispatch a worker');
+  render();
+  assert.equal(pendingFetch.signal.aborted, true);
+  const requestsBeforeHiddenChurn = requests.size;
+  render({ uri: 'https://art/hidden-first' });
+  render({ uri: 'https://art/hidden-latest' });
+  assert.equal(requests.size, requestsBeforeHiddenChurn, 'hidden URI churn starts no fetch');
+  assert.equal(nodes(tree, 'ImageShader')[0].props.image, textureBeforeResize);
+
+  render({ active: true });
+  assert.ok(requests.has(props.uri) && !requests.has('https://art/hidden-first'));
+  resolveArtwork(props.uri, 2); await settle();
+  const parkedJob = jobs.at(-1);
+  render({ active: false }, { deferPassive: true });
+  resolveJob(parkedJob); await flush();
+  assert.equal(blends.length, blendsBeforeResize, 'worker result after hide commit cannot publish');
+  render();
+  assert.equal(nodes(tree, 'ImageShader')[0].props.image, textureBeforeResize);
+
+  render({ active: true }); await settle();
+  const supersededJob = jobs.at(-1);
+  assert.notEqual(supersededJob, parkedJob);
+  render({ uri: 'https://art/newest' }, { deferPassive: true });
+  resolveJob(supersededJob); await flush();
+  assert.equal(blends.length, blendsBeforeResize, 'worker result after URI commit cannot publish');
+  const requestsBeforeWarmReuse = requests.size, jobsBeforeWarmReuse = jobs.length;
+  render();
+  assert.equal(requests.size, requestsBeforeWarmReuse);
+  assert.equal(jobs.length, jobsBeforeWarmReuse, 'revealing the prepared URI reuses its scene');
+  assert.equal(nodes(tree, 'ImageShader')[0].props.image, textureBeforeResize);
+
   render({ uri: 'https://art/broken' }); requests.get(props.uri).reject(new Error('offline')); await settle();
   assert.equal(frames[0].active, false);
   assert.ok(transitions.some(t => t.to === 0));
