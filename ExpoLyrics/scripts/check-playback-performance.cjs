@@ -279,7 +279,7 @@ assert.ok(generated.includes('super.onWindowFocusChanged(hasFocus)'));
 assert.ok(generated.includes('attributes.preferredRefreshRate = 0f'));
 
 // Exercise the actual Zustand packet handler with deterministic wall/monotonic
-// clocks. Only platform/persistence services and the interval scheduler are stubbed.
+// clocks. Only platform/persistence services and the timeout scheduler are stubbed.
 const packetTime = { wall: 100000, mono: 1000 };
 const storeFilename = path.join(root, 'store/playback-store.ts');
 const storeCode = babel.transformSync(fs.readFileSync(storeFilename, 'utf8'), {
@@ -287,9 +287,7 @@ const storeCode = babel.transformSync(fs.readFileSync(storeFilename, 'utf8'), {
   caller: { name: 'metro', platform: 'ios', supportsStaticESM: false }, envName: 'production',
 }).code;
 const storeModule = { exports: {} };
-let scheduledClockIntervals = 0;
-let lastClockIntervalMs = 0;
-let lastClockTick;
+let scheduledClock;
 const storeRequire = (name) => {
   if (name === 'react-native') return { AppState: { currentState: 'active' }, Platform: { OS: 'web' } };
   if (name === '@/lib/lyrics-enrich') return { enrichLyrics: (lines) => lines };
@@ -297,14 +295,12 @@ const storeRequire = (name) => {
   if (name.startsWith('@/lib/')) return load(name.replace('@/', '') + '.ts');
   return require(name);
 };
-vm.runInThisContext(`(function(require,module,exports,Date,performance,setInterval,clearInterval,__DEV__){${storeCode}\n})`)(
+vm.runInThisContext(`(function(require,module,exports,Date,performance,setTimeout,clearTimeout,__DEV__){${storeCode}\n})`)(
   storeRequire, storeModule, storeModule.exports, { now: () => packetTime.wall },
-  { now: () => packetTime.mono }, (callback, intervalMs) => {
-    lastClockTick = callback;
-    scheduledClockIntervals++;
-    lastClockIntervalMs = intervalMs;
-    return 1;
-  }, () => {}, false,
+  { now: () => packetTime.mono }, (callback, delay) => {
+    scheduledClock = { callback, delay };
+    return scheduledClock;
+  }, handle => { if (scheduledClock === handle) scheduledClock = undefined; }, false,
 );
 const actualStore = storeModule.exports.usePlaybackStore;
 const ingest = (patch = {}) => actualStore.getState().ingestPacket({
@@ -333,25 +329,39 @@ assert.equal(ingest({ trackId: 'song-b', positionMs: 60040 }).trackChanged, true
 assert.equal(actualStore.getState().anchorPositionMs, 60040, 'new tracks bypass the old clock deadband');
 storeModule.exports.stopPlaybackClock();
 storeModule.exports.startPlaybackClock();
-assert.equal(lastClockIntervalMs, 1000, 'diagnostic snapshots do not drive visible frame-rate clocks');
+assert.equal(scheduledClock, undefined, 'A track past the previous cutoff needs no timer');
 storeModule.exports.stopPlaybackClock();
-ingest({ positionMs: 180000 });
-const intervalsAtEnd = scheduledClockIntervals;
-storeModule.exports.startPlaybackClock();
-assert.equal(scheduledClockIntervals, intervalsAtEnd, 'starting an ended track does not leave an idle interval');
-storeModule.exports.stopPlaybackClock();
+const startedAt = packetTime.mono;
 actualStore.setState({ isPlaying: true, anchorPositionMs: 0, playbackPosition: 0,
-  anchorMonotonicMs: packetTime.mono, currentTrack: { id: 'long-song', durationMs: 720000 } });
+  anchorMonotonicMs: startedAt, currentTrack: { id: 'long-song', durationMs: 720000 } });
 let clockNotifications = 0;
 const unsubscribeClock = actualStore.subscribe(() => clockNotifications++);
 storeModule.exports.startPlaybackClock();
-for (let i = 0; i < 600; i++) {
-  packetTime.mono += lastClockIntervalMs;
-  lastClockTick();
-}
-assert.equal(clockNotifications, 600, 'ten virtual minutes produce 600 diagnostic store updates instead of 6000');
-assert.equal(actualStore.getState().playbackPosition, 600000, 'lower notification cadence preserves projected time');
+assert.equal(scheduledClock.delay, 3001);
+storeModule.exports.stopPlaybackClock();
+assert.equal(scheduledClock, undefined, 'Background clears the threshold timer');
+storeModule.exports.startPlaybackClock();
+packetTime.mono = startedAt + 3000;
+assert.equal(storeModule.exports.getLivePlaybackPosition(), 3000);
+assert.equal(clockNotifications, 0);
+packetTime.mono = startedAt + 3001;
+assert.equal(storeModule.exports.getLivePlaybackPosition(), 3001, 'Actions project even before the scheduled update');
+scheduledClock.callback();
+assert.equal(actualStore.getState().playbackPosition, 3001);
+assert.equal(scheduledClock, undefined, 'Cutoff publication does not schedule recurring work');
+packetTime.mono = startedAt + 600000;
+assert.equal(clockNotifications, 1, 'Ten virtual minutes have one cutoff notification and zero diagnostic ticks');
+assert.equal(storeModule.exports.getLivePlaybackPosition(), 600000, 'Fresh time remains available on demand');
 unsubscribeClock();
 storeModule.exports.stopPlaybackClock();
-console.log('Measured virtual-time budget: 600 diagnostic timer callbacks/store updates per 10 minutes (legacy 100ms cadence: 6000).');
+assert.equal(ingest({ trackId: 'long-song', durationMs: 720000, positionMs: 1000 }).seekDetected, true);
+storeModule.exports.startPlaybackClock();
+assert.equal(scheduledClock.delay, 2001, 'Backward seek rearms the cutoff');
+storeModule.exports.stopPlaybackClock();
+packetTime.mono += 2001;
+storeModule.exports.startPlaybackClock();
+assert.equal(actualStore.getState().playbackPosition, 3001, 'Foreground reconciliation publishes a crossed cutoff immediately');
+assert.equal(scheduledClock, undefined);
+storeModule.exports.stopPlaybackClock();
+console.log('Measured virtual-time budget: one previous-track cutoff publication and zero diagnostic clock updates per ten minutes.');
 console.log('Playback performance checks passed: anchor-only clock, focus/background cleanup, immediate scrub feedback, exact release seek, cancellation, transform fill, Android prebuild, and real packet jitter/seek/track changes.');

@@ -23,11 +23,7 @@ import type {
 } from '@/types/bridge';
 
 const SEEK_RESET_THRESHOLD_MS = 1800;
-// Visible timelines run on the UI thread and lyrics project their own anchors.
-// This snapshot is for diagnostics/imperative reads; avoid notifying every
-// store selector ten times per second for a value no view renders.
-const PLAYBACK_CLOCK_INTERVAL_MS = 1000;
-const PLAYBACK_POSITION_UPDATE_EPSILON_MS = 32;
+const PREVIOUS_RESTART_THRESHOLD_MS = 3000;
 const DEFAULT_HANDSHAKE_KEY = '';
 const PLAYBACK_PACKET_METADATA_EPSILON_MS = 32;
 
@@ -136,6 +132,8 @@ type PlaybackState = {
   anchorPositionMs: number;
   anchorTimestampMs: number;
   anchorMonotonicMs: number;
+  // Latest packet position or previous-track cutoff notification. Use the
+  // anchor for live presentation and imperative position reads.
   playbackPosition: number;
   isPlaying: boolean;
   driftOffset: number;
@@ -191,53 +189,34 @@ function persistTranslationSettings(showTranslatedText: boolean, translationLang
   translationSettingsChanged = true;
   void AsyncStorage.setItem('kinesync_translation_settings', JSON.stringify({ showTranslatedText, translationLanguage })).catch(() => {});
 }
-let playbackClockTimer: ReturnType<typeof setInterval> | null = null;
+let playbackClockTimer: ReturnType<typeof setTimeout> | null = null;
 let playbackClockEnabled = AppState.currentState === 'active';
 
 function clearPlaybackClockHandle() {
-  if (playbackClockTimer) {
-    clearInterval(playbackClockTimer);
-  }
+  if (playbackClockTimer !== null) clearTimeout(playbackClockTimer);
   playbackClockTimer = null;
 }
 
-function tickPlaybackClock() {
-  if (!playbackClockEnabled) {
-    return;
-  }
-
-  const state = usePlaybackStore.getState();
-  if (!state.isPlaying) {
-    clearPlaybackClockHandle();
-    return;
-  }
-
-  const playbackPosition = computePlaybackPosition(state);
-  if (
-    Math.abs(playbackPosition - state.playbackPosition) >=
-    PLAYBACK_POSITION_UPDATE_EPSILON_MS
-  ) {
-    usePlaybackStore.setState({ playbackPosition });
-  }
-  const durationMs = state.currentTrack?.durationMs ?? 0;
-  if (durationMs > 0 && playbackPosition >= durationMs) {
-    clearPlaybackClockHandle();
-  }
-}
-
+// The player only subscribes to position crossing the previous-track cutoff.
+// Continuous display clocks and interaction handlers project the live anchor.
 function schedulePlaybackClockTick() {
-  if (!playbackClockEnabled || playbackClockTimer) {
-    return;
-  }
+  clearPlaybackClockHandle();
+  if (!playbackClockEnabled) return;
+
   const state = usePlaybackStore.getState();
-  if (!state.isPlaying) {
-    clearPlaybackClockHandle();
-    return;
+  const position = computePlaybackPosition(state);
+  const beyondThreshold = position > PREVIOUS_RESTART_THRESHOLD_MS;
+  if (beyondThreshold !== (state.playbackPosition > PREVIOUS_RESTART_THRESHOLD_MS)) {
+    usePlaybackStore.setState({ playbackPosition: position });
   }
-  tickPlaybackClock();
+
   const durationMs = state.currentTrack?.durationMs ?? 0;
-  if (durationMs > 0 && computePlaybackPosition(state) >= durationMs) return;
-  playbackClockTimer = setInterval(tickPlaybackClock, PLAYBACK_CLOCK_INTERVAL_MS);
+  if (!state.isPlaying || beyondThreshold ||
+      (durationMs > 0 && durationMs <= PREVIOUS_RESTART_THRESHOLD_MS)) return;
+  playbackClockTimer = setTimeout(
+    schedulePlaybackClockTick,
+    Math.floor(PREVIOUS_RESTART_THRESHOLD_MS - position) + 1,
+  );
 }
 
 function computePlaybackPosition(state: PlaybackState) {
@@ -505,11 +484,11 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
   },
 }));
 
+export function getLivePlaybackPosition() {
+  return computePlaybackPosition(usePlaybackStore.getState());
+}
+
 export function startPlaybackClock() {
-  if (playbackClockEnabled) {
-    schedulePlaybackClockTick();
-    return;
-  }
   playbackClockEnabled = true;
   schedulePlaybackClockTick();
 }

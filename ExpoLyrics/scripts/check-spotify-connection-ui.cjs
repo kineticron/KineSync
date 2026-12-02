@@ -68,9 +68,10 @@ const session = { signedIn: true, loggedOut: false };
 const platform = { OS: 'ios' };
 const appState = { currentState: 'active', addEventListener() {} };
 const store = getState => ({ getState, subscribe() {} });
+let livePosition = 2999;
 const commandMocks = {
   'react-native': { AppState: appState, Platform: platform },
-  '@/store/playback-store': { usePlaybackStore: store(() => playback) },
+  '@/store/playback-store': { usePlaybackStore: store(() => playback), getLivePlaybackPosition: () => livePosition },
   '@/store/player-tour-store': { usePlayerTourStore: store(() => tour) },
   '@/store/spotify-session-store': { useSpotifySessionStore: store(() => session) },
   './playback-command-queue': queueExports,

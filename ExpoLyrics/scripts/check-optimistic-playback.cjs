@@ -425,7 +425,9 @@ function bridgeHarness() {
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, performance: { now: clock.now },
     WebSocket: Socket,
   };
-  const playbackStore = { usePlaybackStore: playback, startPlaybackClock() {}, stopPlaybackClock() {} };
+  const playbackStore = { usePlaybackStore: playback,
+    getLivePlaybackPosition: () => playback.getState().playbackPosition,
+    startPlaybackClock() {}, stopPlaybackClock() {} };
   const appState = {
     currentState: 'active',
     addEventListener(_type, listener) { this.listener = listener; },
