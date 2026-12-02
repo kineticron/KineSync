@@ -14,7 +14,7 @@ ARG TARGETARCH
 ARG VCS_REF=unknown
 ARG SPOTIFY_VERSION=1.2.95.453.g0eeebbed
 ARG XPRA_VERSION=6.5.3-r0-1
-ARG SPICETIFY_VERSION=2.44.0
+ARG SPICETIFY_VERSION=2.46.7
 ARG ADBLOCKIFY_COMMIT=64cb2b8c235b13cf943e4c265c19199f69e5d170
 ARG SPICETIFY_MARKETPLACE_VERSION=1.0.9
 ARG SPICETIFY_MARKETPLACE_COMMIT=332cdeb2c82285be333fc6b203955fd38a912886
@@ -34,10 +34,10 @@ LABEL org.opencontainers.image.title="KineSync Desktop Bridge" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 
 ADD --checksum=sha256:256e2eb1ec96fbc0c51afab247298e4e6eabfabbafafd4617584f44cca2fb31f \
-    https://repository.spotify.com/pool/non-free/s/spotify-client/spotify-client_${SPOTIFY_VERSION}_amd64.deb \
+    https://repo.linuxliteos.com/linuxlite/pool/main/s/spotify-client/spotify-client_${SPOTIFY_VERSION}_amd64.deb \
     /tmp/spotify-client.deb
 
-ADD --checksum=sha256:115045610a609a2084af389e65aa4f60351a4b8ef1497ce98bdbdf379544ef9b \
+ADD --checksum=sha256:be73b8c82c445f0d5425ef6044d5d46330fb7a3413d81031225c71bba55bb3e2 \
     https://github.com/spicetify/cli/releases/download/v${SPICETIFY_VERSION}/spicetify-${SPICETIFY_VERSION}-linux-amd64.tar.gz \
     /tmp/spicetify.tar.gz
 
