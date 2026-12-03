@@ -6,7 +6,10 @@ RUN --mount=type=secret,id=build_ca \
     if [ -f /run/secrets/build_ca ]; then \
       export NODE_EXTRA_CA_CERTS=/run/secrets/build_ca; \
     fi && \
-    npm ci && npm cache clean --force
+    npm ci && \
+    ./node_modules/.bin/install-electron && \
+    test -x node_modules/electron/dist/electron && \
+    npm cache clean --force
 
 FROM ubuntu:24.04@sha256:1e0a86e57d247923571b75e0aaf48a1449cf8c543d51fb3e07a4a7d7bfa79316
 
