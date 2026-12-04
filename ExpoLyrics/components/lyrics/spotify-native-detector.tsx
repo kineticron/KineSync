@@ -213,9 +213,11 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       sessionRequest.current = request;
       const { signal } = controller;
       const ownsRequest = () => !signal.aborted && sessionRequest.current === request &&
-        canIngest() && useSpotifySessionStore.getState().loginVersion === auth.loginVersion;
+        mounted.current && !useSpotifySessionStore.getState().loggedOut &&
+        useSpotifySessionStore.getState().loginVersion === auth.loginVersion;
       logSession('acquire', detector.health.appActivity, request);
       void (async () => {
+        let routeFailure: string | undefined;
         try {
           const routes = resolveSpotifyRoutes(signal);
           // The token verdict can finish the acquisition before route discovery.
@@ -238,8 +240,12 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
             endpoints = await routes;
           } catch (error) {
             if (!ownsRequest()) return;
+            if (!(error instanceof SpotifyRouteTransportError)) throw error;
+            routeFailure = `${error.stage}-${error.reason}`;
             const previous = observedRoutes.current;
-            if (!(error instanceof SpotifyRouteTransportError) || !previous || previous.used) throw error;
+            const health = detector.health;
+            if (!previous || previous.used || !canIngest() || AppState.currentState !== 'active' ||
+                health.appActivity !== 'active' || health.reachability === 'offline') throw error;
             const age = Date.now() - previous.verifiedAt;
             if (age < 0 || age >= ROUTE_FALLBACK_MAX_AGE_MS || previous.loginVersion !== auth.loginVersion ||
                 previous.identity !== spotifyRouteIdentity(bearer.token)) {
@@ -263,9 +269,7 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
           if (!ownsRequest()) return;
           request.settled = true;
           const rateLimit = error instanceof SpotifySessionRateLimit;
-          const outcome = rateLimit ? 'rate-limit' : error instanceof SpotifyRouteTransportError
-            ? `${error.stage}-${error.reason}` : 'request-failed';
-          logSession('fail', detector.health.appActivity, request, outcome);
+          logSession('fail', detector.health.appActivity, request, rateLimit ? 'rate-limit' : routeFailure ?? 'request-failed');
           detector.failHttpSession(id, rateLimit ? error.response : undefined);
         }
       })();
