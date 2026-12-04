@@ -212,16 +212,26 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       const request: SessionRequest = { id, controller, stage: 'bearer', settled: false };
       sessionRequest.current = request;
       const { signal } = controller;
-      const ownsRequest = () => !signal.aborted && sessionRequest.current === request &&
+      const ownsRequest = () => !request.settled && !signal.aborted && sessionRequest.current === request &&
         mounted.current && !useSpotifySessionStore.getState().loggedOut &&
         useSpotifySessionStore.getState().loginVersion === auth.loginVersion;
+      const failRequest = (error: unknown, outcome = 'request-failed') => {
+        if (!ownsRequest()) return;
+        request.settled = true;
+        const rateLimit = error instanceof SpotifySessionRateLimit;
+        logSession('fail', detector.health.appActivity, request, rateLimit ? 'rate-limit' : outcome);
+        detector.failHttpSession(id, rateLimit ? error.response : undefined);
+      };
       logSession('acquire', detector.health.appActivity, request);
       void (async () => {
         let routeFailure: string | undefined;
         try {
           const routes = resolveSpotifyRoutes(signal);
-          // The token verdict can finish the acquisition before route discovery.
-          void routes.catch(() => {});
+          // Apply an owned cooldown even while bearer acquisition is pending.
+          // Other route failures still wait for the bearer verdict below.
+          void routes.catch(error => {
+            if (error instanceof SpotifySessionRateLimit) failRequest(error);
+          });
           const bearer = await fetchSpotifyBearer(signal, bearerRejected.current || bypassCachedBearer === true);
           if (!ownsRequest()) return;
           if (!bearer) {
@@ -266,11 +276,7 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
           try { detector.completeHttpSession(id, { ...bearer, ...endpoints }); }
           finally { offeredRoutes.current = null; }
         } catch (error) {
-          if (!ownsRequest()) return;
-          request.settled = true;
-          const rateLimit = error instanceof SpotifySessionRateLimit;
-          logSession('fail', detector.health.appActivity, request, rateLimit ? 'rate-limit' : routeFailure ?? 'request-failed');
-          detector.failHttpSession(id, rateLimit ? error.response : undefined);
+          failRequest(error, routeFailure);
         }
       })();
     },
