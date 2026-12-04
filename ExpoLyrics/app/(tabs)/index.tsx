@@ -592,12 +592,15 @@ export default function HomeScreen() {
   const controlsOpacity = useSharedValue(1);
   const controlsStageProgress = useSharedValue(1);
   const controlsTarget = useSharedValue(1);
+  const controlsIntent = useRef({ shown: true, generation: 0 });
+  const dockHideGeneration = useSharedValue(0);
   const reducedMotion = useReducedMotion();
   const [liveReducedMotion, setLiveReducedMotion] = useState(reducedMotion);
   const [controlsInteractive, setControlsInteractive] = useState(true);
   const [dockClockParked, setDockClockParkedState] = useState(false);
   const dockClockParkedRef = useRef(false);
   const dockRevealPending = useRef(false);
+  const [dockRevealGeneration, setDockRevealGeneration] = useState(0);
   const setDockClockParked = useCallback((parked: boolean) => {
     dockClockParkedRef.current = parked;
     setDockClockParkedState(parked);
@@ -629,12 +632,17 @@ export default function HomeScreen() {
     () => fullscreenAlbumProgress.value >= FULLSCREEN_LYRICS_HIDE_PROGRESS,
     (covered, previous) => { if (covered && !previous) runOnJS(parkAlbumLyricsIfCovered)(); },
   );
-  const parkDockClockIfClipped = useCallback(() => {
-    if (controlsTarget.get() === 0 && controlsOpacity.get() === 0) setDockClockParked(true);
-  }, [controlsOpacity, controlsTarget, setDockClockParked]);
+  const parkDockClockIfClipped = useCallback((generation: number) => {
+    const intent = controlsIntent.current;
+    if (!intent.shown && intent.generation === generation && controlsOpacity.get() === 0) {
+      setDockClockParked(true);
+    }
+  }, [controlsOpacity, setDockClockParked]);
   useAnimatedReaction(
-    () => controlsOpacity.value === 0,
-    (clipped, previous) => { if (clipped && !previous) runOnJS(parkDockClockIfClipped)(); },
+    () => controlsOpacity.value === 0 ? dockHideGeneration.value : null,
+    (generation, previous) => {
+      if (generation !== null && generation !== previous) runOnJS(parkDockClockIfClipped)(generation);
+    },
   );
   const albumArtworkMorphingRef = useRef(albumArtworkMorphing);
   const trackArtworkUrl = currentTrack?.artworkUrl ?? "";
@@ -884,6 +892,8 @@ export default function HomeScreen() {
     setControlsInteractive(shown);
     if (shown && (dockClockParkedRef.current || dockRevealPending.current)) {
       dockRevealPending.current = true;
+      // A park and wake can batch to the same clock state in React.
+      setDockRevealGeneration(controlsIntent.current.generation);
       setDockClockParked(false);
       setControlsVisible(true);
       return;
@@ -915,23 +925,26 @@ export default function HomeScreen() {
     setControlsVisible(shown);
   }, [controlsOpacity, controlsStageProgress, liveReducedMotion, setDockClockParked]);
   useLayoutEffect(() => {
-    if (!dockRevealPending.current || dockClockParked || controlsTarget.get() !== 1) return;
+    const intent = controlsIntent.current;
+    if (!dockRevealPending.current || dockClockParked || !intent.shown ||
+        intent.generation !== dockRevealGeneration) return;
     // The child timeline commits its wake anchor before exposing the dock.
     dockRevealPending.current = false;
     animateControls(true);
-  }, [animateControls, controlsTarget, dockClockParked]);
-  const hideControls = useCallback(() => {
-    controlsTarget.set(0);
-    animateControls(false);
-  }, [animateControls, controlsTarget]);
-  const showControls = useCallback(() => {
-    const alreadyShown = controlsTarget.get() === 1;
-    controlsTarget.set(1);
-    if (!alreadyShown) animateControls(true);
-  }, [animateControls, controlsTarget]);
+  }, [animateControls, dockClockParked, dockRevealGeneration]);
+  const requestControls = useCallback((shown: boolean) => {
+    if (shown && controlsIntent.current.shown) return;
+    const generation = controlsIntent.current.generation + 1;
+    controlsIntent.current = { shown, generation };
+    if (!shown) dockHideGeneration.set(generation);
+    controlsTarget.set(shown ? 1 : 0);
+    animateControls(shown);
+  }, [animateControls, controlsTarget, dockHideGeneration]);
+  const hideControls = useCallback(() => requestControls(false), [requestControls]);
+  const showControls = useCallback(() => requestControls(true), [requestControls]);
   useEffect(() => {
-    animateControls(controlsTarget.get() > 0);
-  }, [animateControls, controlsTarget]);
+    animateControls(controlsIntent.current.shown);
+  }, [animateControls]);
 
   useEffect(() => () => {
     controlsTouchActive.current = false;
@@ -993,9 +1006,9 @@ export default function HomeScreen() {
       scheduleControlsHideRef.current();
       return;
     }
-    if (controlsTarget.get() === 0) showControlsRef.current();
+    showControlsRef.current();
     scheduleControlsHideRef.current();
-  }, [controlsTarget, tourAutoHideDemo]);
+  }, [tourAutoHideDemo]);
 
   // Interaction ownership survives timer-policy and callback identity changes.
   // Only entering a different presentation invalidates its current gesture.
