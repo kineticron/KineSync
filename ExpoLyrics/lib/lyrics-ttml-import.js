@@ -4,6 +4,7 @@ const { segmentTimedLine } = require("../../DesktopBridge/src/lyricsLineSegmenta
 
 const { decodeText: decodeXmlEntities, extractTtmlTranslations, extractTimedBackgroundGroups,
   unwrapTtmlBackgroundText, resolveTtmlTranslationLanes, markLiteralBackgroundParentheses,
+  wholeParentheticalGroups, extractWholeParentheticalBackground, attachWholeBackgroundLines,
   selectTtmlTranslationTracks } = require("../../DesktopBridge/src/lyricsTtmlTranslations");
 
 const ITUNES_NS = "http://itunes.apple.com/lyric-ttml-extensions";
@@ -140,12 +141,12 @@ function getLyricTimingExtents(lyrics) {
   return { maxEnd };
 }
 
-function lyricsTimestampsLookLikeUnscaledSeconds(lyrics) {
+function lyricsTimestampsLookLikeUnscaledSeconds(lyrics, sourceTimingEnd) {
   const lineCount = Array.isArray(lyrics) ? lyrics.length : 0;
   if (lineCount < 4) {
     return false;
   }
-  const { maxEnd } = getLyricTimingExtents(lyrics);
+  const maxEnd = Math.max(getLyricTimingExtents(lyrics).maxEnd, sourceTimingEnd);
   if (maxEnd <= 0) {
     return false;
   }
@@ -194,11 +195,11 @@ function scaleLyricsTimestamps(lyrics, multiplier) {
   return lyrics;
 }
 
-function normalizeImportedLyricsTimestamps(lyrics) {
+function normalizeImportedLyricsTimestamps(lyrics, sourceTimingEnd = 0) {
   if (!Array.isArray(lyrics) || !lyrics.length) {
     return lyrics;
   }
-  if (lyricsTimestampsLookLikeUnscaledSeconds(lyrics)) {
+  if (lyricsTimestampsLookLikeUnscaledSeconds(lyrics, sourceTimingEnd)) {
     scaleLyricsTimestamps(lyrics, 1_000);
   }
   for (const line of lyrics) {
@@ -586,11 +587,13 @@ function leadLyricContent(content, context) {
 
 function parseParagraphs(ttmlContent, useKaraokeTiming, inferTimingBoundaries, paragraphKeys, roles, resolveBackground) {
   const lyrics = [];
-  const backgroundGroupCounts = [];
-  const preservedTranslations = [];
+  const groupCounts = new Map();
+  const wholeLines = new Set();
+  const authoredBackgroundLines = new Set();
   const paraRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
   let match = paraRe.exec(ttmlContent);
   let documentEndMs = 0;
+  let wholeLineTimingEnd = 0;
 
   while (match) {
     const attributes = match[1];
@@ -607,11 +610,13 @@ function parseParagraphs(ttmlContent, useKaraokeTiming, inferTimingBoundaries, p
     const translatedText = parseTranslationText(inner, context);
     const backgroundTranslatedText = parseTranslationText(inner, context, "x-bg-translation") ||
       (resolveBackground && explicitBackgrounds.length ? parseNestedBackgroundTranslation(inner, context) : "");
-    const explicitBackgroundLine = resolveBackground && readRole(attributes, match.index, roles) === "x-bg";
+    const hasBackgroundRole = readRole(attributes, match.index, roles) === "x-bg";
+    const explicitBackgroundLine = resolveBackground && hasBackgroundRole;
     // Entity-encoded delimiters also require the literal-text timing path.
-    const mayHaveDelimiters = resolveBackground && !explicitBackgroundLine && /[()（）]|&#/.test(inner);
+    const mayHaveDelimiters = !hasBackgroundRole && /[()（）]|&#/.test(inner);
     const leadText = mayHaveDelimiters ? stripXmlTags(leadLyricContent(inner, context)) : undefined;
-    const keepParentheticalText = /[()（）]/.test(leadText ?? "");
+    const wholeLine = !explicitBackgrounds.length && wholeParentheticalGroups(leadText ?? "").length > 0;
+    const keepParentheticalText = wholeLine || (resolveBackground && /[()（）]/.test(leadText ?? ""));
     let syllables = [];
 
     if (useKaraokeTiming) {
@@ -650,32 +655,52 @@ function parseParagraphs(ttmlContent, useKaraokeTiming, inferTimingBoundaries, p
     if (readAttribute(attributes, "ttm:agent").trim() === "v2") {
       line.oppositeAligned = true;
     }
-    const inferred = keepParentheticalText && !explicitBackgrounds.length
+    const wholeBackground = wholeLine ? extractWholeParentheticalBackground(syllables) : null;
+    const inferred = !wholeBackground && resolveBackground && keepParentheticalText && !explicitBackgrounds.length
       ? extractTimedBackgroundGroups(syllables) : null;
-    const backgroundCount = inferred?.count || explicitBackgrounds.length;
-    if (inferred) {
+    const backgroundCount = wholeBackground?.count || inferred?.count || explicitBackgrounds.length;
+    if (wholeBackground) {
+      wholeLineTimingEnd = Math.max(wholeLineTimingEnd, getLyricTimingExtents([line]).maxEnd);
+      line.syllables = [];
+      line.backgroundSyllables = wholeBackground.syllables;
+    } else if (inferred) {
       line.syllables = inferred.lead;
       line.backgroundSyllables = inferred.background;
     } else if (explicitBackgrounds.length) {
       line.backgroundSyllables = explicitBackgrounds.flat();
     }
-    if (resolveBackground && backgroundCount) backgroundGroupCounts[lyrics.length] = backgroundCount;
     const split = resolveTtmlTranslationLanes(line, translatedText,
-      resolveBackground ? backgroundCount : 0, backgroundTranslatedText);
+      resolveBackground || wholeBackground ? backgroundCount : 0, backgroundTranslatedText);
     if (split.text) line.translatedText = split.text;
     if (split.backgroundText) line.backgroundTranslatedText = split.backgroundText;
-    if (resolveBackground && (split.text || split.backgroundText)) {
-      preservedTranslations.push({
-        index: lyrics.length,
-        ...(split.backgroundText ? { backgroundText: split.backgroundText } : {}),
-        ...(split.text ? { text: split.text } : {}),
-      });
-    }
-    lyrics.push(markLiteralBackgroundParentheses(line));
+    if ((resolveBackground || wholeBackground) && backgroundCount) groupCounts.set(line, backgroundCount);
+    if (wholeBackground) wholeLines.add(line);
+    if (hasBackgroundRole) authoredBackgroundLines.add(line);
+    lyrics.push(line);
     match = paraRe.exec(ttmlContent);
   }
 
-  return { lyrics, durationMs: documentEndMs, backgroundGroupCounts, preservedTranslations };
+  // Use the original paragraph count and timing extent before dropping wrapper atoms.
+  normalizeImportedLyricsTimestamps(lyrics, wholeLineTimingEnd);
+  const attached = attachWholeBackgroundLines(lyrics, wholeLines, authoredBackgroundLines);
+  const backgroundGroupCounts = [];
+  const preservedTranslations = [];
+  attached.lyrics.forEach((line, index) => {
+    if (groupCounts.has(line)) backgroundGroupCounts[index] = groupCounts.get(line);
+    if ((resolveBackground || wholeLines.size) && (line.translatedText || line.backgroundTranslatedText)) {
+      preservedTranslations.push({
+        index,
+        ...(line.translatedText ? { text: line.translatedText } : {}),
+        ...(line.backgroundTranslatedText ? { backgroundText: line.backgroundTranslatedText } : {}),
+      });
+    }
+  });
+  const attachedBackgroundTranslations = attached.attachments.flatMap(({ index, before, line }) =>
+    line.ttmlKey || line.backgroundTranslatedText
+      ? [{ index, before, key: line.ttmlKey, count: groupCounts.get(line), backgroundText: line.backgroundTranslatedText }]
+      : []);
+  return { lyrics: attached.lyrics.map(markLiteralBackgroundParentheses), durationMs: documentEndMs,
+    backgroundGroupCounts, preservedTranslations, attachedBackgroundTranslations };
 }
 
 function detectKaraokeTiming(ttmlContent) {
@@ -703,7 +728,6 @@ function parseTtmlToLyrics(ttmlContent, { translationLanguage = "English", resol
   const inferTimingBoundaries = !resolveBackground && !translations.explicitWordBoundaries;
   const parsed = parseParagraphs(timingContent, useKaraokeTiming, inferTimingBoundaries,
     translations.tracks.length ? translations.paragraphKeys : new Map(), translations.roles, resolveBackground);
-  normalizeImportedLyricsTimestamps(parsed.lyrics);
   return selectTtmlTranslationTracks({
     lyrics: parsed.lyrics,
     durationMs: getLyricTimingExtents(parsed.lyrics).maxEnd || parsed.durationMs,
@@ -711,10 +735,13 @@ function parseTtmlToLyrics(ttmlContent, { translationLanguage = "English", resol
     metadata: {
       ttml: {
         content,
+        timestampsInMilliseconds: true,
         ...(resolveBackground ? { parentheticalBackgroundResolved: true } : {}),
         ...(parsed.backgroundGroupCounts.length
           ? { backgroundGroupCounts: Array.from(parsed.backgroundGroupCounts, count => count || 0) } : {}),
         ...(parsed.preservedTranslations.length ? { preservedTranslations: parsed.preservedTranslations } : {}),
+        ...(parsed.attachedBackgroundTranslations.length
+          ? { attachedBackgroundTranslations: parsed.attachedBackgroundTranslations } : {}),
         ...(translations.tracks.length ? { translationTracks: translations.tracks } : {}),
       },
       ...extractTtmlCredits(content),
