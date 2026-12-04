@@ -11,6 +11,7 @@ import {
 const TOKEN_URL = 'https://open.spotify.com/api/token';
 export const SPOTIFY_COOKIE_CHECK_URL = 'https://open.spotify.com/api/server-time';
 const RENEWAL_MARGIN_MS = 60_000;
+const COOKIE_DEADLINE_MS = 5_000;
 
 // Versioned material from Spotify's mobile web-player bundle. A rejected version
 // is a protocol failure and must not be reported as an expired user login.
@@ -38,9 +39,27 @@ function spotifyCookieModule() {
   return requireOptionalNativeModule<SpotifyCookieModule>('KineSyncRustLyrics');
 }
 
-let cookie: Promise<string | null> | undefined;
+type CookieRead = { promise: Promise<string | null>; signal?: AbortSignal };
+let cookie: CookieRead | undefined;
 let cookieRevision = 0;
 let clearingCookie: Promise<void> | undefined;
+let nativeCookieClear: Promise<void> | undefined;
+
+function boundedCookieOperation<T>(work: Promise<T>, operation: 'read' | 'cleanup', signal?: AbortSignal) {
+  let timeout: ReturnType<typeof setTimeout>;
+  let abort: () => void;
+  return new Promise<T>((resolve, reject) => {
+    timeout = setTimeout(() => reject(new Error(`Spotify cookie ${operation} timed out.`)), COOKIE_DEADLINE_MS);
+    abort = () => reject(new Error(`Spotify cookie ${operation} interrupted.`));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    work.then(resolve, reject);
+  }).finally(() => {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+  });
+}
+
 export function invalidateSpotifyCredentials() {
   cookieRevision++;
   cookie = undefined;
@@ -50,31 +69,40 @@ export function invalidateSpotifyCredentials() {
 export function clearSpotifyCookie() {
   cookieRevision++;
   cookie = undefined;
-  clearingCookie = (async () => {
+  // A timed-out native clear can still complete. Share it with later cleanup
+  // attempts so login cannot race a second clear against the original one.
+  nativeCookieClear ??= (async () => {
     const native = spotifyCookieModule();
     if (!native?.clearSpotifyLoginCookie) throw new Error('Spotify logout requires an updated native app.');
     await native.clearSpotifyLoginCookie();
-  })();
+  })().finally(() => { nativeCookieClear = undefined; });
+  clearingCookie = boundedCookieOperation(nativeCookieClear, 'cleanup');
   return clearingCookie;
 }
 
-export function readSpotifyCookie(reload = false) {
-  if (reload) cookie = undefined;
-  if (cookie) return cookie;
-  const pending = (async () => {
-    await clearingCookie;
+export function readSpotifyCookie(reload = false, signal?: AbortSignal) {
+  if (reload || cookie?.signal?.aborted) cookie = undefined;
+  if (cookie) return cookie.promise;
+  const work = (clearingCookie ?? Promise.resolve()).then(() => {
+    if (cookie !== pending || signal?.aborted) throw new Error('Spotify cookie read interrupted.');
     const native = spotifyCookieModule();
     if (!native?.spotifyLoginCookie) throw new Error('Spotify login requires an updated native app.');
     return native.spotifyLoginCookie();
-  })().then(value => {
-    if (!value && cookie === pending) cookie = undefined;
-    return value;
-  }).catch(error => {
-    if (cookie === pending) cookie = undefined;
-    throw error;
   });
+  const pending: CookieRead = {
+    signal,
+    promise: boundedCookieOperation(work, 'read', signal).then(value => {
+      if (cookie !== pending || signal?.aborted) throw new Error('Spotify cookie read interrupted.');
+      if (value) pending.signal = undefined;
+      else cookie = undefined;
+      return value;
+    }).catch(error => {
+      if (cookie === pending) cookie = undefined;
+      throw error;
+    }),
+  };
   cookie = pending;
-  return pending;
+  return pending.promise;
 }
 
 export type SpotifyBearer = { token: string; expiresAt: number };
@@ -163,7 +191,7 @@ export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, in
   const cached = interactive ? null : await cachedSpotifyBearer();
   assertActive(signal, revision);
   if (!force && cached && cached.expiresAt > Date.now() + RENEWAL_MARGIN_MS) return { ...cached, fromCache: true };
-  const spDc = await readSpotifyCookie(force || interactive);
+  const spDc = await readSpotifyCookie(force || interactive, signal);
   assertActive(signal, revision);
   if (!spDc) return null;
   if (!/^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/.test(spDc)) {

@@ -44,7 +44,8 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
   const enrichmentRun = useRef(0);
   const metadataPending = useRef('');
   const metadataAttempts = useRef(new Map<string, number>());
-  const callbacks = useRef({ sample: (_s: Sample) => {}, status: (_s: string) => {}, sessionNeeded: (_id: number) => {}, sessionFinished: (_id: number) => {} });
+  const callbacks = useRef({ sample: (_s: Sample) => {}, status: (_s: string) => {},
+    sessionNeeded: (_id: number, _bypassCachedBearer = false) => {}, sessionFinished: (_id: number) => {} });
   const detectorRef = useRef<SpotifyDetector | null>(null);
   if (!detectorRef.current) detectorRef.current = new SpotifyDetector({
     httpSession: true,
@@ -57,7 +58,8 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       schedulePlaybackCommandRefresh();
     },
     sample: s => callbacks.current.sample(s), status: s => callbacks.current.status(s),
-    sessionNeeded: id => callbacks.current.sessionNeeded(id), sessionFinished: id => callbacks.current.sessionFinished(id), authenticated: () => {},
+    sessionNeeded: (id, bypassCachedBearer) => callbacks.current.sessionNeeded(id, bypassCachedBearer),
+    sessionFinished: id => callbacks.current.sessionFinished(id), authenticated: () => {},
     bearerRejected: () => {
       bearerRejected.current = true;
       void saveSpotifyBearer(null).catch(() => {});
@@ -153,7 +155,7 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
     status: s => {
       if (mounted.current && __DEV__) console.debug('[Spotify detector]', s);
     },
-    sessionNeeded: id => {
+    sessionNeeded: (id, bypassCachedBearer) => {
       if (!mounted.current || useSpotifySessionStore.getState().loggedOut) return;
       sessionRequest.current?.controller.abort();
       const controller = new AbortController();
@@ -166,7 +168,7 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
           const routes = resolveSpotifyRoutes(signal);
           // The token verdict can finish the acquisition before route discovery.
           void routes.catch(() => {});
-          const bearer = await fetchSpotifyBearer(signal, bearerRejected.current);
+          const bearer = await fetchSpotifyBearer(signal, bearerRejected.current || bypassCachedBearer === true);
           if (!ownsRequest()) return;
           if (!bearer) {
             detector.completeHttpSession(id, null);
@@ -209,9 +211,10 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
   }, [canIngest, openBrowser]);
   const resyncPlayback = useCallback(() => { metadataAttempts.current.clear(); detector.refresh(); }, [detector]);
   const reload = useCallback(() => {
+    if (!canIngest()) return;
     metadataAttempts.current.clear();
     detector.refresh(true);
-  }, [detector]);
+  }, [canIngest, detector]);
   useImperativeHandle(ref, () => ({ openBrowser, reload,
     togglePlayPause: () => sendCommand('toggle'), resyncPlayback,
     skipPrevious: () => sendCommand({ type: 'previous' }), skipNext: () => sendCommand({ type: 'next' }),
