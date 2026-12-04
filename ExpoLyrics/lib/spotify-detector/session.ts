@@ -12,6 +12,7 @@ const TOKEN_URL = 'https://open.spotify.com/api/token';
 export const SPOTIFY_COOKIE_CHECK_URL = 'https://open.spotify.com/api/server-time';
 const RENEWAL_MARGIN_MS = 60_000;
 const COOKIE_DEADLINE_MS = 5_000;
+const ROUTE_DEADLINE_MS = 5_000;
 
 // Versioned material from Spotify's mobile web-player bundle. A rejected version
 // is a protocol failure and must not be reported as an expired user login.
@@ -237,22 +238,73 @@ export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, in
   return { token, expiresAt, fromCache: false };
 }
 
-export async function resolveSpotifyRoutes(signal: AbortSignal) {
+export class SpotifyRouteTransportError extends Error {
+  constructor(readonly stage: 'headers' | 'body', readonly reason: 'timeout' | 'transport') {
+    super(reason === 'timeout' ? 'Spotify route discovery timed out.' : 'Spotify route discovery could not connect.');
+  }
+}
+
+// Compare account scope only after bearer acquisition has verified the credential.
+// Opaque tokens can prove continuity only when the credential itself matches.
+export function spotifyRouteIdentity(token: string): string {
+  try {
+    const { Buffer } = require('buffer') as typeof import('buffer');
+    const subject: unknown = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString()).sub;
+    if (typeof subject === 'string' && subject) return `account:${subject}`;
+  } catch { /* The bearer may be opaque. */ }
+  return `bearer:${CryptoJS.SHA256(token)}`;
+}
+
+export type SpotifyRoutes = { dealer: string; spclient: string };
+
+export async function resolveSpotifyRoutes(signal: AbortSignal): Promise<SpotifyRoutes> {
   const revision = cookieRevision;
   assertActive(signal, revision);
-  const response = await fetch('https://apresolve.spotify.com/?type=dealer-g2&type=spclient', { signal });
-  assertActive(signal, revision);
-  checkResponse(response);
-  const data = await response.json();
-  assertActive(signal, revision);
-  const dealerHost = data['dealer-g2']?.[0];
-  const spclientHost = data.spclient?.[0];
-  if (typeof dealerHost !== 'string' || !/^[a-z0-9-]+-dealer\.g2\.spotify\.com:443$/.test(dealerHost) ||
-      typeof spclientHost !== 'string' || !/^[a-z0-9-]+-spclient\.spotify\.com:443$/.test(spclientHost)) {
-    throw new Error('Invalid Spotify service routes.');
-  }
-  return {
-    dealer: `wss://${dealerHost.slice(0, -4)}/`,
-    spclient: `https://${spclientHost.slice(0, -4)}`,
+  const route = new AbortController();
+  let stage: 'headers' | 'body' = 'headers';
+  let stop!: (error: Error) => void;
+  const stopped = new Promise<never>((_, reject) => { stop = reject; });
+  const interrupt = () => {
+    stop(new Error('Spotify session request interrupted.'));
+    route.abort();
   };
+  const deadline = setTimeout(() => {
+    stop(new SpotifyRouteTransportError(stage, 'timeout'));
+    route.abort();
+  }, ROUTE_DEADLINE_MS);
+  signal.addEventListener('abort', interrupt, { once: true });
+  try {
+    const discover = async () => {
+      const response = await fetch('https://apresolve.spotify.com/?type=dealer-g2&type=spclient', { signal: route.signal })
+        .catch(error => {
+          assertActive(route.signal, revision);
+          if (error?.name === 'AbortError') throw error;
+          throw new SpotifyRouteTransportError('headers', 'transport');
+        });
+      assertActive(route.signal, revision);
+      checkResponse(response);
+      stage = 'body';
+      const data = await response.json();
+      assertActive(route.signal, revision);
+      const dealerHost = data?.['dealer-g2']?.[0];
+      const spclientHost = data?.spclient?.[0];
+      if (typeof dealerHost !== 'string' || !/^[a-z0-9-]+-dealer\.g2\.spotify\.com:443$/.test(dealerHost) ||
+          typeof spclientHost !== 'string' || !/^[a-z0-9-]+-spclient\.spotify\.com:443$/.test(spclientHost)) {
+        throw new Error('Invalid Spotify service routes.');
+      }
+      return {
+        dealer: `wss://${dealerHost.slice(0, -4)}/`,
+        spclient: `https://${spclientHost.slice(0, -4)}`,
+      };
+    };
+    const endpoints = await Promise.race([stopped, discover()]);
+    assertActive(signal, revision);
+    return endpoints;
+  } catch (error) {
+    assertActive(signal, revision);
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    signal.removeEventListener('abort', interrupt);
+  }
 }
