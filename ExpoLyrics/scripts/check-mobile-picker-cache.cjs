@@ -2,27 +2,25 @@
 'use strict';
 // Audited: actual generated service and transpiled client/sync. Explicit native
 // storage/vault/store/bridge mocks; no renderer, conversion wrapper or network.
-const assert=require('node:assert/strict'), fs=require('node:fs'), path=require('node:path'), vm=require('node:vm');
-const ts=require('typescript'), {createRequire}=require('node:module');
-const {Buffer}=require('node:buffer');
-const lib=path.resolve(__dirname,'../lib'), quiet={log(){},debug(){},warn(){},error(){}};
-const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
-const flush=async()=>{for(let n=0;n<40;n++)await Promise.resolve();};
-const core=vm.createContext({AbortController,Buffer,TextDecoder,URL,URLSearchParams,console:quiet,
- setTimeout,clearTimeout,setInterval,clearInterval,global:{},require:createRequire(path.join(lib,'mobile-lyrics-service.js')),
- CryptoJS:require('crypto-js'),pako:require('pako'),fetch(){throw Error('Unexpected network');}});
-const source=fs.readFileSync(path.join(lib,'mobile-lyrics-service.js'),'utf8').replace(/^import .*;\r?\n/gm,'');
-vm.runInContext(source.slice(0,source.indexOf('export {')),core);
-const api=vm.runInContext('({createLyricsService,fetchFromSpicyLyrics,isLikelySameTrack})',core);
-const fetchers=vm.runInContext('SOURCE_FETCHERS',core);
-for(const key of Object.keys(fetchers))fetchers[key]=async()=>null;
-function load(file,mocks){
- const module={exports:{}};
- const code=ts.transpileModule(fs.readFileSync(path.join(lib,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022},fileName:file}).outputText;
- vm.runInNewContext(code,{module,exports:module.exports,console:quiet,process:{env:{}},setTimeout,clearTimeout,require:name=>{
-  assert(Object.hasOwn(mocks,name),`Unexpected dependency ${name}`);return mocks[name];
- }},{filename:file});return module.exports;
-}
+const vm = require('node:vm');
+const { createLoader } = require('./test-support/behavior/module.cjs');
+const assert = require('node:assert/strict');
+
+const quiet = { log() {}, debug() {}, warn() {}, error() {} };
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
+const globals = {
+ AbortController, Buffer, TextDecoder, URL, URLSearchParams, console: quiet,
+ setInterval, clearInterval, process: { env: {} }, global: {},
+ fetch() { throw Error('Unexpected network'); },
+};
+const serviceModule = createLoader({}, globals)('lib/mobile-lyrics-service.js');
+const api = serviceModule.exports;
+// Replace provider I/O at the registry seam so these cases test the picker
+// and its callers independently of provider parsing and wire formats.
+const fetchers = vm.runInContext('SOURCE_FETCHERS', serviceModule.context);
+for (const key of Object.keys(fetchers)) fetchers[key] = async () => null;
+const load = (file, mocks) => createLoader(mocks, globals)('lib/' + file).exports;
 const a={id:'a',title:'Example A',artist:'Artist',album:'Album',durationMs:10000,spotifyTrackId:'0000000000000000000001'};
 const b={...a,id:'b',title:'Example B',spotifyTrackId:'0000000000000000000002'};
 let bridgeCalls=0,clearCalls=0;
