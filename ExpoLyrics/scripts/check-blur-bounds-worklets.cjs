@@ -53,7 +53,31 @@ for (const sigma of [0, 0.01, 0.125, 2, 8, 20.5, 100]) {
     width: clip.width + 2 * pad, height: clip.height + 2 * pad }));
   assert.ok(result.x <= clip.x - 3 * sigma && result.y <= clip.y - 3 * sigma);
 }
-const source = fs.readFileSync(path.join(directory, 'native-glyph-picture.tsx'), 'utf8');
-assert.match(source, /if \(!spicy \|\| word.word.emphasized\) \{/);
-assert.match(source, /else canvas.saveLayer\(glowPaint\)/);
-console.log('Blur bounds serialized UI worklets: transitive Babel capture and conservative local bounds PASS.');
+const { mount, source } = require('./check-native-glyph-idle.cjs');
+for (const [spicy, emphasized, bounded] of [[false, true, true], [true, true, true], [true, false, false]]) {
+  const rect = { x: 0, y: 0, width: 20, height: 24 };
+  const clip = { x: 2, y: 3, width: 12, height: 17 };
+  const words = [{
+    word: { text: 'a', start: 5000, end: 5500, letters: ['a'], emphasized,
+      emphasis: emphasized ? { start: 5000, end: 5500, index: 0, count: 1, last: true } : undefined },
+    rects: [rect], letters: [[rect]], revealRects: [rect], width: 20, before: 0,
+    clips: [{ getBounds: () => clip }], pictures: [{}], emojiMask: [false], runs: [[{ glyphs: [1], positions: [{ x: 0, y: 20 }], font: 'font' }]],
+  }];
+  const view = mount(source, spicy, 1, 5000, 1, words);
+  view.active.value = true;
+  for (let time = 5000; time <= 5250; time += 10) view.tick(time);
+  const layers = JSON.parse(view.picture).filter(([command, paint]) => command === 'saveLayer' && paint?.filter?.blur);
+  assert.ok(layers.length, 'The active fixture must record a blurred glow');
+  for (const [, paint, layer] of layers) {
+    if (!bounded) {
+      assert.equal(layer, undefined, 'Ordinary Spicy glow uses the full surface');
+      continue;
+    }
+    const pad = Math.ceil(4 * paint.filter.blur[0]) + 2;
+    assert.deepEqual(layer, {
+      x: clip.x - pad, y: clip.y - pad, width: clip.width + 2 * pad, height: clip.height + 2 * pad,
+    });
+  }
+  view.unmount();
+}
+console.log('Blur bounds: serialized UI worklets and recorded glyph glow layers passed.');
