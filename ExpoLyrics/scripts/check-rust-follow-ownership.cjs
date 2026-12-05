@@ -1,3 +1,4 @@
+// Host JS command-stream behavior with a translated Swift predicate. Native ownership and event ordering require device coverage.
 /* Exercise the real follow ownership command stream with delayed native events
  * and delayed commands. The native apply guard is read from the Swift source and
  * evaluated as code, so a source-only string match cannot pass this test. */
@@ -167,4 +168,4 @@ assert.match(android, /"ownershipEpoch" to releaseEpoch/);
 assert.match(android, /ownershipEpoch = 0\s*clearGesture\(\)/);
 assert.match(android, /private fun clearGesture\(\) \{\s*gestureEpoch = -1L\s*dragging = false\s*releasePending = false\s*\}/);
 
-console.log('Rust follow ownership PASS: delayed release events, delayed true commands, same-track touches and generation resets.');
+console.log('Rust follow ownership host checks and native source contracts passed: delayed release events, delayed true commands, same-track touches and generation resets.');

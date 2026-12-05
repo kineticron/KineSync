@@ -1,3 +1,4 @@
+// Host JS behavior with source-derived native guard doubles. UIKit and Android handoff execution requires native runtime coverage.
 /* Execute the production Rust view and gesture against native follow guards.
  * Exercise UIKit's delayed handoff and Android's ordered JS movement on both
  * styles. Evaluate the Swift/Kotlin guard expressions directly from source. */
@@ -784,5 +785,5 @@ assert.match(read('../components/lyrics/rust/rust-lyrics-view.tsx'), /issue\(ena
     assert.deepEqual(settledTap.bridge.map(command => command.value), index === 0 ? [false, true, true] : [false, false]);
     assert.equal(parentFollow, index === 0, 'a canceled row tap restores follow while a genuine miss stays manual');
   }
-  console.log('Rust follow wiring PASS: UIKit handoff, Android movement and cancellation, and stale ownership across Spicy/AMLL.');
+  console.log('Rust follow wiring PASS: host view gestures and source-derived follow contracts across Spicy/AMLL.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

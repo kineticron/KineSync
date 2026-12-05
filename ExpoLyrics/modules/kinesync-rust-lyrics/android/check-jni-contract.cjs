@@ -1,3 +1,4 @@
+// Limited JNI and Kotlin source contract. Predicate probes do not exercise JNI symbols, Kotlin lifecycle, or TextureView presentation on Android.
 // Verifies every RustBridge external fun has a matching JNI symbol, and the CMake header path resolves.
 const fs = require("fs"), path = require("path");
 const d = __dirname;
@@ -139,4 +140,4 @@ for (const name of ["scrollBy", "fling"]) {
 }
 if (!/kPremul/.test(cpp)) errs.push("JNI creation boundary must document premultiplied alpha");
 if (errs.length) { console.error(errs.join("\n")); process.exit(1); }
-console.log("android JNI contract ok:", ext.length, "functions");
+console.log("Android JNI source contract ok:", ext.length, "functions");
