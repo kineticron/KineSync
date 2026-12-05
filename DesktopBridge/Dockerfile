@@ -75,15 +75,16 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
     export DEBIAN_FRONTEND=noninteractive && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-      ca-certificates dbus-x11 findutils fonts-liberation libasound2t64 \
+      ca-certificates dbus-x11 findutils fonts-liberation libasound2-plugins libasound2t64 \
       libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 libgbm1 \
       libgtk-3-0t64 libnotify4 libnss3 libnss3-tools libxkbcommon0 libxss1 \
-      libxtst6 playerctl procps tini unzip xauth xdg-utils xdotool \
+      libxtst6 playerctl procps pulseaudio pulseaudio-utils tini unzip xauth xdg-utils xdotool \
       "xpra=${XPRA_VERSION}" "xpra-common=${XPRA_VERSION}" \
       "xpra-client=${XPRA_VERSION}" "xpra-client-gtk3=${XPRA_VERSION}" \
       "xpra-server=${XPRA_VERSION}" "xpra-codecs=${XPRA_VERSION}" \
       "xpra-x11=${XPRA_VERSION}" \
       /tmp/spotify-client.deb && \
+    printf '%s\n' 'pcm.!default { type pulse }' 'ctl.!default { type pulse }' > /etc/asound.conf && \
     groupadd --gid 568 abc && \
     useradd --uid 568 --gid 568 --create-home --home-dir /config --shell /bin/bash abc && \
     mkdir -p /opt/spicetify \
