@@ -121,6 +121,7 @@ test('Podfile.lock and native/SDK identities invalidate native caches without JS
   assert.equal(keys().pods, '');
   assert.equal(keys().derived, '');
 });
+// Workflow text contracts run in the dependency-free repository CI job.
 test('workflow restore/save paths and identities match exactly, all are resolved once', () => {
   const steps = workflow.split(/^      - name: /m).slice(1);
   const find = name => steps.find(step => step.startsWith(name + '\n'));
@@ -266,6 +267,7 @@ test('independent executable validator rejects equal 0644 source and archive, re
   fs.chmodSync(path.join(app, 'Bad'), 0o644);
   fs.chmodSync(path.join(app, 'Frameworks/Foo.framework/Foo'), 0o644);
   put(app, 'resource.txt', 'not code');
+  fs.chmodSync(path.join(app, 'resource.txt'), 0o644);
   const validator = path.join(repo, 'scripts/ios-dev-ci/validate_ipa.py');
   const source = spawnSync('python3', [validator, '--app', app]);
   assert.equal(source.status, 1);
