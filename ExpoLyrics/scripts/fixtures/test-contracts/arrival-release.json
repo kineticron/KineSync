@@ -315,82 +315,367 @@
       ]
     }
   },
-  "picture": [
-    [],
-    [
-      "save",
-      "translate",
-      "translate",
-      "scale",
-      "translate",
-      "save",
-      "saveLayer",
-      "drawPicture",
-      "restore",
-      "clipPath",
-      "drawGlyphs",
-      "restore",
-      "restore"
-    ],
-    [
-      "save",
-      "translate",
-      "translate",
-      "scale",
-      "translate",
-      "save",
-      "saveLayer",
-      "drawPicture",
-      "restore",
-      "clipPath",
-      "drawGlyphs",
-      "restore",
-      "restore"
-    ],
-    [
-      "save",
-      "translate",
-      "translate",
-      "scale",
-      "translate",
-      "save",
-      "saveLayer",
-      "drawPicture",
-      "restore",
-      "clipPath",
-      "drawGlyphs",
-      "restore",
-      "restore"
-    ],
-    [
-      "save",
-      "translate",
-      "translate",
-      "scale",
-      "translate",
-      "save",
-      "saveLayer",
-      "drawPicture",
-      "restore",
-      "clipPath",
-      "drawGlyphs",
-      "restore",
-      "restore"
-    ],
-    [
-      "save",
-      "translate",
-      "translate",
-      "scale",
-      "translate",
-      "save",
-      "saveLayer",
-      "drawPicture",
-      "restore",
-      "clipPath",
-      "drawGlyphs",
-      "restore",
-      "restore"
-    ]
-  ]
+  "picture": {
+    "amll": {
+      "mount": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": []
+        }
+      ],
+      "before": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,0],
+            ["translate",24,15],
+            ["scale",1,1],
+            ["translate",-24,-15],
+            ["save"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":-14.88,"y":3},{"x":-1.44,"y":3},["rgba(255,255,255,0.8)","rgba(255,255,255,0.2)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,0],
+            ["translate",61.5,17],
+            ["scale",1,1],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":-14.88,"y":5},{"x":-1.44,"y":5},["rgba(255,255,255,0.8)","rgba(255,255,255,0.2)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "first-word": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,-0.555059],
+            ["translate",24,15],
+            ["scale",1,1],
+            ["translate",-24,-15],
+            ["save"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":7.2,"y":3},{"x":20.64,"y":3},["rgba(255,255,255,0.8)","rgba(255,255,255,0.23)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,0],
+            ["translate",61.5,17],
+            ["scale",1,1],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":7.2,"y":5},{"x":20.64,"y":5},["rgba(255,255,255,0.8)","rgba(255,255,255,0.23)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "second-word": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,-1.566762],
+            ["translate",24,15],
+            ["scale",1,1],
+            ["translate",-24,-15],
+            ["save"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":53.568889,"y":3},{"x":67.008889,"y":3},["rgba(255,255,255,0.8)","rgba(255,255,255,0.28)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,-0.680649],
+            ["translate",61.5,17],
+            ["scale",1,1],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":53.568889,"y":5},{"x":67.008889,"y":5},["rgba(255,255,255,0.8)","rgba(255,255,255,0.28)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "after": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,-1.8],
+            ["translate",24,15],
+            ["scale",1,1],
+            ["translate",-24,-15],
+            ["save"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":73,"y":3},{"x":86.44,"y":3},["rgba(255,255,255,0.8)","rgba(255,255,255,0.32)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,-1.493699],
+            ["translate",61.5,17],
+            ["scale",1,1],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":73,"y":5},{"x":86.44,"y":5},["rgba(255,255,255,0.8)","rgba(255,255,255,0.32)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "inactive": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,-1.799145],
+            ["translate",24,15],
+            ["scale",1,1],
+            ["translate",-24,-15],
+            ["save"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":73,"y":3},{"x":86.44,"y":3},["rgba(255,255,255,0.8)","rgba(255,255,255,0.325)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,-1.46873],
+            ["translate",61.5,17],
+            ["scale",1,1],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":73,"y":5},{"x":86.44,"y":5},["rgba(255,255,255,0.8)","rgba(255,255,255,0.325)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ]
+    },
+    "spicy": {
+      "mount": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": []
+        }
+      ],
+      "before": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,0.36],
+            ["translate",24,15],
+            ["scale",0.95,0.95],
+            ["translate",-24,-15],
+            ["save"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":7.2,"y":3},{"x":12,"y":3},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,0.36],
+            ["translate",61.5,17],
+            ["scale",0.95,0.95],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":35.6,"y":5},{"x":43,"y":5},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "first-word": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,0.343339],
+            ["translate",24,15],
+            ["scale",0.950371,0.950371],
+            ["translate",-24,-15],
+            ["save"],
+            ["saveLayer",{"AntiAlias":true,"Shader":null,"ImageFilter":{"blur":[2.008325,2.008325,1]},"Color":"white","Alphaf":0.001457}],
+            ["drawPicture",{"glyphPicture":21}],
+            ["restore"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":21.6,"y":3},{"x":26.4,"y":3},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,0.36],
+            ["translate",61.5,17],
+            ["scale",0.95,0.95],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":35.6,"y":5},{"x":43,"y":5},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "second-word": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,0.309146],
+            ["translate",24,15],
+            ["scale",0.951246,0.951246],
+            ["translate",-24,-15],
+            ["save"],
+            ["saveLayer",{"AntiAlias":true,"Shader":null,"ImageFilter":{"blur":[2.02347,2.02347,1]},"Color":"white","Alphaf":0.004107}],
+            ["drawPicture",{"glyphPicture":21}],
+            ["restore"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":36,"y":3},{"x":40.8,"y":3},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,0.342793],
+            ["translate",61.5,17],
+            ["scale",0.950385,0.950385],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["saveLayer",{"AntiAlias":true,"Shader":null,"ImageFilter":{"blur":[2.007467,2.007467,1]},"Color":"white","Alphaf":0.001307}],
+            ["drawPicture",{"glyphPicture":34}],
+            ["restore"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":60.266667,"y":5},{"x":67.666667,"y":5},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "after": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,0.272528],
+            ["translate",24,15],
+            ["scale",0.952387,0.952387],
+            ["translate",-24,-15],
+            ["save"],
+            ["saveLayer",{"AntiAlias":true,"Shader":null,"ImageFilter":{"blur":[2.036422,2.036422,1]},"Color":"white","Alphaf":0.006374}],
+            ["drawPicture",{"glyphPicture":21}],
+            ["restore"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":36,"y":3},{"x":40.8,"y":3},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,0.3076],
+            ["translate",61.5,17],
+            ["scale",0.951285,0.951285],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["saveLayer",{"AntiAlias":true,"Shader":null,"ImageFilter":{"blur":[2.02105,2.02105,1]},"Color":"white","Alphaf":0.003684}],
+            ["drawPicture",{"glyphPicture":34}],
+            ["restore"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"black","Alphaf":1,"Shader":{"gradient":[{"x":80,"y":5},{"x":87.4,"y":5},["rgba(255,255,255,0.85)","rgba(255,255,255,0.5)"],null,0]}}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ],
+      "inactive": [
+        {
+          "bounds": {
+            "x": -64,
+            "y": -64,
+            "width": 228,
+            "height": 152
+          },
+          "commands": [
+            ["save"],
+            ["translate",0,0.234483],
+            ["translate",24,15],
+            ["scale",0.953758,0.953758],
+            ["translate",-24,-15],
+            ["save"],
+            ["clipPath",{"rect":{"x":12,"y":3,"width":24,"height":24}},0,true],
+            ["drawGlyphs",[21,22],[{"x":12,"y":22},{"x":20,"y":22}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"white","Alphaf":0.85,"Shader":null}],
+            ["restore"],
+            ["restore"],
+            ["save"],
+            ["translate",0,0.270123],
+            ["translate",61.5,17],
+            ["scale",0.952449,0.952449],
+            ["translate",-61.5,-17],
+            ["save"],
+            ["clipPath",{"rect":{"x":43,"y":5,"width":37,"height":24}},0,true],
+            ["drawGlyphs",[34,35],[{"x":43,"y":24},{"x":51,"y":24}],0,0,{"fixture":"lead"},{"AntiAlias":true,"Color":"white","Alphaf":0.85,"Shader":null}],
+            ["restore"],
+            ["restore"]
+          ]
+        }
+      ]
+    }
+  }
 }

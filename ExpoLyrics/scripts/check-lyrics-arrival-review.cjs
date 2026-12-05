@@ -47,13 +47,31 @@ function pictureDriver(dev) {
   const measurementCells=[];
   let mutables = 0, shared = 0, pictures = 0, paintCreates = 0, filters = 0, shaders = 0;
   const mutable = value => ({ value, modify(fn) { this.value = fn(this.value); } });
-  const paint = () => { paintCreates++; return { setAntiAlias() {}, setBlendMode() {}, setColor() {}, setAlphaf() {}, setShader() {}, setImageFilter() {} }; };
+  const paintState = new WeakMap();
+  const paint = () => {
+    paintCreates++;
+    const state = {};
+    const setters = {};
+    for (const property of ['AntiAlias', 'BlendMode', 'Color', 'Alphaf', 'Shader', 'ImageFilter']) {
+      setters['set' + property] = value => { state[property] = value; };
+    }
+    paintState.set(setters, state);
+    return setters;
+  };
   const skia = { XYWHRect: (x,y,width,height) => ({x,y,width,height}), Paint: paint, Color: value => value,
-    ImageFilter: { MakeBlur: () => { filters++; return {}; } }, Shader: { MakeLinearGradient: () => { shaders++; return {}; } } };
-  const createPicture = draw => {
-    pictures++; const commands = [];
-    draw(new Proxy({}, { get: (_, name) => (...args) => commands.push(String(name)) }));
-    commandFrames.push(commands); return { picture: pictures };
+    ImageFilter: { MakeBlur: (...args) => { filters++; return { blur: args }; } },
+    Shader: { MakeLinearGradient: (...args) => { shaders++; return { gradient: args }; } } };
+  const createPicture = (draw, bounds) => {
+    pictures++;
+    const commands = [];
+    // Snapshot paint arguments when Skia would consume them, before a later
+    // draw mutates the reusable paint. Round subpixel values to six decimals.
+    draw(new Proxy({}, { get: (_, name) => (...args) => {
+      commands.push(JSON.parse(JSON.stringify([name, ...args], (_, value) =>
+        paintState.get(value) ?? (typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(6)) : value))));
+    } }));
+    commandFrames.push({ bounds: { ...bounds }, commands });
+    return { picture: pictures };
   };
   const modules = { react: h.react, 'react/jsx-runtime': { jsx: (type, props) => ({type,props}) },
     '@shopify/react-native-skia': { Skia: skia, createPicture, Picture:'Picture', BlendMode:{SrcIn:5,SrcOver:3}, ClipOp:{Intersect:0}, TileMode:{Clamp:0,Decal:1} },
@@ -66,7 +84,9 @@ function pictureDriver(dev) {
     'react-native-worklets': { scheduleOnUI: (fn,...args) => queue.push(() => fn(...args)), scheduleOnRN: (fn,...args) => { rnCalls.push(fn.name); fn(...args); } },
   };
   const extra = '\nexport { startArrivalCapture, stopArrivalCapture, beginArrival, flushArrivalUiCounts, snapshotArrivalCapture, registerArrivalUiReader, requestArrivalUiSample, receiveArrivalUiSample } from "@/lib/lyrics-arrival-trace";';
-  const api = evaluate(build(path.join(directory, 'native-glyph-picture.tsx'), dev, undefined, extra), modules);
+  const api = evaluate(build(path.join(directory, 'native-glyph-picture.tsx'), dev, undefined, extra), modules, dev ? {} : {
+    performance: { now() { throw new Error('release picture read the measurement clock'); } },
+  });
   const rect = {x:0,y:0,width:20,height:24};
   const words = [{ word:{text:'sing',start:0,end:1000,offset:0,letters:['s','i','n','g'],emphasized:false,joined:false},
     rects:[rect],letters:[],revealRects:[rect],width:20,before:0,clips:[{}],pictures:[{}],emojiMask:[false],
@@ -82,18 +102,47 @@ function pictureDriver(dev) {
     stats:()=>({mutables,shared,frames:frames.length,pictures,paintCreates,filters,shaders}),
   };
 }
-(async () => {
+function releaseWords() {
+  return [
+    { text: 'sing', start: 100, end: 500, x: 12, y: 3, width: 24, glyph: 21 },
+    { text: 'again', start: 550, end: 1000, x: 43, y: 5, width: 37, glyph: 34 },
+  ].map(({ text, start, end, x, y, width, glyph }, index) => {
+    const rect = { x, y, width, height: 24 };
+    return {
+      word: { text, start, end, offset: index, letters: [...text], emphasized: false, joined: false },
+      rects: [rect], letters: [], revealRects: [rect], width, before: index ? 31 : 0,
+      clips: [{ rect }], pictures: [{ glyphPicture: glyph }], emojiMask: [false],
+      runs: [[{ glyphs: [glyph, glyph + 1], positions: [{ x, y: y + 19 }, { x: x + 8, y: y + 19 }], font: { fixture: 'lead' } }]],
+    };
+  });
+}
+function releasePaint(style) {
   const release = pictureDriver(false);
   release.api.startArrivalCapture();
   const owner = release.api.beginArrival({}, 'release');
-  release.render({ arrivalOwner: owner, arrivalGeneration: 1 });
-  for (const time of [100, 200, 300, 800, 1200]) release.tick(time);
-  assert.deepEqual(release.commandFrames, expected.picture, 'release paints the expected canvas commands');
-  assert.equal(release.stats().mutables, 0, 'release allocates no measurement cells');
-  assert.equal(release.rnCalls.length, 0, 'release schedules no measurement JS traffic');
-  assert.equal(release.queue.length, 0, 'release schedules no measurement UI traffic');
-  assert.equal(await release.flush(), undefined, 'release exposes no capture');
-  assert.equal(release.measurementCells.length, 0);
+  release.render({ words: releaseWords(), spicy: style === 'spicy', arrivalOwner: owner, arrivalGeneration: 1 });
+  const phases = { mount: release.commandFrames.slice() };
+  for (const [phase, time, active] of [['before', 0, true], ['first-word', 300, true],
+    ['second-word', 800, true], ['after', 1200, true], ['inactive', 1250, false]]) {
+    const start = release.commandFrames.length;
+    release.props.active.value = active;
+    release.tick(time);
+    phases[phase] = release.commandFrames.slice(start);
+  }
+  return { release, phases };
+}
+(async () => {
+  for (const style of ['amll', 'spicy']) {
+    const { release, phases } = releasePaint(style);
+    for (const [phase, drawings] of Object.entries(phases)) {
+      assert.deepEqual(drawings, expected.picture[style][phase], `release ${style} ${phase} canvas geometry and paint`);
+    }
+    assert.equal(release.stats().mutables, 0, 'release allocates no measurement cells');
+    assert.equal(release.rnCalls.length, 0, 'release schedules no measurement JS traffic');
+    assert.equal(release.queue.length, 0, 'release schedules no measurement UI traffic');
+    assert.equal(await release.flush(), undefined, 'release exposes no capture');
+    assert.equal(release.measurementCells.length, 0);
+  }
 
   const d=pictureDriver(true); d.api.startArrivalCapture();
   const a=d.api.beginArrival({},'a'), b=d.api.beginArrival({},'b');
