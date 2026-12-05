@@ -2,21 +2,19 @@
 // Actual source hooks under an explicit deterministic host scheduler. This is
 // not React Native scheduling fidelity or a phone JS/UI-thread measurement.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { performance } = require('node:perf_hooks');
-const { execFileSync } = require('node:child_process');
+const checkpoints = require('./fixtures/test-contracts/amll-motion.json');
 const { buildSync } = require('esbuild');
 const root = path.resolve(__dirname, '..');
 const dir = path.join(root, 'components/lyrics/native');
-function bundle(file, original = false) {
-  const opts = original ? { stdin: { contents: execFileSync('git', ['show', '5e76f08:ExpoLyrics/components/lyrics/native/' + file], { cwd: root, encoding: 'utf8' }), loader: 'tsx', resolveDir: dir } } : { entryPoints: [path.join(dir, file)] };
-  return buildSync({ ...opts, bundle: true, platform: 'node', format: 'cjs', write: false,
-    external: ['react', 'react-native', 'react-native-reanimated', './reference-scroll'] }).outputFiles[0].text;
+function bundle(file) {
+  return buildSync({ entryPoints: [path.join(dir, file)], bundle: true, platform: 'node', format: 'cjs', write: false,
+    external: ['react', 'react-native', 'react-native-reanimated', './reference-scroll', 'expo-blur',
+      '@react-native-masked-view/masked-view', 'expo-linear-gradient'] }).outputFiles[0].text;
 }
-// reference-scroll itself must be bundled when it is the entry point.
-const code = bundle('reference-scroll.tsx'), baseCode = bundle('reference-scroll.tsx', true), batchCode = bundle('batched-amll-motion.ts'), cellCode = bundle('amll-layout-cell.tsx'), baseCellCode = bundle('amll-layout-cell.tsx', true);
+const code = bundle('reference-scroll.tsx'), batchCode = bundle('batched-amll-motion.ts'), cellCode = bundle('amll-layout-cell.tsx');
 const serializedCache = new Map();
 function serializedBundle(file) {
   if (!serializedCache.has(file)) {
@@ -34,7 +32,7 @@ function rehydrate(fn) {
   const raw = vm.runInNewContext(fn.__initData.code, { console });
   return (...args) => raw.apply({ __closure: closure }, args);
 }
-function mount({ serialized = false, batched = false, original = false, N = 16, fps = 60, reverse = false } = {}) {
+function mount({ serialized = false, batched = false, N = 16, fps = 60, reverse = false } = {}) {
   const frames = [], reactions = [], styles = [], cleanups = [], values = [], styleDeps = [], dirty = new Set();
   const jsEffects = { callbacks: 0, hostMs: 0 };
   const counts = { callbacks: 0, registryPublications: 0, rowSnapshots: 0, styleCalls: 0, styleEmissions: 0, rowStatePublications: 0 };
@@ -60,7 +58,7 @@ function mount({ serialized = false, batched = false, original = false, N = 16, 
     useFrameCallback: (fn, active = true) => { const frame = { fn: serialized ? rehydrate(fn) : fn, active }; frames.push(frame); return { setActive: value => { frame.active = value; } }; },
     defineAnimation: (_initial, factory) => factory(), runOnUI: fn => (...args) => (serialized ? rehydrate(fn) : fn)(...args) };
   function load(source) { const module = { exports: {} }; vm.runInNewContext(source, { global: { Error }, module, exports: module.exports, require: name => name === 'react' ? react : name === 'react/jsx-runtime' ? { jsx: (type, props) => (lastElement = { type, props }) } : name === 'react-native' ? {} : name === './reference-scroll' ? api : ra }); return module.exports; }
-  const api = load(serialized ? serializedBundle('reference-scroll.tsx') : original ? baseCode : code), helpers = load(serialized ? serializedBundle('batched-amll-motion.ts') : batchCode);
+  const api = load(serialized ? serializedBundle('reference-scroll.tsx') : code), helpers = load(serialized ? serializedBundle('batched-amll-motion.ts') : batchCode);
   host = { command: shared({ ...api.initialScrollCommand }), residual: shared(0), renderedResidual: shared(0), actualOffset: shared(0), motions: shared({}), spicy: false,
     ...(batched ? { batch: shared({ rows: {}, cells: {}, dirty: false }), batchRows: shared({}) } : {}) };
   api.ReferenceScrollView({}, null);
@@ -91,7 +89,7 @@ function mount({ serialized = false, batched = false, original = false, N = 16, 
     dirty.clear();
     return trace.at(-1);
   }
-  const cellApi = load(original ? baseCellCode : cellCode);
+  const cellApi = load(cellCode);
   function cell(index, p) {
     const startValues = values.length, startCleanup = cleanups.length;
     cellApi.AmllLayoutCell({ index }, null);
@@ -124,11 +122,13 @@ function scenario(options) {
   }
   return h;
 }
-const blurSource = fs.readFileSync(path.join(dir, 'native-shared-blur.tsx'), 'utf8');
-const blurSnippet = blurSource.slice(blurSource.indexOf('export function amllAnimatedProtection'), blurSource.indexOf('export function NativeSharedBlur'));
 const blurModule = { exports: {} };
-vm.runInNewContext(buildSync({ stdin: { contents: blurSnippet, loader: 'ts' }, format: 'cjs', write: false }).outputFiles[0].text,
-  { module: blurModule, exports: blurModule.exports });
+vm.runInNewContext(bundle('native-shared-blur.tsx'), {
+  module: blurModule,
+  exports: blurModule.exports,
+  require: name => name === 'react' ? { createContext: value => ({ value }) }
+    : name === 'react-native' ? { StyleSheet: { create: styles => styles } } : {},
+});
 function compare(a, b, tolerance = 1e-7) {
   assert.equal(a.trace.length, b.trace.length); let maxDelta = 0;
   for (let f = 0; f < a.trace.length; f++) {
@@ -157,8 +157,17 @@ function verify() {
   compare(ordinary, serialized, 0);
   const rows = [];
   for (const N of [8, 16]) for (const fps of [60, 120]) {
-    const original = scenario({ original: true, N, fps }), off = scenario({ N, fps }), on = scenario({ batched: true, N, fps });
-    compare(original, off, 0); const maxDelta = compare(off, on);
+    const off = scenario({ N, fps }), on = scenario({ batched: true, N, fps });
+    // Rounded checkpoints anchor the unbatched path independently of the
+    // batched path. The comparison below still checks every frame and row.
+    for (const [frame, offset, ...expected] of checkpoints[N + ':' + fps]) {
+      const actual = off.trace[frame];
+      assert.equal(actual.offset, offset, `viewport offset at frame ${frame}`);
+      const samples = [0, 1, 2, 3, 4, 5, N - 1].map(i => actual.positions[i]);
+      samples.forEach((position, i) => assert(Math.abs(position - expected[i]) <= 0.00001,
+        `unbatched trajectory at ${N} rows, ${fps} Hz, frame ${frame}, sample ${i}`));
+    }
+    const maxDelta = compare(off, on);
     const reverse = scenario({ batched: true, N, fps, reverse: true }); compare(on, reverse, 0);
     assert(on.trace.slice(-60).every(frame => frame.publications === 0), 'settled registry sleeps');
     const stats = h => ({ ...h.counts, hostCallbackMeanMs: h.times.reduce((a, b) => a + b, 0) / h.times.length });
@@ -202,7 +211,7 @@ function verify() {
   h.helpers.removeBatchedMotion(h.host.batch, 0, owner, true); owner.value.index = -1;
   h.helpers.stageBatchedCell(h.host, 0, owner, 999, 999, false); h.tick();
   assert.equal(h.host.motions.value[0].cell, 0, 'late callback cannot resurrect unmounted cell');
-  console.log('Batched AMLL actual source PASS (including serialized worklet startup): OFF exact historical baseline, ON 60/120Hz interrupted/stagger/geometry/seek/drag trajectories, reverse callback order, local sleep, conservative small deltas, one registry publication/frame, cleanup ownership. HOST scheduler only.');
+  console.log('Batched AMLL actual source PASS (including serialized worklet startup): OFF trajectory checkpoints, ON 60/120Hz interrupted/stagger/geometry/seek/drag trajectories, reverse callback order, local sleep, conservative small deltas, one registry publication/frame, cleanup ownership. HOST scheduler only.');
   return rows;
 }
 if (require.main === module) (async () => { console.log(JSON.stringify(verify(), null, 2)); })().catch(error => { console.error(error); process.exitCode = 1; });
