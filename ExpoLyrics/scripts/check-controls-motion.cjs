@@ -1,4 +1,3 @@
-require('./check-controls-reveal-routing.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -603,6 +602,60 @@ const termination = revealPress.attributes.properties.find(p => p.name?.text ===
 assert.equal(evaluate(termination.initializer.expression.getText(ast), {})(), false,
   'a reveal press cannot transfer to an underlying renderer');
 assert.equal(revealPressExpression, 'handleControlsInteraction', 'reveal has no seek or selection callback');
+
+const findRenderedNode = (node, type) => {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === type) return node;
+  for (const child of [node.props?.children].flat()) { const result = findRenderedNode(child, type); if (result) return result; }
+  return null;
+};
+// Keep the actual Rust gesture and Skia row callbacks from the routing check.
+(async function checkRendererRevealRouting() {
+  const { createRustLyricsGesture } = require('../lib/rust-lyrics-gesture');
+  const { harness } = require('./check-native-translation-scroll.cjs');
+  for (const backend of ['rust', 'amll-skia', 'spicy-skia']) for (const empty of [false, true]) {
+    let reveals = 0, seeks = 0, selections = 0, hits = 0, hold;
+    const interaction = () => { reveals++; };
+    const reveal = evaluate(revealPressExpression, { handleControlsInteraction: interaction });
+    let tap, longPress;
+    if (backend === 'rust') {
+      let stamp = 0;
+      const gesture = createRustLyricsGesture({
+        now: () => stamp,
+        shouldRevealTap: evaluate(callback('shouldRevealRustTap'), {
+          screenHeight: 1000, screenOriginY: { current: 0 }, controlsTarget: { get: () => 0 },
+          isLandscapeRef: { current: false }, fullscreenAlbumModeRef: { current: false },
+        }),
+        hitTest: () => { hits++; return empty ? -1 : 0; }, scrollBy() {},
+        setFollowing() {}, tapEnabled: () => true, onAutoFollowChange() {}, onUserInteraction: interaction,
+        onLinePress: () => seeks++, onLineLongPress: () => selections++,
+        setTimer: fn => { hold = fn; return 1; }, clearTimer() {},
+      });
+      tap = async fraction => { gesture.grant(0, 0, fraction * 1000); await Promise.resolve(); await Promise.resolve(); gesture.release(); await Promise.resolve(); };
+      longPress = async fraction => { gesture.grant(0, 0, fraction * 1000); stamp += 540; await Promise.resolve(); await Promise.resolve(); hold?.(); gesture.release(); };
+    } else {
+      const h = harness(backend.split('-')[0], 'flash');
+      h.render({ tapToSeekEnabled: true, onUserInteraction: interaction, onLinePress: () => seeks++, onLineLongPress: () => selections++ });
+      const list = findRenderedNode(h.treeSnapshot(), 'FlashList');
+      const row = h.row();
+      const handlers = list.props.renderItem({ item: row }).props;
+      tap = () => { hits++; if (!empty) handlers.onPress(row); };
+      longPress = () => { hits++; if (!empty) handlers.onLongPress(row); };
+    }
+    const route = async (fraction, handler) => {
+      if (backend === 'rust') await handler(fraction);
+      else if (fraction >= parseFloat(style('controlsRevealZone').top) / 100) reveal();
+      else await handler();
+    };
+    for (const fraction of [.6, .6001, .9]) { await route(fraction, tap); await route(fraction, longPress); }
+    assert.deepEqual([reveals, seeks, selections, hits], [backend === 'rust' ? 3 : 6, 0, 0, 0], `${backend}/${empty}: bottom touches cannot reach lyric handlers`);
+    await route(.5999, tap); await route(.5999, longPress);
+    assert.equal(hits, 2, 'coordinates above the boundary still reach the renderer handlers');
+    assert.equal(seeks, empty ? 0 : 1);
+    assert.equal(selections, empty ? 0 : 1);
+  }
+  console.log('Controls reveal routing passed for Rust, AMLL Skia, and Spicy Skia with populated and empty lyrics.');
+})().catch(error => { console.error(error); process.exitCode = 1; });
 
 assert.match(source, /controlsProgress=\{controlsStageProgress\}\s+controlsCoverage=\{controlsCoverage\}/);
 assert.match(source, /controlsProgress=\{controlsProgress\}\s+controlsCoverage=\{controlsCoverage\}/);

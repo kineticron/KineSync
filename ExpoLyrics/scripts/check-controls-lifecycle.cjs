@@ -43,7 +43,7 @@ function boundaryReaction(callbackName, context) {
 // and a deterministic JS timer queue. This does not emulate UIKit or Reanimated.
 function mount(initialAppState = 'active', overrides = {}) {
   const state = {
-    controlsVisible: true, controlsInteractive: true, dockClockParked: false, liveReducedMotion: false, isLandscape: false,
+    controlsVisible: true, controlsInteractive: true, dockClockParked: false, dockRevealGeneration: 0, liveReducedMotion: false, isLandscape: false,
     fullscreenAlbumMode: false, autoHidePlaybackControls: true,
     landscapeArtControlsVisible: false, tourAutoHideDemo: false,
     tour: { active: false }, scrubPreviewPositionMs: null, ...overrides,
@@ -62,6 +62,8 @@ function mount(initialAppState = 'active', overrides = {}) {
     controlsForeground: ref(initialForeground),
     cancelAlbumWake() {},
     controlsTouchActive: ref(false), controlsScrubActive: ref(false),
+    controlsIntent: ref({ shown: true, generation: 0 }),
+    dockHideGeneration: { value: 0, set(value) { this.value = value; } },
     dockClockParkedRef: ref(false), dockRevealPending: ref(false),
     controlsOpacity: progress,
     controlsStageProgress: { current: 1, get() { return this.current; }, set value(value) { this.current = value; } },
@@ -77,6 +79,7 @@ function mount(initialAppState = 'active', overrides = {}) {
     setScrubPreviewPositionMs: value => set('scrubPreviewPositionMs', value),
     setControlsVisible: value => set('controlsVisible', value),
     setControlsInteractive: value => set('controlsInteractive', value),
+    setDockRevealGeneration: value => set('dockRevealGeneration', value),
     setDockClockParked: value => { context.dockClockParkedRef.current = value; set('dockClockParked', value); },
     setLandscapeArtControlsVisible: value => set('landscapeArtControlsVisible', value),
     cancelAnimation: () => {}, withTiming: target => target, withDelay: (_delay, animation) => animation,
@@ -105,7 +108,7 @@ function mount(initialAppState = 'active', overrides = {}) {
     if (!Object.is(state[key], value)) { state[key] = value; dirty = true; }
   }
   const render = evaluate(`props => {
-    const { controlsVisible, dockClockParked, liveReducedMotion, isLandscape, fullscreenAlbumMode,
+    const { controlsVisible, dockClockParked, dockRevealGeneration, liveReducedMotion, isLandscape, fullscreenAlbumMode,
       autoHidePlaybackControls, landscapeArtControlsVisible, tourAutoHideDemo,
       tour } = props;
     const scrubActive = props.scrubPreviewPositionMs !== null;
@@ -180,12 +183,29 @@ immediate.change({});
 assert.equal(immediate.state.controlsVisible, true);
 assert.equal(immediate.state.controlsInteractive, true);
 assert.equal(immediate.state.dockClockParked, false, 'show intent resumes the clock');
-parkDockClockIfClipped();
+parkDockClockIfClipped(immediate.context.dockHideGeneration.value);
 assert.equal(immediate.state.dockClockParked, false, 'a queued clip callback cannot repark a revealed dock');
 immediate.context.controlsOpacity.value = 0;
 immediate.context.hideControls();
 assert.equal(immediate.state.dockClockParked, true, 'hide at zero parks even if clipping never crosses another edge');
 immediate.unmount();
+
+const batched = mount();
+const park = evaluate(declarations.parkDockClockIfClipped.arguments[0].getText(ast), batched.context);
+batched.tick(2500);
+const firstHide = batched.context.dockHideGeneration.value;
+park(firstHide);
+batched.context.showControls();
+assert.equal(batched.context.controlsOpacity.value, 0, 'batched park and wake holds the clip before commit');
+batched.change({});
+assert.equal(batched.context.controlsOpacity.value, 1, 'a wake commits even when the clock state returns to its previous value');
+batched.context.hideControls();
+const secondHide = batched.context.dockHideGeneration.value;
+park(firstHide);
+assert.equal(batched.state.dockClockParked, false, 'a prior hide receipt cannot park the current hide');
+park(secondHide);
+assert.equal(batched.state.dockClockParked, true);
+batched.unmount();
 
 {
   let parked = false;
