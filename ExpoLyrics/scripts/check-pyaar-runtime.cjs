@@ -107,13 +107,25 @@ async function load(file, mocks = {}) {
 
     const capturePath = path.join(root, '../DesktopBridge/test/fixtures/lrc-red/KRA381702796.ttml');
     const capture = parseTtmlToLyrics(fs.readFileSync(capturePath, 'utf8'));
-    const capturedRow = capture.lyrics.find(line => line.lineStartTime === 136147);
+    assert.ok(!capture.lyrics.some(line => line.lineStartTime === 136147));
+    const capturedRow = capture.lyrics.find(line => line.lineStartTime === 134704);
     assert.ok(capturedRow);
-    const backgroundOnly = { ...capturedRow, backgroundTranslatedText: "I've been waiting for this" };
-    const expectedBackground = lane(backgroundOnly.backgroundSyllables);
-    const backgroundText = backgroundOnly.backgroundSyllables.map(atom => atom.text).join('');
+    const attachedRow = { ...capturedRow, backgroundTranslatedText: "I've been waiting for this" };
+    const expectedLead = [
+      ['Need', 134704, 134906], ['you', 134906, 135076], ['clos', 135076, 135115],
+      ['er,', 135115, 135542], ['hear', 135542, 135752], ['my', 135752, 135947],
+      ['note', 135947, 135976],
+    ];
+    const expectedBackground = [
+      ["I've", 136147, 136276], ['been', 136276, 136416], ['re', 136416, 136425],
+      ['al', 136425, 136436], ['ly', 136436, 136675], ['look', 136675, 136716],
+      ['ing', 136716, 136976], ['for', 136976, 137016], ['ward', 137016, 137256],
+      ['to', 137256, 137346], ['this', 137346, 137550], ['like', 137550, 137736],
+      ['oh', 137736, 138354],
+    ];
+    const backgroundText = "I've been really looking forward to this like oh";
     const captureTrack = { id: 'martini-blue', title: 'Martini Blue', artist: 'DPR LIVE', durationMs: 195205 };
-    const saved = { track: captureTrack, lyrics: [backgroundOnly], originalSource: 'lrc-red-karaoke' };
+    const saved = { track: captureTrack, lyrics: [attachedRow], originalSource: 'lrc-red-karaoke' };
     const desktopSave = desktop.save(saved);
     const mobileSave = await mobile.vault.saveMobileVaultLyrics(saved);
     assert.equal(desktopSave.translatedLineCount, 1);
@@ -122,23 +134,23 @@ async function load(file, mocks = {}) {
     const mobileEntry = await mobile.vault.getMobileVaultEntry(mobileSave.vaultId);
     for (const entry of [desktopEntry, mobileEntry]) {
       const wire = JSON.parse(JSON.stringify({ lyrics: entry.lyrics, source: saved.originalSource }));
-      assert.deepEqual(wire.lyrics, [backgroundOnly]);
+      assert.deepEqual(wire.lyrics, [attachedRow]);
       assert.doesNotMatch(JSON.stringify(wire), /\u200c/u);
       bridge.applyLyricsPacket({ type: 'lyrics', ...wire });
       const selected = timing.selectTimedLyricLines(store.getState().lyrics);
-      assert.deepEqual(lanes(selected), [{ lead: [], background: expectedBackground }]);
+      assert.deepEqual(lanes(selected), [{ lead: expectedLead, background: expectedBackground }]);
       for (const style of ['amll', 'spicy']) {
         const packet = JSON.parse(prepareRustTrack(captureTrack.id, 1, selected, style));
         assert.equal(packet.lines.length, 1);
         const [row] = packet.lines;
-        assert.deepEqual(row.atoms, [{ text: '\u200c', start: 136147, end: 138354 }]);
+        assert.deepEqual(paintAtoms(row.atoms), expectedLead);
         assert.equal(row.paint.translation, undefined);
         assert.equal(row.backgrounds.length, 1);
         const [background] = row.backgrounds;
-        assert.equal(background.translation, backgroundOnly.backgroundTranslatedText);
+        assert.equal(background.translation, attachedRow.backgroundTranslatedText);
         assert.equal(background.text, backgroundText);
         assert.deepEqual(paintAtoms(background.words), expectedBackground);
-        assert.deepEqual(lanes(selected), [{ lead: [], background: expectedBackground }]);
+        assert.deepEqual(lanes(selected), [{ lead: expectedLead, background: expectedBackground }]);
       }
     }
     console.log('pyaar real packet vault/picker/bridge/store/native models passed');
