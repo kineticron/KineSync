@@ -10003,12 +10003,16 @@ async function fetchFromLrcRed(track, { spotifyAccessToken = "" } = {}) {
         if (!/^\s*(?:<\?xml\b[^?]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<(?:(?:\w+):)?tt\b/i.test(content) || !/<(?:p|span)\b[^>]*\bbegin\s*=/i.test(content)) return null;
         const timings = [...content.matchAll(/\b(?:begin|end)\s*=\s*["']([^"']+)["']/gi)];
         if (!timings.some(match => parseTtmlTimeExpression(match[1]) > 0)) return null;
-        const parsed = trace ? arrivalSpan(trace, 0, 'parser', () => parseTtmlToLyrics(content)) : parseTtmlToLyrics(content);
+        const parseCandidateTtml = () => {
+          const parsed = parseTtmlToLyrics(content);
+          // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
+          if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
+            Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
+          }
+          return parsed;
+        };
+        const parsed = trace ? arrivalSpan(trace, 0, 'parser', parseCandidateTtml) : parseCandidateTtml();
         if (trace && parsed.lyrics) linkArrival(parsed.lyrics, trace);
-        // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
-        if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
-          Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
-        }
         if (!parsed.lyrics?.some(line => Number(line.lineEndTime) > Number(line.lineStartTime))) return null;
         const ttmlTrack = extractTtmlMetadata(content);
         const textIdentityMatch = recordingIdentityMatches(matchTrack, {
