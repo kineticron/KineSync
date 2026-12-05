@@ -35,8 +35,20 @@ function generate(input) {
         const trace = typeof __DEV__ !== 'undefined' && __DEV__ ? beginArrival(tracePacket, 'lrc-red') : undefined;
         const content = await fetchText(\`https://lrc.red/s/\${candidate.isrc}.ttml\`, { headers: lrcRedHeaders, arrivalTrace: trace });`,
       ).replace(
-        '        const parsed = parseTtmlToLyrics(content);',
-        `        const parsed = trace ? arrivalSpan(trace, 0, 'parser', () => parseTtmlToLyrics(content)) : parseTtmlToLyrics(content);
+        `        const parsed = parseTtmlToLyrics(content);
+        // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
+        if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
+          Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
+        }`,
+        `        const parseCandidateTtml = () => {
+          const parsed = parseTtmlToLyrics(content);
+          // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
+          if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
+            Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
+          }
+          return parsed;
+        };
+        const parsed = trace ? arrivalSpan(trace, 0, 'parser', parseCandidateTtml) : parseCandidateTtml();
         if (trace && parsed.lyrics) linkArrival(parsed.lyrics, trace);`,
       );
     }
