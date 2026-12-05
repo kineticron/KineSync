@@ -131,6 +131,75 @@ function releasePaint(style) {
   }
   return { release, phases };
 }
+// Decorate the host Skia boundary before the bundled voice imports it.
+function observeParagraphs(load) {
+  return name => {
+    const dependency = load(name);
+    if (name !== '@shopify/react-native-skia') return dependency;
+    const skia = dependency.Skia;
+    return { ...dependency, Skia: { ...skia, ParagraphBuilder: { Make(style, fonts) {
+      const builder = skia.ParagraphBuilder.Make(style, fonts);
+      const buildParagraph = builder.build.bind(builder);
+      builder.build = () => {
+        const paragraph = buildParagraph();
+        const layout = paragraph.layout.bind(paragraph);
+        paragraph.layout = width => {
+          layout(width);
+          paragraph.metrics = { width, height: paragraph.getHeight() };
+        };
+        paragraph.textStyle = style;
+        return paragraph;
+      };
+      return builder;
+    } } } };
+  };
+}
+function translationDrawing(tree, text, ancestors = []) {
+  if (!tree || typeof tree !== 'object') return undefined;
+  if (Array.isArray(tree)) {
+    for (const child of tree) {
+      const result = translationDrawing(child, text, ancestors);
+      if (result) return result;
+    }
+    return undefined;
+  }
+  const { children, ...props } = tree.props ?? {};
+  if (tree.type === 'Paragraph' && props.paragraph?.text === text) {
+    const { x, y, width, paragraph } = props;
+    // The translation is a declarative Skia paragraph. Capture its placement,
+    // style, and any enclosing clip, mask, transform, or paint layer.
+    return JSON.parse(JSON.stringify({ text, x, y, width, metrics: paragraph.metrics,
+      textStyle: paragraph.textStyle, ancestors }));
+  }
+  const { style, clip, mask, transform, origin, layer, invertClip, opacity } = props;
+  return translationDrawing(children, text, [...ancestors,
+    { type: tree.type, style, clip, mask, transform, origin, layer, invertClip, opacity }]);
+}
+function releaseTranslation(createVoiceHarness, code, spicy, arrivalContextModule) {
+  const observedCode = `require = (${observeParagraphs.toString()})(require);
+    performance = { now() { throw new Error('release voice read the measurement clock'); } };
+    ${code}`;
+  const harness = createVoiceHarness(observedCode, spicy, { arrivalContextModule });
+  const word = releaseWords()[0].word;
+  const voice = {
+    words: [{ text: word.text, starts: [word.start], ends: [word.end], weights: [word.text.length] }],
+    paintWords: [word], paintText: word.text, start: word.start, end: word.end,
+    translation: 'translation: cantamos',
+  };
+  const position = { value: 0 }, lineActive = { value: true }, blur = { value: 4 };
+  const render = () => harness.render(voice, { position, lineActive, blur });
+  render().props.onLayout({ nativeEvent: { layout: { width: 240 } } });
+  const phases = {};
+  for (const [phase, time, active] of [['before', 0, true], ['singing', 300, true],
+    ['after', 800, true], ['inactive', 850, false]]) {
+    position.value = time;
+    lineActive.value = active;
+    phases[phase] = translationDrawing(render(), voice.translation);
+    assert.ok(phases[phase], `populated translation is drawn in ${phase}`);
+  }
+  harness.unmount();
+  return phases;
+}
 (async () => {
   for (const style of ['amll', 'spicy']) {
     const { release, phases } = releasePaint(style);
@@ -207,6 +276,11 @@ function releasePaint(style) {
     const voice={words:[],paintWords:[],paintText:'',start:0,end:100,translation:''};
     after.render(voice).props.onLayout({nativeEvent:{layout:{width:240}}});
     assert.deepEqual(normalize(after.render(voice)),expected.voice[spicy], 'release voice layout and paint properties');
+    const style = spicy ? 'spicy' : 'amll';
+    const phases = releaseTranslation(createVoiceHarness, bundle(fs.readFileSync(voiceFile, 'utf8')), spicy, releaseAdapters);
+    for (const [phase, drawing] of Object.entries(phases)) {
+      assert.deepEqual(drawing, expected.translation[style][phase], `release ${style} ${phase} translation placement and paint`);
+    }
   }
   const {harness}=require('./check-native-translation-scroll.cjs');
   const viewFile=path.join(directory,'native-lyrics-view.tsx');
