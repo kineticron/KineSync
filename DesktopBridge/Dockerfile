@@ -93,7 +93,13 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
     tar -xzf /tmp/spicetify.tar.gz -C /opt/spicetify && \
     chmod 0755 /opt/spicetify/spicetify && \
     ln -s /opt/spicetify/spicetify /usr/local/bin/spicetify && \
-    cp /opt/kinesync-assets/adblock.js /opt/kinesync-spicetify-home/.config/spicetify/Extensions/adblock.js && \
+    adblock_source=/opt/kinesync-assets/adblock.js && \
+    adblock_extension=/opt/kinesync-spicetify-home/.config/spicetify/Extensions/adblock.js && \
+    test "$(grep -Fo 'await e.disable(),await t?.disableLeaderboard()' "$adblock_source" | wc -l)" -eq 1 && \
+    sed 's/await e\.disable(),await t?\.disableLeaderboard()/await e?.disable(),await t?.disableLeaderboard()/' \
+      "$adblock_source" > "$adblock_extension" && \
+    printf '%s  %s\n' 33d07a957e14cac6cc1cb0d032cf0e38b195875eac64d259daa9309ff0649261 "$adblock_extension" \
+      | sha256sum -c - && \
     unzip -q /tmp/spicetify-marketplace.zip -d /tmp/spicetify-marketplace && \
     mv /tmp/spicetify-marketplace/marketplace-dist \
       /opt/kinesync-spicetify-home/.config/spicetify/CustomApps/marketplace && \
