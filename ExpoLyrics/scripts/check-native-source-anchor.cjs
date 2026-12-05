@@ -41,7 +41,7 @@ async function main() {
 
   function runtime(development = false) {
     let wall = epoch, mono = 1000;
-    const sockets = [], requests = [];
+    const sockets = [], requests = [], requestUrls = [];
     class Socket {
       static OPEN = 1;
       readyState = 1;
@@ -54,7 +54,10 @@ async function main() {
     vm.runInNewContext(bundle.outputFiles[0].text, { module, exports: module.exports, require,
       __DEV__: development, console: { log() {}, debug() {}, warn() {}, error() {} },
       process: { env: { NODE_ENV: 'test' } }, Buffer, TextDecoder, TextEncoder, URL, AbortController,
-      WebSocket: Socket, fetch: () => new Promise(resolve => requests.push(resolve)),
+      WebSocket: Socket, fetch: url => new Promise(resolve => {
+        requestUrls.push(url);
+        requests.push(resolve);
+      }),
       Date: class extends Date { static now() { return wall; } }, performance: { now: () => mono },
       setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} });
     const { detectorPacket, SpotifyDetector, usePlaybackStore: store } = module.exports;
@@ -65,7 +68,7 @@ async function main() {
       receivedAt: wall, positionTimestampMs: epoch - 10000, sourceServerTimestampMs: epoch,
       positionObservedAt: { wallMs: wall, monotonicMs: mono }, ...extra });
     const packet = (extra = {}) => detectorPacket(sample(extra), wall, mono);
-    return { store, sample, packet, sockets, requests,
+    return { store, sample, packet, sockets, requests, requestUrls,
       createDetector() {
         const accepted = [];
         let captureId, lastConfiguredId;
@@ -100,6 +103,7 @@ async function main() {
           const previous = requests.length;
           sockets.at(-1).event({ headers: { 'Spotify-Connection-Id': id } });
           assert.equal(requests.length, previous + 1, 'Dealer connection starts registration');
+          assert.equal(detector.health.controlsEnabled, false, 'registration request alone does not authorize controls');
           requests.at(-1)(registration(raw(extra)));
           await flush();
           assert(detector.health.controlsEnabled, 'registration proves current playback');
@@ -360,21 +364,36 @@ async function main() {
       nextClient.detector.clear(); client.detector.clear();
     });
   }
-  for (const change of ['none', 'auth', 'observer-route', 'dealer-route']) {
-    await testAsync(`actual-client-foreground-cache-scope-${change}`, async () => {
+  for (const scenario of ['cached', 'expired', 'auth', 'observer-route', 'dealer-route']) {
+    await testAsync(`actual-client-foreground-${scenario}-scope`, async () => {
       const r = runtime(), client = r.createDetector(); client.start(); await client.register('connection-initial');
       const oldScope = client.accepted.at(-1).sourceClockScope; assert(oldScope);
       const retiredCapture = client.captureId;
       client.detector.setEnabled(false);
+      if (scenario !== 'cached') r.at(3600000);
       const before = client.accepted.length; client.detector.setEnabled(true);
       assert.equal(client.accepted.length, before + 1, 'foreground republishes existing cache once');
       const replay = client.accepted.at(-1);
       assert.equal(replay.sourceClockScope, undefined, 'cached state must not certify a retired socket');
       assert.equal(r.packet(replay).sourceClockScope, replay.sourceClockScope);
       assert.equal(client.capture({ type: 'credentials', authenticated: true, token: 'retired-capture' }, retiredCapture), false);
-      client.configure(change);
+      if (scenario === 'cached') {
+        assert.equal(client.captureId, retiredCapture, 'valid cache reconnects without a new capture');
+        assert.equal(r.sockets.length, 2, 'valid cache opens a replacement socket');
+        assert.equal(r.sockets[1].url, r.sockets[0].url, 'cached reconnect uses the verified session');
+      } else {
+        assert.notEqual(client.captureId, retiredCapture, 'expired cache requires fresh capture');
+        assert.equal(r.sockets.length, 1, 'expired credentials cannot open a replacement socket');
+        assert.equal(client.detector.health.controlsEnabled, false);
+        client.configure(scenario === 'expired' ? 'none' : scenario);
+      }
+      assert.equal(r.requests.length, 1, 'foreground must await the new Dealer connection ID');
+      assert.equal(client.accepted.length, before + 1, 'only cached display playback is available before registration');
       assert.equal(client.detector.health.controlsEnabled, false);
       await client.register('connection-foreground');
+      assert.equal(new URL(r.requestUrls.at(-1)).hostname,
+        scenario === 'observer-route' ? 'spclient2.spotify.com' : 'spclient.spotify.com');
+      assert.equal(client.accepted.length, before + 2, 'current registration publishes a fresh observation');
       const freshScope = client.accepted.at(-1).sourceClockScope;
       assert(freshScope); assert.notEqual(freshScope, oldScope);
       client.detector.clear();
