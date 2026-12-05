@@ -41,7 +41,7 @@ function boundaryReaction(callbackName, context) {
 
 // Run the production hook block through dependency-aware effect setup/cleanup
 // and a deterministic JS timer queue. This does not emulate UIKit or Reanimated.
-function mount(initialAppState = 'active', overrides = {}) {
+function mount(initialAppState = 'active', overrides = {}, { queueTargetWrites = false } = {}) {
   const state = {
     controlsVisible: true, controlsInteractive: true, dockClockParked: false, dockRevealGeneration: 0, liveReducedMotion: false, isLandscape: false,
     fullscreenAlbumMode: false, autoHidePlaybackControls: true,
@@ -50,6 +50,8 @@ function mount(initialAppState = 'active', overrides = {}) {
   };
   let dirty = false, cursor = 0, pending = [], now = 0, timerId = 0, api;
   let subscriptions = 0, hidden = 0;
+  let visibleTarget = 1;
+  const targetWrites = [];
   const hooks = [], timers = new Map(), listeners = new Set();
   const ref = current => ({ current });
   const foregroundInitializer = declarations.controlsForeground?.arguments[0].getText(ast);
@@ -67,7 +69,14 @@ function mount(initialAppState = 'active', overrides = {}) {
     dockClockParkedRef: ref(false), dockRevealPending: ref(false),
     controlsOpacity: progress,
     controlsStageProgress: { current: 1, get() { return this.current; }, set value(value) { this.current = value; } },
-    controlsTarget: { current: 1, get() { return this.current; }, set(value) { this.current = value; if (!value) hidden++; } },
+    controlsTarget: {
+      get: () => visibleTarget,
+      set(value) {
+        if (!value) hidden++;
+        if (queueTargetWrites) targetWrites.push(value);
+        else visibleTarget = value;
+      },
+    },
     controlsIdleTimerRef: ref(null), scheduleControlsHideRef: ref(() => {}), showControlsRef: ref(() => {}),
     isLandscapeRef: ref(state.isLandscape), fullscreenAlbumModeRef: ref(false),
     autoHidePlaybackControlsRef: ref(true), landscapeArtControlsVisibleRef: ref(false),
@@ -133,6 +142,9 @@ function mount(initialAppState = 'active', overrides = {}) {
   flush();
   return {
     state, context, timers,
+    deliverTargetWrites() {
+      for (const value of targetWrites.splice(0)) visibleTarget = value;
+    },
     get hidden() { return hidden; }, get subscriptions() { return subscriptions; },
     get interactionCallback() { return api.handleControlsInteraction; },
     change(patch) { Object.assign(state, patch); flush(); },
@@ -206,6 +218,28 @@ assert.equal(batched.state.dockClockParked, false, 'a prior hide receipt cannot 
 park(secondHide);
 assert.equal(batched.state.dockClockParked, true);
 batched.unmount();
+
+const queued = mount('active', {}, { queueTargetWrites: true });
+queued.tick(2500);
+queued.deliverTargetWrites();
+const parkQueued = evaluate(declarations.parkDockClockIfClipped.arguments[0].getText(ast), queued.context);
+parkQueued(queued.context.dockHideGeneration.value);
+queued.change({});
+assert.equal(queued.state.dockClockParked, true);
+queued.context.showControls();
+assert.equal(queued.context.controlsOpacity.value, 0, 'the clip stays shut until the wake commit');
+queued.change({});
+assert.equal(queued.context.controlsTarget.get(), 0, 'the UI still reports the old hidden target after the wake commit');
+assert.equal(queued.state.controlsInteractive, true);
+queued.deliverTargetWrites(); // The shared value delivery does not trigger a React render.
+assert.equal(queued.context.controlsTarget.get(), 1);
+assert.equal(queued.context.controlsOpacity.value, 1, 'wake reveals even while the shared target write is queued');
+queued.interact();
+queued.change({ fullscreenAlbumMode: true });
+queued.change({ fullscreenAlbumMode: false });
+assert.equal(queued.context.controlsOpacity.value, 1, 'interaction and fullscreen preserve the reveal');
+assert.equal(queued.state.controlsInteractive, true);
+queued.unmount();
 
 {
   let parked = false;
