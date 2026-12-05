@@ -30,15 +30,16 @@ function load(storage,now=()=>stamp){
 }
 const asyncSettingsKey='kinesync_mobile_lyrics_settings', logoutKey='kinesync_spotify_logged_out';
 const secureSettingsKey='kinesync_mobile_lyrics_secure_v1', bearerKey='kinesync.spotify.verified-bearer';
-function storage({holdReads=false, logoutMarker=null, bearerRecord=null}={}){
+function storage({holdReads=false, logoutMarker=null, bearerRecord=null, failedReadKey}={}){
  const reads=[];
  const pending=new Map([asyncSettingsKey,logoutKey,secureSettingsKey,bearerKey].map(key=>[key,deferred()]));
  async function read(key,value){
   reads.push(key);
   if(holdReads)await pending.get(key).promise;
+  if(key===failedReadKey)throw Error(`Read unavailable: ${key}`);
   return value;
  }
- let disk=JSON.stringify({spotifyWebToken:'stored-spotify-token',musixmatchAnonymousUserToken:oldToken,musixmatchAnonymousAppId:'mac-ios-v2.0',musixmatchAnonymousProfileId:'mac-ios-v2.0@apic-appmobile',musixmatchAnonymousFetchedAt:stamp-1000});
+ let disk=JSON.stringify({spotifyWebToken:'stored-spotify-token',spotifyWebTokenExpiresAt:stamp+60_000,musixmatchAnonymousUserToken:oldToken,musixmatchAnonymousAppId:'mac-ios-v2.0',musixmatchAnonymousProfileId:'mac-ios-v2.0@apic-appmobile',musixmatchAnonymousFetchedAt:stamp-1000});
  const writes=[];let blocked=true,plaintextWrites=0,fetches=0;
  return {
   writes,reads,releaseRead(key){pending.get(key).resolve();},get disk(){return JSON.parse(disk);},get fetches(){return fetches;},get plaintextWrites(){return plaintextWrites;},
@@ -57,6 +58,11 @@ function storage({holdReads=false, logoutMarker=null, bearerRecord=null}={}){
   }},
   async fetch(){fetches++;return {ok:true,status:200,json:async()=>({message:{header:{status_code:200},body:{user_token:oldToken}}})};},
  };
+}
+function assertMaskedSettings(settings){
+ assert.equal(settings.spotifyWebToken,'');
+ assert.equal(settings.spotifyWebTokenExpiresAt,0);
+ assert.equal(settings.musixmatchAnonymousUserToken,oldToken);
 }
 test('actual native settings serialize rejection with concurrent token/Spotify writes and reject resurrection after restart',async()=>{
  const disk=storage({holdReads:true}),app=load(disk);
@@ -77,9 +83,12 @@ test('actual native settings serialize rejection with concurrent token/Spotify w
   await flush();
   assert.equal(completed,0,'settings stay pending until the logout barrier is resolved');
  }
+ assertMaskedSettings(app.settings.getCachedMobileLyricsSettings());
  disk.releaseRead(bearerKey);
  const [initial,...joined]=await Promise.all([first,second,third]);
  assert.equal(initial.spotifyWebToken,'stored-spotify-token');
+ assert.equal(initial.spotifyWebTokenExpiresAt,stamp+60_000);
+ assert.deepEqual(app.settings.getCachedMobileLyricsSettings(),initial);
  assert.equal(initial.musixmatchAnonymousUserToken,oldToken);
  for(const settings of joined)assert.deepEqual(settings,initial);
  assert.deepEqual(disk.reads,expectedReads);
@@ -107,9 +116,23 @@ for(const [name,records] of [
  ['secure logout tombstone',{bearerRecord:'logged-out'}],
 ])test(`${name} masks persisted Spotify credentials independently`,async()=>{
  const disk=storage(records),app=load(disk);
- const settings=await app.settings.getMobileLyricsSettings();
- assert.equal(settings.spotifyWebToken,'');
- assert.equal(settings.musixmatchAnonymousUserToken,oldToken);
+ assertMaskedSettings(await app.settings.getMobileLyricsSettings());
+ assertMaskedSettings(app.settings.getCachedMobileLyricsSettings());
+ assert.equal(disk.disk.spotifyWebToken,'stored-spotify-token');
+ assert.equal(disk.writes.length,0);
+});
+for(const [name,failedReadKey,otherBarrierKey] of [
+ ['AsyncStorage logout marker',logoutKey,bearerKey],
+ ['secure verified bearer',bearerKey,logoutKey],
+])test(`${name} read failure keeps persisted Spotify credentials masked`,async()=>{
+ const disk=storage({holdReads:true,failedReadKey}),app=load(disk);
+ const settings=app.settings.getMobileLyricsSettings();
+ for(const key of [asyncSettingsKey,secureSettingsKey,otherBarrierKey])disk.releaseRead(key);
+ await flush();
+ assertMaskedSettings(app.settings.getCachedMobileLyricsSettings());
+ disk.releaseRead(failedReadKey);
+ assertMaskedSettings(await settings);
+ assertMaskedSettings(app.settings.getCachedMobileLyricsSettings());
  assert.equal(disk.disk.spotifyWebToken,'stored-spotify-token');
  assert.equal(disk.writes.length,0);
 });
