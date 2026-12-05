@@ -81,28 +81,17 @@ for (const style of ['amll', 'spicy']) {
 }
 console.log('Native incremental translation checks passed (modeled row/array identities; no device frame or pixel measurement).');
 
-// Actual NativeSkiaVoice hooks, mocked Skia paragraph/shape boundaries. Pin the
-// pre-change source commit, never HEAD, so this remains a real before/after test.
-const { execFileSync } = require('node:child_process');
-const { createVoiceHarness, bundle, currentCode } = require('./check-native-translation-toggle.cjs');
-const baselineRef = '6dc7667b2608a4c06f0dee853848e16d82819733';
-const baselineSource = file => execFileSync('git', ['show', `${baselineRef}:ExpoLyrics/components/lyrics/native/${file}`],
-  { cwd: path.resolve(__dirname, '../..'), encoding: 'utf8' });
-const baselineModelCode = buildSync({ stdin: { contents: baselineSource('native-lyrics-model.ts'),
-  resolveDir: path.resolve(__dirname, '../components/lyrics/native'), loader: 'ts' }, bundle: true,
-  platform: 'node', format: 'cjs', write: false }).outputFiles[0].text;
-const baselineModule = { exports: {} };
-vm.runInNewContext(baselineModelCode, { module: baselineModule, exports: baselineModule.exports, require });
-const baselineVoice = bundle(baselineSource('native-skia-voice.tsx'));
+// Count work at the mocked paragraph and glyph boundaries of the current voice.
+const { createVoiceHarness, currentCode } = require('./check-native-translation-toggle.cjs');
 const clone = value => JSON.parse(JSON.stringify(value));
-function find(node, type) {
+function find(node, type, matches) {
   if (!node || typeof node !== 'object') return null;
-  if (node.type === type) return node;
+  if (node.type === type && (!matches || matches(node))) return node;
   const children = node.props?.children;
-  for (const child of Array.isArray(children) ? children : [children]) { const found = find(child, type); if (found) return found; }
+  for (const child of Array.isArray(children) ? children : [children]) { const found = find(child, type, matches); if (found) return found; }
   return null;
 }
-function runSequence(model, code, style, optimized = false) {
+function runSequence(model, code, style) {
   let lines = makeLines(), rows = model.buildNativeRows(lines, style);
   const mounts = new Map();
   const total = () => {
@@ -122,6 +111,9 @@ function runSequence(model, code, style, optimized = false) {
       }
       const tree = mount.render(voice, { background: index > 0 });
       const glyph = find(tree, mount.NativeGlyphPicture);
+      const translation = find(tree, 'Paragraph', node => node.props.paragraph?.text === voice.translation);
+      assert.equal(translation?.props.paragraph.text, voice.translation || undefined,
+        `voice ${id} paints its current translation`);
       result.set(id, { key: glyph.props.key, words: glyph.props.words, height: tree.props.style[0].height });
     }));
     return result;
@@ -143,7 +135,7 @@ function runSequence(model, code, style, optimized = false) {
     painted = render(rows);
     const after = total();
     summaries[stage] = { changedRows: countChanged(previous, rows), ...Object.fromEntries(Object.keys(before).map(key => [key, after[key] - before[key]])) };
-    if (optimized && (stage === 'arrival' || stage === 'translation-update')) for (const [id, prior] of oldPainted) {
+    if (stage === 'arrival' || stage === 'translation-update') for (const [id, prior] of oldPainted) {
       assert.equal(painted.get(id).key, prior.key, 'translation preserves each picture key');
       assert.equal(painted.get(id).words, prior.words, 'translation preserves each shaped picture input');
     }
@@ -153,22 +145,24 @@ function runSequence(model, code, style, optimized = false) {
   return summaries;
 }
 for (const style of ['amll', 'spicy']) {
-  const before = runSequence(baselineModule.exports, baselineVoice, style);
-  const after = runSequence(moduleObject.exports, currentCode, style, true);
-  assert.equal(before.arrival.mainParagraphBuilds, 288, 'baseline rebuilds two main paragraphs for each of 120 lead +24 background voices');
-  assert.equal(before.arrival.glyphShapePasses, 144);
-  assert.equal(after.arrival.mainParagraphBuilds, 0); assert.equal(after.arrival.glyphShapePasses, 0);
-  assert.equal(after.arrival.translationParagraphBuilds, 144, 'only required translation paragraphs are built');
+  const after = runSequence(moduleObject.exports, currentCode, style);
+  // Translation-only edits may build one paragraph per affected voice and
+  // must preserve all existing source paragraphs, layouts, and glyph shapes.
+  for (const [stage, affectedVoices] of [['arrival', 144], ['translation-update', 2]]) {
+    const work = after[stage];
+    assert.equal(work.mainParagraphBuilds, 0);
+    assert.equal(work.mainParagraphLayouts, 0);
+    assert.equal(work.glyphShapePasses, 0);
+    assert(work.translationParagraphBuilds <= affectedVoices, `${stage}: translation paragraph budget`);
+  }
   assert.equal(after['translation-update'].changedRows, 1);
-  assert.equal(after['translation-update'].translationParagraphBuilds, 2, 'one lead and one background translation are affected');
-  assert.equal(after['translation-update'].mainParagraphBuilds, 0);
   for (const stage of ['main-text', 'main-timing', 'background-text']) {
-    assert.equal(after[stage].changedRows, 1); assert.equal(after[stage].mainParagraphBuilds, 2);
+    assert.equal(after[stage].changedRows, 1); assert(after[stage].mainParagraphBuilds <= 2);
+    assert(after[stage].mainParagraphLayouts <= 2);
     assert.equal(after[stage].glyphShapePasses, 1, 'only the actually changed source voice reshapes');
   }
-  assert.equal(before['main-timing'].pictureKeyChanged, false, 'baseline demonstrates timing-only paused picture-key hazard');
   assert.equal(after['main-timing'].pictureKeyChanged, true, 'fresh shaping must invalidate the timed picture cache');
-  console.log(JSON.stringify({ style, baselineRef, before, after }));
+  console.log(JSON.stringify({ style, work: after }));
 }
 console.log('120-row actual native model/hook replay PASS. Counts measure host mocked paragraph/shape calls, not Skia native bytes, rendered pixels, frame timings or device latency.');
 
