@@ -3,11 +3,12 @@ import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 // Actual detector emit -> detectorPacket -> playback-store path. Only platform
 // storage/AppState are stubbed; no browser/WebView path is bundled.
-const bundle = await build({ stdin: { resolveDir: process.cwd(), contents: `
+const bundle = await build({ stdin: { resolveDir: fileURLToPath(new URL('../', import.meta.url)), contents: `
 export { SpotifyDetector } from './lib/spotify-detector/client';
 export { DealerDeliveryBaseline } from './lib/spotify-detector/dealer-delivery-baseline';
 export { logDealerDeliveryDecision } from './lib/spotify-detector/dealer-delivery-experiment-log';
@@ -26,13 +27,24 @@ const epoch = 1_800_000_000_000;
 let wall = epoch, mono = 1000;
 const consoleLines = [];
 const module = { exports: {} };
+const timeouts = new Map();
+let timeoutId = 0;
+const timers = {
+  setTimeout(callback, delay) {
+    assert.ok(Number.isFinite(delay) && delay > 0);
+    const id = ++timeoutId;
+    timeouts.set(id, { callback, deadline: mono + delay });
+    return id;
+  },
+  clearTimeout(id) { timeouts.delete(id); },
+};
 runInNewContext(bundle.outputFiles[0].text, { module, exports: module.exports,
   require: createRequire(import.meta.url), __DEV__: true,
   process: { env: { NODE_ENV: 'development' } }, console: { log(...args) { consoleLines.push(args.join(' ')); }, warn() {}, error() {} },
   Date: class extends Date { static now() { return wall; } }, performance: { now: () => mono },
   fetch: () => { throw new Error('Toggle must not make Spotify requests'); },
-  setTimeout: () => { throw new Error('No timers expected'); }, setInterval: () => { throw new Error('No timers expected'); },
-  clearTimeout() {}, clearInterval() {}, AbortController, TextDecoder, TextEncoder, URL, Buffer,
+  ...timers, setInterval: () => { throw new Error('No timers expected'); },
+  clearInterval() {}, AbortController, TextDecoder, TextEncoder, URL, Buffer,
 });
 const api = module.exports;
 // Execute the same compiled source in release mode, including detector/model/packet/store.
@@ -370,6 +382,7 @@ const detector = new api.SpotifyDetector({ sample: s => {
   store.getState().ingestPacket(api.detectorPacket(s), 'mobile');
 }, ready() {}, status() {}, sessionNeeded() {}, authenticated() {} });
 detector.setEnabled(true);
+assert.equal(timeouts.size, 1, "capture schedules one deadline");
 
 function state(serverMs, playerMs, positionMs = 10000) {
   return { server_timestamp_ms: serverMs, active_device_id: 'synthetic-device', player_state: {
@@ -460,5 +473,6 @@ assert.equal(malformedDecision.reason, 'registration-server-before-player-timest
 assert.equal(malformedDecision.excessMs, undefined, 'invalid timestamp fallback remains uncorrected');
 
 detector.clear();
+assert.equal(timeouts.size, 0, "clearing the detector cancels capture deadlines");
 
 console.log('Spotify delivery checks passed: dev/release correction, safety fallbacks, duplicate suppression and bounded dev-only diagnostics.');
