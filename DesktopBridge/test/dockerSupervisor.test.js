@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const { load } = require("js-yaml");
 
 const sessionPath = path.join(
   __dirname,
@@ -25,6 +26,7 @@ const launcherPath = path.join(
 );
 const repositoryRoot = path.join(__dirname, "..", "..");
 
+// Shell and PowerShell wiring contracts require a real container and Windows to verify runtime behavior.
 test("Docker uses seamless Xpra windows instead of a VNC desktop", () => {
   const launcher = fs.readFileSync(launcherPath, "utf8");
 
@@ -95,7 +97,12 @@ test("Compose exposes only seamless windows and the pairing bridge", () => {
     "utf8",
   );
 
-  assert.match(compose, /KINESYNC_UI_PORT:-14500/);
-  assert.match(compose, /KINESYNC_BRIDGE_BIND_ADDRESS:-0\.0\.0\.0}:3001:3001/);
-  assert.doesNotMatch(compose, /KINESYNC_WEB_|CUSTOM_USER|PASSWORD|3000|3443|vnc|kasm/i);
+  const config = load(compose);
+  assert.deepEqual(Object.keys(config.services), ["kinesync"]);
+  const service = config.services.kinesync;
+  assert.deepEqual(service.ports, [
+    "${KINESYNC_UI_BIND_ADDRESS:-127.0.0.1}:${KINESYNC_UI_PORT:-14500}:14500",
+    "${KINESYNC_BRIDGE_BIND_ADDRESS:-0.0.0.0}:3001:3001",
+  ]);
+  assert.doesNotMatch(JSON.stringify(config), /KINESYNC_WEB_|CUSTOM_USER|PASSWORD|3000|3443|vnc|kasm/i);
 });
