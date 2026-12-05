@@ -11,7 +11,7 @@ const root = path.resolve(__dirname, '..');
 const cache = new Map();
 const effects = [], focusEffects = [], timings = [], jsQueue = [], styles = [];
 const listeners = new Set(), appListeners = new Set();
-let state = { playbackPosition: 2000, anchorPositionMs: 2000, anchorMonotonicMs: 2000, isPlaying: true };
+let state = { lyrics: [], playbackPosition: 2000, anchorPositionMs: 2000, anchorMonotonicMs: 2000, isPlaying: true };
 let gesture;
 let playbackTime = 3000;
 const clock = { now: () => playbackTime };
@@ -55,6 +55,8 @@ function worklet(fn) {
   const names = arrayClosure ? /(?:var|let|const)\s*\[([^\]]*)\]\s*=\s*this\.__closure/.exec(fn.__initData.code)?.[1].split(',') ?? [] : [];
   const closure = arrayClosure ? [] : {};
   for (const [key, value] of Object.entries(fn.__closure ?? {})) {
+    assert.ok(!React.isValidElement(value) && !(Array.isArray(value) && value.some(React.isValidElement)),
+      'Worklets must not capture React elements or their Fiber owners');
     const name = arrayClosure ? names[Number(key)]?.trim() : key;
     // Non-worklet functions cross as opaque remote references; only runOnJS
     // can call them. Direct invocation on the UI runtime would fail this test.
@@ -73,10 +75,10 @@ const mocks = {
   'expo-router': { useFocusEffect: (effect) => focusEffects.push(effect) },
   'expo-haptics': { selectionAsync: async () => {} },
   '@react-native-vector-icons/ionicons': Primitive,
-  '@/store/playback-store': { usePlaybackStore: {
+  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), {
     getState: () => state,
     subscribe: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
-  } },
+  }) },
   '@/components/ui/native-touchable': { NativeTouchable: Primitive },
   'react-native-gesture-handler': { GestureDetector: Primitive, Gesture: { Pan: () => {
     gesture = {};
@@ -90,6 +92,7 @@ const mocks = {
     __esModule: true,
     default: { View: Primitive, createAnimatedComponent: () => Primitive },
     Easing: { linear: (x) => x },
+    useReducedMotion: () => true,
     useSharedValue: (value) => React.useRef(sharedValue(value)).current,
     useDerivedValue: (cb) => ({ get value() { return worklet(cb)(); } }),
     useAnimatedStyle: (cb) => { const compute = worklet(cb); styles.push(compute); return compute(); },
@@ -124,25 +127,10 @@ function beginGesture(event) {
 function load(relative) {
   const filename = path.resolve(root, relative);
   if (cache.has(filename)) return cache.get(filename).exports;
-  let source = fs.readFileSync(filename, 'utf8');
-  if (relative.endsWith('playback-controls.tsx')) source += '\nexport { PlaybackTimeline };';
-  const transformed = babel.transformSync(source, {
-    ast: true,
+  const code = babel.transformSync(fs.readFileSync(filename, 'utf8'), {
     filename, babelrc: false, configFile: false, presets: ['babel-preset-expo'],
     caller: { name: 'metro', platform: 'ios', supportsStaticESM: false }, envName: 'production',
-  });
-  if (relative.endsWith('playback-controls.tsx')) {
-    babel.traverse(transformed.ast, {
-      AssignmentExpression({ node }) {
-        if (node.left.type !== 'MemberExpression' || node.left.property.name !== '__closure') return;
-        const captures = node.right.type === 'ObjectExpression' ? node.right.properties : node.right.type === 'ArrayExpression' ? node.right.elements : [];
-        for (const property of captures) {
-          assert.notEqual(property?.key?.name ?? property?.name, 'fullscreenActions', 'UI worklets must not serialize React elements or their Fiber owners');
-        }
-      },
-    });
-  }
-  const code = transformed.code;
+  }).code;
   const module = { exports: {} };
   cache.set(filename, module);
   const localRequire = (name) => {
@@ -222,7 +210,29 @@ update({ isPlaying: true, anchorPositionMs: 5000 });
   update({ isPlaying: true, anchorPositionMs: 5000 });
 }
 
-const { PlaybackTimeline } = load('components/lyrics/playback-controls.tsx');
+const { PlaybackControls } = load('components/lyrics/playback-controls.tsx');
+// Find the timeline through the actual controls tree. The fullscreen action
+// is also passed through the real render so the worklet boundary sees any
+// accidental JSX capture.
+const fullscreenActions = React.createElement('button', null, 'Show lyrics');
+function findTimeline(node) {
+  if (!React.isValidElement(node)) return undefined;
+  if (node.props.interactionAllowed && Object.hasOwn(node.props, 'seekEpoch') && node.props.durationMs) return node.type;
+  for (const child of React.Children.toArray(node.props.children)) {
+    const found = findTimeline(child);
+    if (found) return found;
+  }
+}
+let PlaybackTimeline;
+function ObserveControls(props) {
+  const tree = PlaybackControls.type(props);
+  PlaybackTimeline = findTimeline(tree);
+  return tree;
+}
+assert.match(renderToStaticMarkup(React.createElement(ObserveControls, {
+  durationMs: 100000, fullscreenAlbumMode: true, fullscreenAlbumProgress: { value: 1 }, fullscreenActions,
+})), /Show lyrics/);
+assert.ok(PlaybackTimeline, 'Playback controls render the scrub timeline');
 let sought = null, preview = null;
 let previewAnchor;
 const previewListeners = new Set();
