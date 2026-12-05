@@ -1,0 +1,396 @@
+{
+  "voice": {
+    "false": {
+      "type": "Animated.View",
+      "props": {
+        "style": [
+          {
+            "height": 42
+          },
+          {}
+        ],
+        "onLayout": "function",
+        "children": {
+          "type": "Canvas",
+          "props": {
+            "pointerEvents": "none",
+            "style": [
+              {
+                "position": "absolute",
+                "left": -64,
+                "right": -64,
+                "top": -64
+              },
+              {
+                "height": 170
+              }
+            ],
+            "children": {
+              "type": "Group",
+              "props": {
+                "transform": [
+                  {
+                    "translateY": 62
+                  },
+                  {
+                    "translateX": 64
+                  }
+                ],
+                "children": {
+                  "type": "Group",
+                  "props": {
+                    "children": {
+                      "type": "Group",
+                      "props": {
+                        "layer": {
+                          "type": "Paint",
+                          "props": {
+                            "children": {
+                              "type": "Blur",
+                              "props": {
+                                "blur": {
+                                  "value": 0
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "children": [
+                          {
+                            "type": "Group",
+                            "props": {
+                              "transform": [
+                                {
+                                  "translateY": 0
+                                }
+                              ],
+                              "children": {
+                                "type": "function",
+                                "props": {
+                                  "key": "0:100:1",
+                                  "words": [],
+                                  "width": 227.2,
+                                  "height": 42,
+                                  "position": {
+                                    "value": 100
+                                  },
+                                  "active": {
+                                    "value": true
+                                  },
+                                  "spicy": false,
+                                  "background": false,
+                                  "fontSize": 32,
+                                  "lineEnd": 100,
+                                  "lineMotion": {
+                                    "value": {
+                                      "scale": 1,
+                                      "bright": 0.9,
+                                      "dark": 0.3
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          null
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "true": {
+      "type": "Animated.View",
+      "props": {
+        "style": [
+          {
+            "height": 42
+          },
+          {}
+        ],
+        "onLayout": "function",
+        "children": {
+          "type": "Canvas",
+          "props": {
+            "pointerEvents": "none",
+            "style": [
+              {
+                "position": "absolute",
+                "left": -64,
+                "right": -64,
+                "top": -64
+              },
+              {
+                "height": 170
+              }
+            ],
+            "children": {
+              "type": "Group",
+              "props": {
+                "transform": [
+                  {
+                    "translateY": 63
+                  },
+                  {
+                    "translateX": 64
+                  }
+                ],
+                "children": {
+                  "type": "Group",
+                  "props": {
+                    "children": {
+                      "type": "Group",
+                      "props": {
+                        "layer": {
+                          "type": "Paint",
+                          "props": {
+                            "children": {
+                              "type": "Blur",
+                              "props": {
+                                "blur": {
+                                  "value": 0
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "children": [
+                          {
+                            "type": "Group",
+                            "props": {
+                              "transform": [
+                                {
+                                  "translateY": 0
+                                }
+                              ],
+                              "children": {
+                                "type": "function",
+                                "props": {
+                                  "key": "0:100:1",
+                                  "words": [],
+                                  "width": 240,
+                                  "height": 42,
+                                  "position": {
+                                    "value": 100
+                                  },
+                                  "active": {
+                                    "value": true
+                                  },
+                                  "spicy": true,
+                                  "background": false,
+                                  "fontSize": 32,
+                                  "lineEnd": 100,
+                                  "lineMotion": {
+                                    "value": {
+                                      "scale": 1,
+                                      "bright": 0.9,
+                                      "dark": 0.3
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          null
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "view": {
+    "amll:flash": {
+      "types": [
+        "View",
+        "FontProvider",
+        "ScrollProvider",
+        "FlashList"
+      ],
+      "padding": {
+        "paddingTop": 150,
+        "paddingBottom": 800
+      },
+      "rows": [
+        [
+          0,
+          "fixture",
+          0,
+          1500
+        ],
+        [
+          1,
+          "next",
+          2000,
+          3500
+        ]
+      ]
+    },
+    "amll:flat": {
+      "types": [
+        "View",
+        "FontProvider",
+        "ScrollProvider",
+        "FlatList"
+      ],
+      "padding": {
+        "paddingTop": 150,
+        "paddingBottom": 800
+      },
+      "rows": [
+        [
+          0,
+          "fixture",
+          0,
+          1500
+        ],
+        [
+          1,
+          "next",
+          2000,
+          3500
+        ]
+      ]
+    },
+    "spicy:flash": {
+      "types": [
+        "View",
+        "FontProvider",
+        "ScrollProvider",
+        "FlashList"
+      ],
+      "padding": {
+        "paddingTop": 150,
+        "paddingBottom": 800
+      },
+      "rows": [
+        [
+          0,
+          "fixture",
+          0,
+          1500
+        ],
+        [
+          1,
+          "next",
+          2000,
+          3500
+        ]
+      ]
+    },
+    "spicy:flat": {
+      "types": [
+        "View",
+        "FontProvider",
+        "ScrollProvider",
+        "FlatList"
+      ],
+      "padding": {
+        "paddingTop": 150,
+        "paddingBottom": 800
+      },
+      "rows": [
+        [
+          0,
+          "fixture",
+          0,
+          1500
+        ],
+        [
+          1,
+          "next",
+          2000,
+          3500
+        ]
+      ]
+    }
+  },
+  "picture": [
+    [],
+    [
+      "save",
+      "translate",
+      "translate",
+      "scale",
+      "translate",
+      "save",
+      "saveLayer",
+      "drawPicture",
+      "restore",
+      "clipPath",
+      "drawGlyphs",
+      "restore",
+      "restore"
+    ],
+    [
+      "save",
+      "translate",
+      "translate",
+      "scale",
+      "translate",
+      "save",
+      "saveLayer",
+      "drawPicture",
+      "restore",
+      "clipPath",
+      "drawGlyphs",
+      "restore",
+      "restore"
+    ],
+    [
+      "save",
+      "translate",
+      "translate",
+      "scale",
+      "translate",
+      "save",
+      "saveLayer",
+      "drawPicture",
+      "restore",
+      "clipPath",
+      "drawGlyphs",
+      "restore",
+      "restore"
+    ],
+    [
+      "save",
+      "translate",
+      "translate",
+      "scale",
+      "translate",
+      "save",
+      "saveLayer",
+      "drawPicture",
+      "restore",
+      "clipPath",
+      "drawGlyphs",
+      "restore",
+      "restore"
+    ],
+    [
+      "save",
+      "translate",
+      "translate",
+      "scale",
+      "translate",
+      "save",
+      "saveLayer",
+      "drawPicture",
+      "restore",
+      "clipPath",
+      "drawGlyphs",
+      "restore",
+      "restore"
+    ]
+  ]
+}

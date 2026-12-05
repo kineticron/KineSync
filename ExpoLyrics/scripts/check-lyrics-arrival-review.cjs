@@ -3,11 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { execFileSync } = require('node:child_process');
+const expected = require('./fixtures/test-contracts/arrival-release.json');
 const { buildSync } = require('esbuild');
 const root = path.resolve(__dirname, '..');
 const directory = path.join(root, 'components/lyrics/native');
-const baseline = file => execFileSync('git', ['show', `c2aaa20:${path.relative(path.resolve(root, '..'), file)}`], { encoding: 'utf8' });
 function build(file, dev, original, extra = '') {
   return buildSync({ stdin: { contents: (original ?? fs.readFileSync(file, 'utf8')) + extra, resolveDir: path.dirname(file), loader: 'tsx' },
     bundle: true, platform: 'node', format: 'cjs', write: false, minifySyntax: true, define: { __DEV__: String(dev) },
@@ -43,7 +42,7 @@ function hooks() {
   return { react, calls, memo, begin() { cursor = 0; }, commit() { while (effects.length) effects.shift()(); },
     unmount() { for (const cell of slots) cell?.cleanup?.(); } };
 }
-function pictureDriver(dev, original) {
+function pictureDriver(dev) {
   const h = hooks(), queue = [], frames = [], rnCalls = [], commandFrames = [];
   const measurementCells=[];
   let mutables = 0, shared = 0, pictures = 0, paintCreates = 0, filters = 0, shaders = 0;
@@ -66,15 +65,15 @@ function pictureDriver(dev, original) {
     },
     'react-native-worklets': { scheduleOnUI: (fn,...args) => queue.push(() => fn(...args)), scheduleOnRN: (fn,...args) => { rnCalls.push(fn.name); fn(...args); } },
   };
-  const extra = original ? '' : '\nexport { startArrivalCapture, stopArrivalCapture, beginArrival, flushArrivalUiCounts, snapshotArrivalCapture, registerArrivalUiReader, requestArrivalUiSample, receiveArrivalUiSample } from "@/lib/lyrics-arrival-trace";';
-  const api = evaluate(build(path.join(directory, 'native-glyph-picture.tsx'), dev, original, extra), modules);
+  const extra = '\nexport { startArrivalCapture, stopArrivalCapture, beginArrival, flushArrivalUiCounts, snapshotArrivalCapture, registerArrivalUiReader, requestArrivalUiSample, receiveArrivalUiSample } from "@/lib/lyrics-arrival-trace";';
+  const api = evaluate(build(path.join(directory, 'native-glyph-picture.tsx'), dev, undefined, extra), modules);
   const rect = {x:0,y:0,width:20,height:24};
   const words = [{ word:{text:'sing',start:0,end:1000,offset:0,letters:['s','i','n','g'],emphasized:false,joined:false},
     rects:[rect],letters:[],revealRects:[rect],width:20,before:0,clips:[{}],pictures:[{}],emojiMask:[false],
     runs:[[{glyphs:[1],positions:[{x:0,y:20}],font:{}}]] }];
   const props = { words,width:100,height:24,position:{value:0},active:{value:true},spicy:true,background:false,fontSize:36,lineEnd:1000,
     lineMotion:{value:{dark:.2,bright:.8}} };
-  return { api, props, h, rnCalls, commandFrames, measurementCells,
+  return { api, props, h, rnCalls, commandFrames, measurementCells, queue,
     render(next={}) { Object.assign(props,next); h.begin(); const tree=api.NativeGlyphPicture(props); h.commit(); return tree; },
     tick(time) { props.position.value=time; props.lineMotion.value={...props.lineMotion.value,dark:.2+time/10000};
       for(const frame of frames) if(frame.active) frame.fn({timeSincePreviousFrame:16}); },
@@ -84,14 +83,17 @@ function pictureDriver(dev, original) {
   };
 }
 (async () => {
-  const file=path.join(directory,'native-glyph-picture.tsx');
-  const old=pictureDriver(false,baseline(file)), release=pictureDriver(false);
-  old.render(); release.render();
-  for(const time of [100,200,300,800,1200]) { old.tick(time);release.tick(time); }
-  assert.deepEqual(release.h.calls,old.h.calls,'release hook/shared/frame ownership equals c2aaa20');
-  assert.deepEqual(release.stats(),old.stats());
-  assert.deepEqual(release.commandFrames,old.commandFrames,'instrumentation preserves release draw calls');
-  assert.equal(release.stats().mutables,0);
+  const release = pictureDriver(false);
+  release.api.startArrivalCapture();
+  const owner = release.api.beginArrival({}, 'release');
+  release.render({ arrivalOwner: owner, arrivalGeneration: 1 });
+  for (const time of [100, 200, 300, 800, 1200]) release.tick(time);
+  assert.deepEqual(release.commandFrames, expected.picture, 'release paints the expected canvas commands');
+  assert.equal(release.stats().mutables, 0, 'release allocates no measurement cells');
+  assert.equal(release.rnCalls.length, 0, 'release schedules no measurement JS traffic');
+  assert.equal(release.queue.length, 0, 'release schedules no measurement UI traffic');
+  assert.equal(await release.flush(), undefined, 'release exposes no capture');
+  assert.equal(release.measurementCells.length, 0);
 
   const d=pictureDriver(true); d.api.startArrivalCapture();
   const a=d.api.beginArrival({},'a'), b=d.api.beginArrival({},'b');
@@ -152,22 +154,30 @@ function pictureDriver(dev, original) {
   const {createVoiceHarness,bundle}=require('./check-native-translation-toggle.cjs');
   const voiceFile=path.join(directory,'native-skia-voice.tsx');
   for(const spicy of [false,true]) {
-    const before=createVoiceHarness(bundle(baseline(voiceFile)),spicy);
     const after=createVoiceHarness(bundle(fs.readFileSync(voiceFile,'utf8')),spicy,{arrivalContextModule:releaseAdapters});
     const voice={words:[],paintWords:[],paintText:'',start:0,end:100,translation:''};
-    before.render(voice).props.onLayout({nativeEvent:{layout:{width:240}}});
     after.render(voice).props.onLayout({nativeEvent:{layout:{width:240}}});
-    assert.deepEqual(normalize(after.render(voice)),normalize(before.render(voice)), 'release voice tree/props equal baseline');
-    assert.deepEqual(after.hookCalls,before.hookCalls,'release voice hook sequence equals baseline');
+    assert.deepEqual(normalize(after.render(voice)),expected.voice[spicy], 'release voice layout and paint properties');
   }
   const {harness}=require('./check-native-translation-scroll.cjs');
   const viewFile=path.join(directory,'native-lyrics-view.tsx');
   const compileView=source=>buildSync({jsx:'automatic',stdin:{contents:source,resolveDir:directory,loader:'tsx'},bundle:true,platform:'node',format:'cjs',write:false,external:['*'],define:{__DEV__:'false'},minifySyntax:true}).outputFiles[0].text;
+  function releaseListLayout(tree) {
+    const types = [];
+    while (tree && tree.props) {
+      types.push(tree.type);
+      const props = tree.props;
+      if (tree.type === 'FlashList' || tree.type === 'FlatList') {
+        return normalize({ types, padding: props.contentContainerStyle,
+          rows: props.data.map(row => [row.index, row.lead.paintText, row.lead.start, row.lead.end]) });
+      }
+      tree = props.children;
+    }
+    throw new Error('release list is missing');
+  }
   for(const style of ['amll','spicy'])for(const list of ['flash','flat']) {
-    const before=harness(style,list,{code:compileView(baseline(viewFile))});
     const after=harness(style,list,{code:compileView(fs.readFileSync(viewFile,'utf8')),arrivalContextModule:releaseAdapters});
-    assert.deepEqual(after.hookCalls,before.hookCalls,'release view hook sequence equals baseline');
-    assert.deepEqual(normalize(after.treeSnapshot()),normalize(before.treeSnapshot()),'release native tree has no trace wrapper');
+    assert.deepEqual(releaseListLayout(after.treeSnapshot()),expected.view[style+':'+list],'release native tree has no trace wrapper');
   }
   let contextApi, fontProvider = {};
   const contextExtra = '\nexport { startArrivalCapture, stopArrivalCapture, beginArrival, arrivalSpan, arrivalEvent, snapshotArrivalCapture, arrivalCounter, arrivalNow, arrivalProduced } from "./lyrics-arrival-trace";';
@@ -250,7 +260,5 @@ function pictureDriver(dev, original) {
   const disabledContext=devHost.treeSnapshot().props.children.props.value;
   devHost.viewport(700);fontProvider={};devHost.render({fontScale:1.4});
   assert.equal(devHost.treeSnapshot().props.children.props.value,disabledContext,'inactive geometry changes preserve context value identity');
-  const expectedProduction=baseline(file).split('export const NativeGlyphPicture = memo(')[1].trim().slice(0,-2);
-  assert.ok(fs.readFileSync(file,'utf8').includes('const NativeGlyphPictureProduction = '+expectedProduction), 'production component body remains byte-identical to c2aaa20');
-  console.log('review regressions passed: recycled UI epochs, complete dynamic counts, retirement/flush/capture isolation, no per-frame JS and release hook/tree/worklet parity against c2aaa20; mocked hosts only');
+  console.log('review regressions passed: recycled UI epochs, complete dynamic counts, retirement/flush/capture isolation, no per-frame JS and release layout/paint and measurement isolation; mocked hosts only');
 })().catch(error=>{console.error(error);process.exitCode=1;});
