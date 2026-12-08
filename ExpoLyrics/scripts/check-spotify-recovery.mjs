@@ -185,6 +185,25 @@ for (const phase of ['pending', 'backoff', 'rateLimited']) await check(`validate
  } finally { h.d.clear(); }
 });
 
+await check('retired Dealer cannot publish playback after a successful reconnect', async () => {
+ const h = setup();
+ try {
+  h.start();
+  const retired = await h.identify();
+  h.d.refresh(true);
+  h.recapture('replacement');
+  const current = await h.identify();
+  const before = h.samples.length;
+  retired.event({payloads:[state('retired-phone', 'spotify:track:0000000000000000000001', 1900000010000)]});
+  await flush();
+  assert.equal(h.samples.length, before, 'retired socket must not emit a user-visible sample');
+  current.event({payloads:[state('current-phone', uri, 1900000011000)]});
+  await flush();
+  assert(h.samples.length > before, 'replacement Dealer must deliver actual playback');
+  assert(h.health.at(-1).controlsEnabled, 'replacement remains usable');
+ } finally { h.d.clear(); }
+});
+
 for (const boundary of ['retryWait', 'renewingSession', 'sessionNeeded']) await check(`lifetime: ${boundary} callback can dispose without leaving timers`, async () => {
  const h = setup();
  try {

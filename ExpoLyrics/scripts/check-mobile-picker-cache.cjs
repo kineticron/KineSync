@@ -130,6 +130,22 @@ const packet=(source,text='Fixture')=>({source,metadata:{attribution:{source:'sp
  assert.equal(state.lyricsSource,'musixmatch-richsync|mobile','pending automatic work cannot override a manual source');
  assert.equal(manualCalls,settledManualCalls,'stale automatic work cannot schedule another request');
 
+ // Same-track explicit A -> B -> A while B's IO is still pending.
+ for(const key of Object.keys(fetchers))fetchers[key]=async()=>null;
+ const lateManual=deferred();
+ fetchers.musixmatch=async()=>packet('musixmatch-richsync','Selected A');
+ fetchers['spicy-lyrics']=()=>lateManual.promise;
+ state.currentTrack={...a,id:'manual-roundtrip',title:'Manual roundtrip'};
+ await sync.refreshLyricsForCurrentTrack('musixmatch',{force:true});
+ assert.equal(state.lyrics[0].syllables[0].text,'Selected A');
+ const switching=sync.refreshLyricsForCurrentTrack('spicy-lyrics',{force:true});
+ await flush();
+ await sync.refreshLyricsForCurrentTrack('musixmatch',{force:true});
+ lateManual.resolve(packet('spicy-lyrics-syllable','Retired B'));
+ await switching;await flush();
+ assert.equal(state.lyricsSource,'musixmatch-richsync|mobile','retired manual B must not own returned A');
+ assert.equal(state.lyrics[0].syllables[0].text,'Selected A','returned A retains its actual payload');
+
  for(const key of Object.keys(fetchers))fetchers[key]=async()=>null;
  const equalLrc=deferred(),equalSpicy=deferred();
  const equivalentTrack={...a,id:'equivalent',title:'Equivalent recording'};
