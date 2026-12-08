@@ -567,7 +567,7 @@ impl Gpu {
         clippy::too_many_arguments,
         reason = "Explicit render pass configuration"
     )]
-    fn render_frame_with_overlay(
+    pub(crate) fn render_frame_with_overlay(
         &mut self,
         scene: &Scene,
         overlay: Option<&Scene>,

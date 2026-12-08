@@ -1366,7 +1366,7 @@ pub(crate) fn compose_live_frame(
     )
 }
 
-fn compose_live_pose(
+pub(crate) fn compose_live_pose(
     layout: &TrackScene,
     (offset, adjust, scroll_animating): (f64, &[f64], bool),
     appearance: &mut crate::appearance::AppearanceState,
