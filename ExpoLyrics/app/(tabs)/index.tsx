@@ -93,6 +93,7 @@ import { useSpotifySessionStore } from "@/store/spotify-session-store";
 import { ListeningEmptyState } from "@/components/lyrics/listening-empty-state";
 import { MarqueeText } from "@/components/ui/marquee-text";
 import { bridgeClient } from "@/lib/bridge-client";
+import { registerSyncStudioPlaybackControls } from "@/lib/sync-studio/playback";
 import { nativePlaybackBlocked, playbackCommands, playbackControlPosition, playbackTimelinePreviewSource, submitPlaybackCommand } from '@/lib/optimistic-playback';
 import type { PlaybackCommandView, PlaybackOperation } from '@/lib/playback-command-queue';
 import {
@@ -1004,6 +1005,12 @@ export default function HomeScreen() {
     setAutoFollowEnabled(true);
     setResumeAutoFollowSignal(value => value + 1);
   }, []);
+
+  // Sync Studio (its own screen) taps and seeks against this same playback source.
+  useEffect(
+    () => registerSyncStudioPlaybackControls({ seekTo: sendSeekToPlaybackSource, togglePlayPause: handlePlaybackPlayPause }),
+    [handlePlaybackPlayPause, sendSeekToPlaybackSource],
+  );
 
   const handleSeek = useCallback((positionMs: number, expectedSeekEpoch?: number | null) => {
     if (typeof expectedSeekEpoch === 'number' && expectedSeekEpoch !== playbackCommands.getSnapshot().seekEpoch) return;

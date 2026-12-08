@@ -1381,3 +1381,9 @@ body.vault-panel-open {
   color: var(--text-muted);
   letter-spacing: 0.02em;
 }
+
+/* Sync Studio in the sidebar opens its own window. */
+.nav-window-link {
+  margin: 8px 0 4px;
+  border-top-color: var(--border-subtle);
+}

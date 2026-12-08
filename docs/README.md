@@ -21,6 +21,8 @@
 - [Playback setup, pairing, and source builds](../SETUP.md)
 - [Docker Desktop Bridge](../DOCKER.md)
 - [Lyric providers, credentials, and restrictions](lyrics-sources.md)
+- [Sync Studio on the phone](../ExpoLyrics/docs/sync-studio.md)
+- [Desktop Sync Studio](desktop-sync-studio.md)
 - [Troubleshooting and support](https://github.com/Kineticron/KineSync/issues)
 
 ## Development
