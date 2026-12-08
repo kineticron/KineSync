@@ -80,7 +80,11 @@ def main():
         save()
         return result
 
-    sources = list((ROOT / "native/lyrics-renderer/src").rglob("*.rs"))
+    # Cargo path patches and regression helper imports are not bound by lockfiles.
+    # Content-bind every tracked repository input, then add our untracked draft helpers.
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+    sources = [ROOT / path for path in tracked if path]
+    sources += list((ROOT / "native/lyrics-renderer/src").rglob("*.rs"))
     sources += list((ROOT / "scripts/verification").glob("*.*"))
     sources += [ROOT / p for p in (
         "native/lyrics-renderer/Cargo.toml", "native/lyrics-renderer/Cargo.lock",
@@ -90,7 +94,7 @@ def main():
         "ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf", "ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf",
         "DesktopBridge/test/fixtures/crush-seesaw.ttml", "DesktopBridge/test/fixtures/lrc-red/KRA381702796.ttml")]
     evidence["source_sha256"] = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-                                 for p in sorted(sources) if p.is_file()}
+                                 for p in sorted(set(sources)) if p.is_file()}
     save()
     if health["status"] != "PASS":
         return 1
