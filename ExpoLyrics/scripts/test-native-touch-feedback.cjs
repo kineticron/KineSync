@@ -78,10 +78,11 @@ test('modals that host native press targets declare their own root', () => {
 test('press feedback surfaces stay migrated without moving scrims or blockers', () => {
   const index = read('app/(tabs)/index.tsx');
   assert.equal((index.match(/<Pressable/g) || []).length, 2);
-  assert.equal((index.match(/<NativeTouchable/g) || []).length, 4);
+  // The player has a Share lyrics button in the full-screen album view, and two in its controls below.
+  assert.equal((index.match(/<NativeTouchable/g) || []).length, 5);
 
   const playback = read('components/lyrics/playback-controls.tsx');
-  assert.equal((playback.match(/<NativeTouchable/g) || []).length, 6);
+  assert.equal((playback.match(/<NativeTouchable/g) || []).length, 8);
   assert.equal((playback.match(/<Pressable/g) || []).length, 0);
 
   const dialog = read('components/lyrics/lyrics-glass-dialog.tsx');

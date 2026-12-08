@@ -285,7 +285,7 @@ export const PlaybackControls = memo(function PlaybackControls({
   onScrubPreview,
   showResumeAutoFollow = false,
   onResumeAutoFollow,
-  onOpenShareMenu: _onOpenShareMenu,
+  onOpenShareMenu,
   onPlayPause,
   onPlayPauseResync,
   onNext,
@@ -451,6 +451,22 @@ onPressIn={onUserInteraction}
           ) : null}
         </View>
       </NativeTouchable>
+
+      {onOpenShareMenu ? (
+        <NativeTouchable
+          accessibilityRole="button"
+          accessibilityLabel="Share lyrics"
+          style={({ pressed }) => [styles.utilityButton, pressed && styles.utilityButtonPressed]}
+          onPress={() => {
+            onUserInteraction?.();
+            onOpenShareMenu();
+          }}
+          onPressIn={onUserInteraction}
+          onPressOut={onUserInteraction}
+          hitSlop={8}>
+          <Ionicons name="share-outline" size={18} color="#FFFFFF" />
+        </NativeTouchable>
+      ) : null}
     </>
   );
 
@@ -516,6 +532,24 @@ onPressIn={onUserInteraction}
             </View>
           </NativeTouchable>
         </View>
+
+        {onOpenShareMenu ? (
+          <View style={styles.landscapeActionSlot}>
+            <NativeTouchable
+              accessibilityRole="button"
+              accessibilityLabel="Share lyrics"
+              style={({ pressed }) => [styles.landscapeUtilityButton, pressed && styles.utilityButtonPressed]}
+              onPress={() => {
+                onUserInteraction?.();
+                onOpenShareMenu();
+              }}
+              onPressIn={onUserInteraction}
+              onPressOut={onUserInteraction}
+              hitSlop={8}>
+              <Ionicons name="share-outline" size={18} color="#FFFFFF" />
+            </NativeTouchable>
+          </View>
+        ) : null}
       </>
     );
   }

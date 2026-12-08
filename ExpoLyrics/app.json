@@ -82,6 +82,13 @@
       "@react-native-vector-icons/ionicons",
       "expo-image",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "KineSync uses a photo you choose as the background for lyrics you share.",
+          "microphonePermission": false
+        }
+      ],
+      [
         "expo-sharing",
         {
           "ios": {
