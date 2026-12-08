@@ -17,7 +17,7 @@ import { advanceAmllFloatClock, amllWordFloatPosition, type AmllFloatClock } fro
 
 type GlyphRun = { glyphs: number[]; positions: SkPoint[]; font: SkFont };
 export type PictureWord = { word: NativePaintWord; rects: SkRect[]; letters: SkRect[][]; width: number; before: number };
-type ShapedGlyphWord = PictureWord & { runs: GlyphRun[][]; clips: SkPath[]; pictures: SkPicture[]; emojiMask: boolean[]; overlapMask: boolean[]; revealRects: SkRect[]; unionGroup?: number; unionInk?: SkRect };
+export type ShapedGlyphWord = PictureWord & { runs: GlyphRun[][]; clips: SkPath[]; pictures: SkPicture[]; emojiMask: boolean[]; overlapMask: boolean[]; revealRects: SkRect[]; unionGroup?: number; unionInk?: SkRect };
 type RevealShader = { x: number; y: number; endX: number; bright: number; dark: number; shader: SkShader };
 type ReusableGlyphPaints = { unionPaints?: { encode: SkPaint; decode: SkPaint }; arrivalCounts?: ArrivalUiTotals; revealShaders: RevealShader[]; paint: SkPaint; glowPaint: SkPaint; blurRadii: number[]; blurFilters: SkImageFilter[] };
 
@@ -279,7 +279,12 @@ function unionBounds(words: ShapedGlyphWord[], motions: WordMotion[], start: num
   return Skia.XYWHRect(left - x, top - y, right - left + x * 2, bottom - top + y * 2);
 }
 
-function drawVoice(canvas: SkCanvas, words: ShapedGlyphWord[], motions: WordMotion[], time: number, active: boolean,
+/** Fresh reusable paints for drawVoice, as each picture keeps its own (the share card draws with one set per voice). */
+export function createGlyphPaints(): ReusableGlyphPaints {
+  return { paint: Skia.Paint(), glowPaint: Skia.Paint(), blurRadii: [], blurFilters: [], revealShaders: [] };
+}
+
+export function drawVoice(canvas: SkCanvas, words: ShapedGlyphWord[], motions: WordMotion[], time: number, active: boolean,
   spicy: boolean, background: boolean, fontSize: number, lineEnd: number, line: ReferenceLineMotion, floatClock: AmllFloatClock,
   paints: ReusableGlyphPaints) {
   'worklet';

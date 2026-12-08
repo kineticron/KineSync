@@ -380,7 +380,7 @@ function checkPlayerSharingAndCatalogMerge() {
   const ast = ts.createSourceFile('index.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const callbacks = {};
   function visit(node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'ensureSelectionForShare')
+    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'openShareLyrics')
       callbacks[node.name.getText(ast)] = node.initializer.arguments[0].getText(ast);
     ts.forEachChild(node, visit);
   }
@@ -389,13 +389,18 @@ function checkPlayerSharingAndCatalogMerge() {
     id, lineStartTime: id * 1000, lineEndTime: (id + 1) * 1000, syllables: [],
   }));
   const layout = load('lib/lyrics-layout.ts', {});
+  const pushed = [];
   const context = { result: {}, selectedLineKeys: new Set(), getLineKey: line => line.id,
+    resolvedArtworkUrl: 'art', router: { push: route => pushed.push(route) }, clearSelection: () => {},
+    usePlayerTourStore: { getState: () => ({ active: false }) },
     getPlaybackWindowState: layout.getPlaybackWindowState, performance: { now: () => 1500 },
     projectPosition: require('../lib/rust-lyrics-protocol').projectPosition,
     usePlaybackStore: { getState: () => ({ lyrics, anchorPositionMs: 7000, anchorMonotonicMs: 1000, isPlaying: true }) } };
   for (const [name, callback] of Object.entries(callbacks)) vm.runInNewContext(ts.transpileModule(`result.${name} = ${callback}`, {}).outputText, context);
-  assert.equal(context.result.ensureSelectionForShare()[0].id, 7, 'Sharing derives the current line without renderer notifications');
-  context.selectedLineKeys.add(2); assert.equal(context.result.ensureSelectionForShare()[0].id, 2);
+  context.result.openShareLyrics();
+  assert.equal(pushed[0].params.line, '7', 'Sharing derives the current line without renderer notifications');
+  context.selectedLineKeys.add(2); context.selectedLineKeys.add(4); context.result.openShareLyrics();
+  assert.deepEqual([pushed[1].params.line, pushed[1].params.to], ['2', '4'], 'Picked lines open as the share range');
 
   const catalog = fs.readFileSync(path.join(root, 'components/lyrics/desktop-vault-catalog.tsx'), 'utf8');
   const catalogAst = ts.createSourceFile('desktop.tsx', catalog, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
