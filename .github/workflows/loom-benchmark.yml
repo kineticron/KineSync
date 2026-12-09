@@ -1,0 +1,173 @@
+name: Loom Android emulator benchmark
+
+on:
+  push:
+    branches: [loom-spike]
+
+env:
+  BASELINE_SHA: 630b3f75146f6dad7f49cd98284f72f1d0cdc0e2
+  BASELINE_PEER_POLICY: recorded-baseline
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loom-benchmark
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  apk:
+    if: github.ref == 'refs/heads/loom-spike'
+    name: APK (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [baseline, loom]
+    env:
+      VARIANT: ${{ matrix.target }}
+    steps:
+      - name: Validate requested baseline
+        run: |
+          [[ "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Use a full lowercase baseline commit SHA.' >&2; exit 2; }
+      - name: Checkout benchmark harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout APK source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.target == 'baseline' && env.BASELINE_SHA || github.sha }}
+          path: sources/${{ matrix.target }}
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - name: Set up JDK 17
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build debug APK and release Rust archive
+        run: |
+          set -euo pipefail
+          source_sha="$GITHUB_SHA"
+          if [[ "$VARIANT" == baseline ]]; then source_sha="$BASELINE_SHA"; fi
+          test "$(git -C "sources/$VARIANT" rev-parse HEAD)" = "$source_sha"
+          mkdir -p "apks/$VARIANT"
+          df -h > "apks/$VARIANT/disk-before.txt"
+          bash harness/scripts/loom-benchmark/build.sh build "$VARIANT" "sources/$VARIANT" "apks/$VARIANT"
+      - name: Upload APK and build evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apk-${{ matrix.target }}
+          path: apks/${{ matrix.target }}/
+          compression-level: 0
+          retention-days: 3
+
+  benchmark:
+    if: github.ref == 'refs/heads/loom-spike'
+    needs: apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Checkout benchmark harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout baseline Metro source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          path: sources/baseline
+          persist-credentials: false
+      - name: Checkout Loom Metro source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: sources/loom
+          persist-credentials: false
+      - name: Download both APK artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: apk-*
+          path: downloaded
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - name: Prepare immutable inputs and Metro
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf 'runner_image=%s %s\nrun=%s\nharness=%s\nbaseline=%s\nloom=%s\n' \
+            "${ImageOS:-}" "${ImageVersion:-}" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$BASELINE_SHA" "$GITHUB_SHA" \
+            > evidence/session.txt
+          uname -a >> evidence/session.txt
+          for variant in baseline loom; do
+            source_sha="$GITHUB_SHA"
+            if [[ "$variant" == baseline ]]; then source_sha="$BASELINE_SHA"; fi
+            test "$(git -C "sources/$variant" rev-parse HEAD)" = "$source_sha"
+            (cd "downloaded/apk-$variant" && sha256sum --check "$variant.apk.sha256")
+            grep -Fx "source_sha=$source_sha" "downloaded/apk-$variant/build-info.txt"
+            grep -Fx "harness_sha=$GITHUB_SHA" "downloaded/apk-$variant/build-info.txt"
+            mkdir -p "apks/$variant"
+            mv "downloaded/apk-$variant/$variant.apk" "apks/$variant/"
+            cp "downloaded/apk-$variant/build-info.txt" "evidence/$variant-build-info.txt"
+            bash harness/scripts/loom-benchmark/build.sh deps "$variant" "sources/$variant" "evidence/$variant-metro"
+          done
+          cmp downloaded/apk-baseline/instrumentation.patch downloaded/apk-loom/instrumentation.patch
+          cmp downloaded/apk-baseline/instrumentation.sha256 downloaded/apk-loom/instrumentation.sha256
+          cp downloaded/apk-loom/instrumentation.{patch,sha256} evidence/
+          trace_processor="$RUNNER_TEMP/trace_processor_shell"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://storage.googleapis.com/perfetto-luci-artifacts/v57.0/linux-amd64/trace_processor_shell \
+            -o "$trace_processor"
+          echo "c8b5a76e2a4999d853944a2183b31890bb728c5502e1485ed8e8b824179744d3  $trace_processor" | sha256sum --check
+          python3 -c "from PIL import Image" || { sudo apt-get update && sudo apt-get install -y python3-pil; }
+          chmod 700 "$trace_processor"
+          echo "TRACE_PROCESSOR=$trace_processor" >> "$GITHUB_ENV"
+          "$trace_processor" --version >> evidence/session.txt
+      - name: Enable and verify KVM
+        run: |
+          printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Run alternating trials on one emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 4096M
+          disable-linux-hw-accel: 'false'
+          disable-animations: 'true'
+          emulator-options: -no-window -noaudio -no-boot-anim -no-snapshot -gpu swiftshader -feature Vulkan
+          script: python3 harness/scripts/loom-benchmark/run.py --baseline sources/baseline --loom sources/loom --apk-dir apks --output evidence
+      - name: Verify and summarize complete trials
+        run: |
+          python3 harness/scripts/loom-benchmark/summarize.py --output evidence --trace-processor "$TRACE_PROCESSOR"
+          cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload raw benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loom-benchmark-evidence
+          path: evidence/
+          retention-days: 3

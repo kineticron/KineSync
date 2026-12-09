@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 4 || ! "$1" =~ ^(deps|build)$ || ! "$2" =~ ^(baseline|loom)$ ]]; then
+  echo 'Usage: build.sh <deps|build> <baseline|loom> <checkout> <artifact-dir>' >&2
+  exit 2
+fi
+task=$1
+variant=$2
+harness=$(cd "$(dirname "${BASH_SOURCE[0]}")" && git rev-parse HEAD)
+repo=$(realpath "$3")
+mkdir -p "$4"
+output=$(realpath "$4")
+cd "$repo/ExpoLyrics"
+export CI=1 EXPO_OFFLINE=1 KINESYNC_ISOLATED_LYRICS_LAB=1 KINESYNC_RENDERER=fabric
+template=58.0.16
+loom_commit=355e53b9e36129fbee6d6bc1257156755965c720
+peer_flags=(--legacy-peer-deps=false --strict-peer-deps)
+if [[ "$variant" == loom ]]; then
+  export KINESYNC_RENDERER=loom
+  template=58.0.35
+  echo "58d908ed0d96f540eb0f165bde4f7e2ff68ba2d96bcc7b608fa1fe58a393c2ea  ../vendor/react-native-loom-$loom_commit.tgz" | sha256sum --check
+elif [[ "${BASELINE_PEER_POLICY:-strict}" == recorded-baseline ]]; then
+  # The exact RC baseline has an incompatible prerelease peer range. Honor its
+  # checked-in npm policy only for the explicitly configured baseline.
+  test "$(git rev-parse HEAD)" = 630b3f75146f6dad7f49cd98284f72f1d0cdc0e2
+  grep -qx 'legacy-peer-deps=true' .npmrc
+  peer_flags=(--legacy-peer-deps=true --strict-peer-deps=false)
+fi
+
+{
+  printf 'variant=%s\nsource_sha=%s\nharness_sha=%s\nmode=%s\nnode=%s\nnpm=%s\n' \
+    "$variant" "$(git rev-parse HEAD)" "$harness" \
+    "$KINESYNC_RENDERER" "$(node --version)" "$(npm --version)"
+  printf 'peer_policy=%s\ntemplate=expo-template-bare-minimum@%s\nabi=x86_64\n' "${peer_flags[*]}" "$template"
+  sha256sum package-lock.json
+} > "$output/build-info.txt"
+npm ci --ignore-scripts "${peer_flags[@]}" --no-audit --no-fund 2>&1 | tee "$output/npm.log"
+node - <<'JS' >> "$output/build-info.txt"
+const fs = require('node:fs');
+const lock = require('./package-lock.json').packages;
+for (const name of ['react', 'react-native', 'expo', 'expo-modules-core', 'react-native-loom', '@shopify/react-native-skia', 'react-native-skia-android', 'react-native-reanimated', 'react-native-worklets']) {
+  const entry = lock['node_modules/' + name];
+  if (entry) console.log(name + '=' + entry.version);
+}
+const skia = require('./node_modules/@shopify/react-native-skia/package.json');
+const android = require('./node_modules/react-native-skia-android/package.json');
+if (skia.dependencies['react-native-skia-android'] !== android.version ||
+    !fs.statSync('node_modules/react-native-skia-android/libs/x86_64/libskia.a').size) {
+  throw Error('The locked Skia Android binary package is incomplete');
+}
+JS
+# This package ships the x86_64 static libs directly. The esbuild platform
+# optional dependency also ships its executable, so no lifecycle is needed.
+if [[ "$task" == deps ]]; then exit 0; fi
+
+test ! -e android
+sdk_root=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK required}}
+sdkmanager_bin=$(command -v sdkmanager || true)
+sdkmanager_bin=${sdkmanager_bin:-$sdk_root/cmdline-tools/latest/bin/sdkmanager}
+sdk_value() { sed -nE "s/^$1[[:space:]]*=[[:space:]]*\"([0-9.]+)\".*/\1/p" node_modules/react-native/gradle/libs.versions.toml; }
+sdk=$(sdk_value compileSdk)
+tools=$(sdk_value buildTools)
+ndk=$(sdk_value ndkVersion)
+cmake=$(sed -nE 's/.*System.getenv\("CMAKE_VERSION"\) \?: "([0-9.]+)".*/\1/p' node_modules/react-native/ReactAndroid/build.gradle.kts)
+test -n "$sdk" && test -n "$tools" && test -n "$ndk" && test -n "$cmake"
+export ANDROID_NDK_HOME="$sdk_root/ndk/$ndk"
+export CARGO_TARGET_DIR="$RUNNER_TEMP/loom-benchmark-$variant-cargo"
+{
+  printf 'sdk=%s\nbuild_tools=%s\nndk=%s\ncmake=%s\n' "$sdk" "$tools" "$ndk" "$cmake"
+  java -version
+} >> "$output/build-info.txt" 2>&1
+"$sdkmanager_bin" --install "platforms;android-$sdk" "build-tools;$tools" "ndk;$ndk" "cmake;$cmake" 2>&1 | tee "$output/android-sdk.log"
+
+rustup toolchain install 1.97.0 --profile minimal 2>&1 | tee "$output/rust-toolchain.log"
+rustc +1.97.0 -vV >> "$output/build-info.txt"
+cargo +1.97.0 install cargo-ndk --version 4.1.2 --locked 2>&1 | tee "$output/cargo-ndk.log"
+bash "$repo/scripts/build-rust-lyrics-android.sh" x86_64 2>&1 | tee "$output/rust.log"
+archive=modules/kinesync-rust-lyrics/android/src/main/jniLibs/x86_64/liblyrics_renderer.a
+test -s "$archive"
+sha256sum "$archive" >> "$output/build-info.txt"
+# The local static archive survives removing compiler intermediates.
+rm -rf -- "${CARGO_TARGET_DIR:?}"
+
+# Pin the template to each Expo/RN pair. Allow the template download only here.
+env -u EXPO_OFFLINE node node_modules/expo/bin/cli prebuild --platform android --no-install \
+  --template "expo-template-bare-minimum@$template" \
+  --skip-dependency-update expo,react,react-native,expo-status-bar 2>&1 | tee "$output/prebuild.log"
+
+# Add identical logging to a generated copy only. The app's Expo module,
+# renderer logic, JNI library and TS source files are untouched.
+python3 - "$output" <<'PY'
+from difflib import unified_diff
+from hashlib import sha256
+from pathlib import Path
+from shutil import copytree
+import sys
+
+root = Path('android')
+generated = root / 'benchmark-instrumentation'
+copytree(Path('modules/kinesync-rust-lyrics/android/src/main/java'), generated)
+view = generated / 'dev/kineticron/rustlyrics/KineSyncRustLyricsView.kt'
+source = original = view.read_text()
+patches = {
+    '      onStatus(event)': '''      android.util.Log.i("KineSyncBench", "state=${event["state"]} view=${System.identityHashCode(this)} generation=$generation")
+      onStatus(event)''',
+    '      onMetrics(m)': '''      android.util.Log.i("KineSyncBench", "state=metrics view=${System.identityHashCode(this)} generation=$generation sequence=$sequence frames=${m["frames"]} sampleNativeMs=${m["sampleNativeMs"]} position=${m["positionMs"]} width=${m["width"]} height=${m["height"]} presentCalls=$presentCalls callbacks=$callbacks")
+      android.util.Log.i("KineSyncBench", "nativeMetrics=" + JSONObject(m.mapValues { (_, v) -> if (v is Double && !v.isFinite()) null else v }).toString())
+      onMetrics(m)''',
+    '    sequence = next.sequence; anchor = next; markDirty()': '''    android.util.Log.i("KineSyncBench", "state=anchor view=${System.identityHashCode(this)} generation=$generation sequence=${next.sequence} position=${next.positionMs}")
+    sequence = next.sequence; anchor = next; markDirty()''',
+    '    dragging = true\n    o.scrollBy(dy, generation); markDirty(); lifecycle()': '''    if (!dragging) android.util.Log.i("KineSyncBench", "state=scroll view=${System.identityHashCode(this)} generation=$generation direction=${if (dy > 0) 1 else -1}")
+    dragging = true
+    o.scrollBy(dy, generation); markDirty(); lifecycle()''',
+    '      onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))': '''      android.util.Log.i("KineSyncBench", "state=error view=${System.identityHashCode(this)} generation=$generation")
+      onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))''',
+    '  private var presentCalls = 0L': '''  private var presentCalls = 0L
+  private var benchmarkPresentedSequence = -1L''',
+    '    generation = id; sequence = 0; anchor = null; animating = false': '''    android.util.Log.i("KineSyncBench", "state=track view=${System.identityHashCode(this)} generation=$id lines=${packet.optJSONArray("lines")?.length() ?: 0}")
+    benchmarkPresentedSequence = -1L
+    generation = id; sequence = 0; anchor = null; animating = false''',
+    '        nextCueNativeMs = r.nextCueMs': '''        if (sequence != benchmarkPresentedSequence) {
+          benchmarkPresentedSequence = sequence
+          android.util.Log.i("KineSyncBench", "state=presented view=${System.identityHashCode(this)} generation=$generation sequence=$sequence")
+        }
+        nextCueNativeMs = r.nextCueMs''',
+}
+for anchor, replacement in patches.items():
+    if source.count(anchor) != 1:
+        raise SystemExit(f'Expected a unique Kotlin instrumentation anchor: {anchor}')
+    source = source.replace(anchor, replacement, 1)
+view.write_text(source)
+evidence = Path(sys.argv[1])
+patch = ''.join(unified_diff(original.splitlines(keepends=True), source.splitlines(keepends=True),
+                             fromfile='production/KineSyncRustLyricsView.kt',
+                             tofile='generated/KineSyncRustLyricsView.kt'))
+(evidence / 'instrumentation.patch').write_text(patch)
+(evidence / 'instrumentation.sha256').write_text(sha256(source.encode()).hexdigest() + '\n')
+
+settings = root / 'settings.gradle'
+with settings.open('a') as stream:
+    stream.write("""
+gradle.beforeProject { p ->
+  if (p.name == 'kinesync-rust-lyrics') {
+    p.plugins.withId('com.android.library') {
+      p.extensions.getByName('androidComponents').finalizeDsl { android ->
+        android.sourceSets.getByName('main').java.setSrcDirs([new File(p.rootProject.projectDir, 'benchmark-instrumentation')])
+      }
+    }
+  }
+}
+""")
+PY
+
+if [[ "$variant" == loom ]]; then
+  node node_modules/react-native-loom/bin/loom.js validate 2>&1 | tee "$output/loom-validate.log"
+  node node_modules/react-native-loom/bin/loom.js materialize 2>&1 | tee "$output/loom-materialize.log"
+  printf 'loom_source_sha=%s\n' "$loom_commit" >> "$output/build-info.txt"
+fi
+
+(
+  cd android
+  ./gradlew --no-daemon --stacktrace --max-workers=2 \
+    '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g' \
+    -PreactNativeArchitectures=x86_64 assembleDebug
+) 2>&1 | tee "$output/gradle.log"
+apk=android/app/build/outputs/apk/debug/app-debug.apk
+python3 - "$apk" <<'PY'
+import sys
+from zipfile import ZipFile
+with ZipFile(sys.argv[1]) as apk:
+    names = apk.namelist()
+    if 'lib/x86_64/libkinesync_rust_lyrics.so' not in names:
+        raise SystemExit('APK is missing the Rust JNI library')
+    if any(name.startswith('lib/') and name.endswith('.so') and not name.startswith('lib/x86_64/') for name in names):
+        raise SystemExit('APK contains an unexpected ABI')
+    if not any(b'KineSyncBench' in apk.read(name) for name in names if name.endswith('.dex')):
+        raise SystemExit('APK is missing the native logging instrumentation')
+PY
+cp "$apk" "$output/$variant.apk"
+(cd "$output" && sha256sum "$variant.apk" > "$variant.apk.sha256")
