@@ -143,10 +143,47 @@ jobs:
           "$trace_processor" --version >> evidence/session.txt
       - name: Enable and verify KVM
         run: |
-          printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          test -r /dev/kvm && test -w /dev/kvm
+          set -euo pipefail
+          kvm_status() {
+            ls -l /dev/kvm || true
+            grep -E '^kvm(_intel|_amd)? ' /proc/modules || true
+            grep -w kvm /proc/misc || true
+          }
+          {
+            uname -r
+            id
+            echo "KVM before setup:"
+            kvm_status
+            if [[ ! -c /dev/kvm ]]; then
+              vendor=$(awk '/^vendor_id[[:space:]]*:/ { print $NF; exit }' /proc/cpuinfo)
+              case "$vendor" in
+                GenuineIntel) module=kvm_intel ;;
+                AuthenticAMD) module=kvm_amd ;;
+                *) module= ;;
+              esac
+              if [[ -n "$module" && ! -d "/sys/module/$module" ]]; then
+                sudo modprobe "$module" || echo "Could not load $module on this runner."
+              fi
+            fi
+            # Wait for udev to apply the rule before using a direct permission fallback.
+            printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules || echo "Could not reload udev rules."
+            sudo udevadm trigger --action=change --name-match=kvm || echo "Could not trigger a KVM udev event."
+            sudo udevadm settle --timeout=10 || echo "Timed out waiting for udev."
+            if [[ -c /dev/kvm && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
+              sudo chmod a+rw /dev/kvm || echo "Could not update /dev/kvm permissions."
+            fi
+            echo "KVM after setup:"
+            kvm_status
+            if [[ ! -c /dev/kvm ]]; then
+              echo "::error::The runner did not expose /dev/kvm as a character device after KVM setup."
+              exit 1
+            fi
+            if ! ( : <> /dev/kvm ); then
+              echo "::error::The runner user cannot open /dev/kvm for read and write."
+              exit 1
+            fi
+          } 2>&1 | tee evidence/kvm-setup.log
       - name: Run alternating trials on one emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
