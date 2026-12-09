@@ -15,8 +15,10 @@ from run import APP, ORDER, check_screenshot, events, proof
 
 FRAME_SQL = f"""
 SELECT f.surface_frame_token, f.layer_name, f.present_type, f.jank_type,
-       f.ts + f.dur AS end_ns, f.dur AS duration_ns
+       f.ts AS start_ns, f.ts + f.dur AS end_ns, f.dur AS duration_ns,
+       b.start_ts AS trace_start_ns, b.end_ts AS trace_end_ns
 FROM actual_frame_timeline_slice f
+CROSS JOIN trace_bounds b
 JOIN process p USING (upid)
 WHERE p.name = '{APP}' AND f.surface_frame_token > 0 AND f.dur > 0
 ORDER BY end_ns
@@ -46,11 +48,29 @@ def gfx_durations(text):
     return list(times.values())
 
 
-def surface_stats(text):
+def surface_stats(text, window):
+    recorder_start = window["recorder_start_ns"]
+    recorder_end = window["recorder_end_ns"]
+    workload_start = window["workload_start_ns"]
+    workload_end = window["workload_end_ns"]
+    if window["recorder_exit"] != 0 or not 0 < recorder_start <= workload_start < workload_end <= recorder_end:
+        raise ValueError("Invalid Perfetto recorder or workload time window")
+    # Device uptime is sampled at centisecond precision. Allow for that clock
+    # read and producer buffering at the recorder edges, never in the workload filter.
+    edge_ns = 250_000_000
+    coverage_slack_ns = 1_000_000_000
     declared = Counter()
     layers = Counter()
     presented = {}
     for row in csv.DictReader(text.splitlines()):
+        start, end = int(row["start_ns"]), int(row["end_ns"])
+        trace_start, trace_end = int(row["trace_start_ns"]), int(row["trace_end_ns"])
+        if not recorder_start - edge_ns <= trace_start <= start < end <= trace_end <= recorder_end + edge_ns:
+            raise ValueError("FrameTimeline timestamps fall outside this trial's recorder window")
+        if trace_start > workload_start + coverage_slack_ns or trace_end < workload_end - coverage_slack_ns:
+            raise ValueError("FrameTimeline trace does not cover the measured workload")
+        if not (workload_start <= start < end <= workload_end):
+            continue
         kind = row["present_type"]
         declared[kind] += 1
         if not re.search(r"(?:on.?time|early|late) present", kind, re.I):
@@ -85,7 +105,7 @@ def collect(directory, processor):
     if any(row["state"] == "error" for row in rows):
         raise ValueError(f"Rust native status reported an error in {directory}")
     boundaries = json.loads((directory / "native-phase-boundaries.json").read_text())
-    keys = ("cold", "initial", "seek", "fixture_remount", "end")
+    keys = ("cold", "initial", "seek", "fixture_remount", "rotation", "completion")
     starts = [boundaries[key] for key in keys]
     if starts[0] != 0 or starts[-1] > len(rows) or any(a >= b for a, b in zip(starts, starts[1:])):
         raise ValueError(f"Invalid native phase boundaries in {directory}")
@@ -99,7 +119,10 @@ def collect(directory, processor):
     cold = phase(0)
     initial = phase(1, exclude_view=cold["view"], position=6000)
     phase(2, required_view=initial["view"], position=38000)
-    remount = phase(3, exclude_view=initial["view"], position=81000)
+    phase(3, exclude_view=initial["view"], position=81000)
+    completion = proof(rows, after=starts[4], samples_after=starts[5], landscape=True)
+    if not completion:
+        raise ValueError(f"Current landscape view lost native proof in {directory}")
     directions = {
         row["direction"] for row in rows[starts[1]:starts[2]]
         if row["state"] == "scroll" and row["view"] == initial["view"] and row["generation"] == initial["generation"]
@@ -117,14 +140,14 @@ def collect(directory, processor):
     gfx = gfx_durations((directory / "gfxinfo.txt").read_text())
     startup = (directory / "cold-start.txt").read_text()
     return {
-        **trial, **surface_stats(raw.read_text()),
+        **trial, **surface_stats(raw.read_text(), json.loads((directory / "trace-window.json").read_text())),
         "cold_activity_total_ms": counter(startup, r"^TotalTime:\s*(\d+)"),
         "cold_activity_wait_ms": counter(startup, r"^WaitTime:\s*(\d+)"),
         "pss_before_kib": counter((directory / "meminfo-before.txt").read_text(), r"^\s*TOTAL PSS:\s*(\d+)"),
         "pss_after_kib": counter((directory / "meminfo-after.txt").read_text(), r"^\s*TOTAL PSS:\s*(\d+)"),
         "hwui_frames": len(gfx),
         "hwui_frame_completion_p95_ms": percentile(gfx, 0.95),
-        "native_rust_frames_at_remount_gate": int(float(remount["samples"][-1]["frames"])),
+        "native_rust_frames_at_completion": int(float(completion["samples"][-1]["frames"])),
     }
 
 
@@ -178,25 +201,31 @@ def self_test():
         "---PROFILEDATA---\nFlags,FrameCompleted,IntendedVsync,\n"
         "0,3000000,1000000,\n1,4000000,1000000,\n0,9223372036854775807,2000000,\n---PROFILEDATA---"
     ) == [2]
-    sample = "surface_frame_token,layer_name,present_type,jank_type,end_ns,duration_ns\n"
-    sample += '1,"Activity, main",On-time Present,None,20000000,16000000\n'
-    sample += '1,Other,Late Present,Buffer Stuffing,25000000,20000000\n'
-    sample += '2,Other,Dropped Frame,SurfaceFlinger Scheduling,30000000,25000000\n'
-    stats = surface_stats(sample)
+    window = {"recorder_start_ns": 1_000_000_000, "recorder_end_ns": 1_100_000_000,
+              "workload_start_ns": 1_003_000_000, "workload_end_ns": 1_045_000_000, "recorder_exit": 0}
+    header = "surface_frame_token,layer_name,present_type,jank_type,start_ns,end_ns,duration_ns,trace_start_ns,trace_end_ns"
+    sample = header + "\n" + "\n".join((
+        '1,"Activity, main",On-time Present,None,1004000000,1020000000,16000000,1000000000,1100000000',
+        '1,Other,Late Present,Buffer Stuffing,1005000000,1025000000,20000000,1000000000,1100000000',
+        '2,Other,Dropped Frame,SurfaceFlinger Scheduling,1005000000,1030000000,25000000,1000000000,1100000000',
+        '3,Other,On-time Present,None,1050000000,1070000000,20000000,1000000000,1100000000',
+    ))
+    stats = surface_stats(sample, window)
     assert stats["surface_presented_frames"] == 1 and stats["surface_presented_with_jank"] == 1
     assert stats["surface_frame_duration_p95_ms"] == 20
-    try:
-        surface_stats(sample.splitlines()[0] + "\n2,Other,Dropped Frame,None,30000000,25000000")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("A dropped frame must not count as a present")
+    for invalid in (header + "\n" + sample.splitlines()[3], sample.replace(",1000000000,", ",600000000,")):
+        try:
+            surface_stats(invalid, window)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Dropped or wrong-trial frames must fail validation")
     log = "\n".join(
         "01-01 12:00:00.000 1 2 I KineSyncBench: " + state
         for state in (
             "state=track view=9 generation=2 lines=100", "state=ready view=9 generation=2",
-            "state=anchor view=9 generation=2 sequence=3 position=38000",
-            "state=presented view=9 generation=2 sequence=3",
+            "state=anchor view=9 generation=2 sequence=3 position=38000 nativeMs=500",
+            "state=presented view=9 generation=2 sequence=3 nativeMs=600",
             "state=metrics view=9 generation=2 sequence=3 frames=4 sampleNativeMs=800 width=500 height=800 presentCalls=4",
             "state=metrics view=9 generation=2 sequence=3 frames=5 sampleNativeMs=1800 width=500 height=800 presentCalls=5",
         )
@@ -208,6 +237,12 @@ def self_test():
         log.replace("state=metrics view=9", "state=metrics view=10"),
         log.replace("generation=2 sequence=3 frames=5", "generation=4 sequence=3 frames=5"),
         log.replace("frames=5", "frames=4"), "\n".join(log.splitlines()[:-1]),
+        log.replace("presentCalls=5", "presentCalls=4"),
+        log.replace("sampleNativeMs=800", "sampleNativeMs=499"),
+        log + "\n01-01 I KineSyncBench: state=waiting view=9 generation=2",
+        log + "\n01-01 I KineSyncBench: state=surfaceDestroyed view=9 generation=2",
+        log + "\n01-01 I KineSyncBench: state=track view=10 generation=3 lines=100",
+        "\n".join(log.splitlines()[:2] + log.splitlines()[3:] + log.splitlines()[2:3]),
         log + "\n01-01 I KineSyncBench: state=error view=9 generation=2",
         "I ReactNativeJS: KINESYNC_LAB_READY",
     ):
@@ -215,6 +250,10 @@ def self_test():
     assert proof(events(log), after=3, position=38000) is None
     assert proof(events(log), exclude_view="9") is None
     assert proof(events(log), position=6000) is None
+    landscape = log.replace("width=500 height=800", "width=800 height=500")
+    assert proof(events(landscape), after=3, samples_after=4, landscape=True)
+    assert proof(events(landscape), after=3, samples_after=5, landscape=True) is None
+    assert proof(events(log), after=3, samples_after=4, landscape=True) is None
     print("Benchmark parser and runtime gate self-tests passed.")
 
 

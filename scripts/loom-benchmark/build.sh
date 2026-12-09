@@ -107,7 +107,7 @@ patches = {
     '      onMetrics(m)': '''      android.util.Log.i("KineSyncBench", "state=metrics view=${System.identityHashCode(this)} generation=$generation sequence=$sequence frames=${m["frames"]} sampleNativeMs=${m["sampleNativeMs"]} position=${m["positionMs"]} width=${m["width"]} height=${m["height"]} presentCalls=$presentCalls callbacks=$callbacks")
       android.util.Log.i("KineSyncBench", "nativeMetrics=" + JSONObject(m.mapValues { (_, v) -> if (v is Double && !v.isFinite()) null else v }).toString())
       onMetrics(m)''',
-    '    sequence = next.sequence; anchor = next; markDirty()': '''    android.util.Log.i("KineSyncBench", "state=anchor view=${System.identityHashCode(this)} generation=$generation sequence=${next.sequence} position=${next.positionMs}")
+    '    sequence = next.sequence; anchor = next; markDirty()': '''    android.util.Log.i("KineSyncBench", "state=anchor view=${System.identityHashCode(this)} generation=$generation sequence=${next.sequence} position=${next.positionMs} nativeMs=${RustBridge.nowMs()}")
     sequence = next.sequence; anchor = next; markDirty()''',
     '    dragging = true\n    o.scrollBy(dy, generation); markDirty(); lifecycle()': '''    if (!dragging) android.util.Log.i("KineSyncBench", "state=scroll view=${System.identityHashCode(this)} generation=$generation direction=${if (dy > 0) 1 else -1}")
     dragging = true
@@ -115,13 +115,20 @@ patches = {
     '      onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))': '''      android.util.Log.i("KineSyncBench", "state=error view=${System.identityHashCode(this)} generation=$generation")
       onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))''',
     '  private var presentCalls = 0L': '''  private var presentCalls = 0L
-  private var benchmarkPresentedSequence = -1L''',
+  private var benchmarkPresentedFrame = ""''',
     '    generation = id; sequence = 0; anchor = null; animating = false': '''    android.util.Log.i("KineSyncBench", "state=track view=${System.identityHashCode(this)} generation=$id lines=${packet.optJSONArray("lines")?.length() ?: 0}")
-    benchmarkPresentedSequence = -1L
+    benchmarkPresentedFrame = ""
     generation = id; sequence = 0; anchor = null; animating = false''',
-    '        nextCueNativeMs = r.nextCueMs': '''        if (sequence != benchmarkPresentedSequence) {
-          benchmarkPresentedSequence = sequence
-          android.util.Log.i("KineSyncBench", "state=presented view=${System.identityHashCode(this)} generation=$generation sequence=$sequence")
+    '      retryBlocked = true; surfaceWaiting = true; updatePresentationVisibility()': '''      benchmarkPresentedFrame = ""
+      android.util.Log.i("KineSyncBench", "state=waiting view=${System.identityHashCode(this)} generation=$generation")
+      retryBlocked = true; surfaceWaiting = true; updatePresentationVisibility()''',
+    '    session++; busy = false; animating = false': '''    benchmarkPresentedFrame = ""
+    android.util.Log.i("KineSyncBench", "state=surfaceDestroyed view=${System.identityHashCode(this)} generation=$generation")
+    session++; busy = false; animating = false''',
+    '        nextCueNativeMs = r.nextCueMs': '''        val benchmarkFrame = "$session:$sequence:$width:$height"
+        if (benchmarkFrame != benchmarkPresentedFrame) {
+          benchmarkPresentedFrame = benchmarkFrame
+          android.util.Log.i("KineSyncBench", "state=presented view=${System.identityHashCode(this)} generation=$generation sequence=$sequence nativeMs=${RustBridge.nowMs()}")
         }
         nextCueNativeMs = r.nextCueMs''',
 }

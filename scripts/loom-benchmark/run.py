@@ -14,6 +14,8 @@ import signal
 import struct
 import subprocess
 import time
+from decimal import Decimal
+from uuid import uuid4
 from urllib.parse import quote, urlencode
 from urllib.request import urlopen
 
@@ -67,48 +69,56 @@ def events(log):
     return rows
 
 
-def proof(rows, *, after=0, exclude_view=None, required_view=None, position=None):
-    """Prove native-ready identity and two increasing samples after a phase's anchor/present."""
-    active = {}
-    candidates = {}
+def proof(rows, *, after=0, exclude_view=None, required_view=None, position=None,
+          landscape=False, samples_after=None):
+    """Prove the current view presented and advanced after the qualifying event."""
+    identity = None
+    track = ready = anchor = presented = None
+    samples = []
     for index, row in enumerate(rows):
         key = row.get("view"), row.get("generation")
-        if None in key or key[0] == exclude_view or (required_view and key[0] != required_view):
+        if None in key:
             continue
         state = row["state"]
         if state == "track":
-            active[key] = {"track": row}
-            candidates.pop(key, None)
-        elif state == "error":
-            active.pop(key, None)
-            candidates.pop(key, None)
-        elif key in active and state == "ready":
-            active[key]["ready"] = row
-        elif key in active and index >= after:
-            if state == "anchor":
-                candidates.pop(key, None)
-                if position is None or abs(float(row["position"]) - position) < 2000:
-                    candidates[key] = {"anchor": row, "samples": []}
-                continue
-            candidate = candidates.get(key)
-            if not candidate or row.get("sequence") != candidate["anchor"].get("sequence"):
-                continue
-            if state == "presented":
-                if "ready" in active[key]:
-                    candidate["presented"] = row
-            elif state == "metrics" and "presented" in candidate:
-                sample = tuple(float(row[field]) for field in ("frames", "sampleNativeMs", "width", "height", "presentCalls"))
-                if not all(math.isfinite(value) and value > 0 for value in sample):
-                    continue
-                previous = candidate["samples"][-1] if candidate["samples"] else None
-                if previous and (sample[0] <= float(previous["frames"]) or sample[1] <= float(previous["sampleNativeMs"])):
-                    continue
-                candidate["samples"].append(row)
+            identity, track = key, row
+            ready = anchor = presented = None
+            samples = []
+        elif key == identity:
+            if state in ("waiting", "surfaceDestroyed", "error"):
+                presented, samples = None, []
+                if state != "waiting":
+                    ready = None
+                if state == "error":
+                    anchor = None
+            elif state == "ready":
+                ready = row
+            elif state == "anchor":
+                presented, samples = None, []
+                anchor = row if (landscape or index >= after) and (
+                    position is None or abs(float(row["position"]) - position) < 2000
+                ) else None
+            elif anchor and ready and row.get("sequence") == anchor.get("sequence"):
+                if state == "presented" and index >= after:
+                    presented, samples = row, []
+                elif state == "metrics" and presented and index >= (samples_after or after):
+                    frames, sampled, width, height, calls = (
+                        float(row[field]) for field in ("frames", "sampleNativeMs", "width", "height", "presentCalls")
+                    )
+                    if (not all(math.isfinite(value) and value > 0 for value in (frames, sampled, width, height, calls))
+                            or sampled <= max(float(anchor["nativeMs"]), float(presented["nativeMs"]))
+                            or (landscape and width <= height)):
+                        samples = []
+                        continue
+                    if samples and any(float(row[field]) <= float(samples[-1][field])
+                                       for field in ("frames", "sampleNativeMs", "presentCalls")):
+                        samples = []
+                    samples.append(row)
 
-    for key, candidate in reversed(list(candidates.items())):
-        seen = active[key]
-        if int(seen["track"]["lines"]) == 100 and len(candidate["samples"]) >= 2:
-            return {"view": key[0], "generation": key[1], **seen, **candidate}
+    if (track and int(track["lines"]) == 100 and len(samples) >= 2 and identity[0] != exclude_view
+            and (required_view is None or identity[0] == required_view)):
+        return {"view": identity[0], "generation": identity[1], "track": track, "ready": ready,
+                "anchor": anchor, "presented": presented, "samples": samples}
     return None
 
 
@@ -190,6 +200,10 @@ def metro(source, variant, path):
                     process.wait()
 
 
+def device_boottime_ns():
+    return int(Decimal(text_shell("cat", "/proc/uptime").split()[0]) * 1_000_000_000)
+
+
 @contextlib.contextmanager
 def frame_trace(directory):
     config = directory / "frametimeline.pbtxt"
@@ -198,38 +212,29 @@ def frame_trace(directory):
         'data_sources { config { name: "android.surfaceflinger.frametimeline" } }\n'
         'duration_ms: 55000\n'
     )
-    target = "/data/misc/perfetto-traces/kinesync-benchmark.perfetto-trace"
-    with config.open("rb") as source, (directory / "perfetto.log").open("wb") as log:
-        trace = adb(
-            "shell", "-T", "perfetto", "--background-wait", "--txt", "-c", "-", "-o", target,
-            stdin=source, stdout=subprocess.PIPE, stderr=log, timeout=30, text=False,
-        )
-    trace_pid = trace.stdout.decode().strip()
-    if not trace_pid.isdecimal() or int(trace_pid) < 2:
-        raise RuntimeError(f"Perfetto did not report a valid trace PID: {trace_pid!r}")
-    try:
-        yield
-    finally:
-        subprocess.run(
-            ["adb", "shell", "kill", "-INT", trace_pid], check=False, timeout=10
-        )
-
-        def trace_finished():
-            result = subprocess.run(["adb", "shell", "kill", "-0", trace_pid], capture_output=True, timeout=10)
-            return True if result.returncode else None
-
-        poll(trace_finished, "Perfetto to finish flushing", seconds=20)
-
-        def pull():
-            result = subprocess.run(
-                ["adb", "pull", target, str(directory / "frametimeline.perfetto-trace")],
-                capture_output=True, timeout=20,
-            )
-            (directory / "perfetto-pull.log").write_bytes(result.stdout + result.stderr)
-            dst = directory / "frametimeline.perfetto-trace"
-            return dst if result.returncode == 0 and dst.stat().st_size > 0 else None
-
-        poll(pull, "a nonempty FrameTimeline trace", seconds=20)
+    target = f"/data/misc/perfetto-traces/kinesync-{directory.name}-{uuid4().hex}.perfetto-trace"
+    receipt = {"remote_trace": target, "recorder_start_ns": device_boottime_ns()}
+    with config.open("rb") as source, (directory / "perfetto.log").open("wb") as log, subprocess.Popen(
+        ["adb", "shell", "-T", "perfetto", "--txt", "-c", "-", "-o", target],
+        stdin=source, stdout=log, stderr=subprocess.STDOUT,
+    ) as recorder:
+        try:
+            yield receipt
+        finally:
+            try:
+                status = recorder.wait(timeout=65)
+            except subprocess.TimeoutExpired:
+                recorder.terminate()
+                recorder.wait(timeout=10)
+                raise
+            receipt["recorder_exit"] = status
+            receipt["recorder_end_ns"] = device_boottime_ns()
+            write_json(directory / "trace-window.json", receipt)
+            if status != 0:
+                raise RuntimeError(f"Perfetto recorder failed with exit {status}")
+            capture(directory / "perfetto-pull.log", adb, "pull", target, str(directory / "frametimeline.perfetto-trace"))
+            if not (directory / "frametimeline.perfetto-trace").stat().st_size:
+                raise RuntimeError("The finalized Perfetto trace is empty")
 
 
 def run_trial(directory, source, apk, variant, index):
@@ -268,9 +273,10 @@ def run_trial(directory, source, apk, variant, index):
                               "the 100-line measurement view")
                 write_json(directory / "portrait-evidence.json", screenshot(directory / "portrait.png"))
                 capture(directory / "meminfo-before.txt", shell, "dumpsys", "meminfo", APP)
-                with frame_trace(directory):
+                with frame_trace(directory) as window:
                     trace_start = time.monotonic()
                     shell("dumpsys", "gfxinfo", APP, "reset")
+                    window["workload_start_ns"] = device_boottime_ns()
                     time.sleep(3)
                     shell("input", "swipe", "540", "1450", "540", "620", "420")
                     time.sleep(1)
@@ -290,19 +296,24 @@ def run_trial(directory, source, apk, variant, index):
                     launch(lab_url(f"remount-{index}", 81000), directory / "fixture-remount.txt")
                     remount = poll(lambda: proof(native_events(), after=boundaries["fixture_remount"], exclude_view=active["view"], position=81000),
                                    "native proof from the remounted fixture", seconds=12)
-                    boundaries["end"] = len(native_events())
                     time.sleep(3)
+                    boundaries["rotation"] = len(native_events())
                     shell("wm", "user-rotation", "lock", "1")
                     time.sleep(4)
+                    write_json(directory / "landscape-evidence.json", screenshot(directory / "landscape.png", landscape=True))
+                    boundaries["completion"] = len(native_events())
+                    finished = poll(lambda: proof(native_events(), after=boundaries["rotation"],
+                                                  samples_after=boundaries["completion"], landscape=True),
+                                    "fresh presents on the current landscape view", seconds=12)
+                    window["workload_end_ns"] = device_boottime_ns()
                     if time.monotonic() - trace_start >= 50:
                         raise RuntimeError("Workload exceeded its FrameTimeline capture window")
                     capture(directory / "gfxinfo.txt", shell, "dumpsys", "gfxinfo", APP, "framestats")
                     capture(directory / "surfaceflinger-layers.txt", shell, "dumpsys", "SurfaceFlinger", "--list")
                     capture(directory / "surfaceflinger.txt", shell, "dumpsys", "SurfaceFlinger")
-                write_json(directory / "landscape-evidence.json", screenshot(directory / "landscape.png", landscape=True))
                 capture(directory / "meminfo-after.txt", shell, "dumpsys", "meminfo", APP)
                 write_json(directory / "native-phase-boundaries.json", boundaries)
-                write_json(directory / "native-proof.json", {"initial": active, "seek": seek, "fixture_remount": remount})
+                write_json(directory / "native-proof.json", {"initial": active, "seek": seek, "fixture_remount": remount, "completion": finished})
         except Exception:
             with (directory / "failure.png").open("wb") as stream:
                 subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=stream, check=False, timeout=10)
@@ -311,7 +322,13 @@ def run_trial(directory, source, apk, variant, index):
             logger.terminate()
             logger.wait(timeout=10)
             capture(directory / "logcat-final.txt", adb, "logcat", "-d", "-v", "threadtime")
-            write_json(directory / "native-events.json", native_events())
+            final_events = events((directory / "logcat-final.txt").read_text())
+            write_json(directory / "native-events.json", final_events)
+        if any(row["state"] == "error" for row in final_events):
+            raise RuntimeError("Rust reported a native error during the measured trial")
+        if not proof(final_events, after=boundaries["rotation"],
+                     samples_after=boundaries["completion"], landscape=True):
+            raise RuntimeError("The current landscape view lost native proof before trial completion")
 
 
 def main():
