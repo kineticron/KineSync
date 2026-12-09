@@ -271,31 +271,98 @@ console.log('12 settled mounted voices at 120 Hz: 0 line callbacks over 5s (prev
 
 // Execute the production row transform as a serialized UI worklet against live
 // springs: alpha keeps its spring; background font geometry must stay fixed.
-const root = path.resolve(nativeDir, '../../..');
-const rowSource = fs.readFileSync(path.join(nativeDir, 'native-lyric-row.tsx'), 'utf8');
-const styleDeclaration = rowSource.match(/const voiceStyle = useAnimatedStyle\([^\n]+/u)?.[0];
-assert.ok(styleDeclaration, 'Find the production voice transform');
-const styleCode = transformSync(`import { useAnimatedStyle } from 'react-native-reanimated';
-export function useVoiceStyle(spicy, staticLyrics, background, right, lineMotion) {
-${styleDeclaration}
-return voiceStyle;
-}`, { filename: sourcePath, presets: ['babel-preset-expo'] }).code;
-const styleBundle = buildSync({ stdin: { contents: styleCode, resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', write: false,
-  external: ['react-native-reanimated'] }).outputFiles[0].text;
+const { createComponentHost, jsxRuntime, nodes } = require('./test-support/behavior/component.cjs');
+const rowFilename = path.join(nativeDir, 'native-lyric-row.tsx');
+const styleCode = transformSync(fs.readFileSync(rowFilename, 'utf8'), {
+  filename: rowFilename, presets: ['babel-preset-expo'],
+}).code;
 const styleModule = { exports: {} };
-const styleContext = vm.createContext({ module: styleModule, exports: styleModule.exports, require: () => ({
-  useAnimatedStyle: fn => {
-    assert.ok(fn.__initData, 'Style must be compiled as a UI worklet');
-    assert.ok(fn.__closure.every(value => value !== undefined), 'No undefined worklet captures');
-    return vm.runInContext(fn.__initData.code, styleContext).bind({ __closure: fn.__closure });
+let currentMotion;
+let geometryHost;
+let refreshGeometry;
+const mocks = {
+  react: {
+    memo: component => component, useContext: () => refreshGeometry,
+    useEffect: (...args) => geometryHost?.react.useEffect(...args),
+    useMemo: fn => fn(),
   },
-}) });
+  'react/jsx-runtime': jsxRuntime,
+  'react-native': { View: 'View', Text: 'Text', StyleSheet: { create: styles => styles } },
+  'react-native-gesture-handler': { Pressable: 'Pressable' },
+  '@react-native-masked-view/masked-view': 'MaskedView',
+  'expo-linear-gradient': { LinearGradient: 'Gradient' },
+  '@shopify/flash-list': { useMappingHelper: () => ({ getMappingKey: index => index }) },
+  './native-shared-blur': {},
+  './native-fast-voice': {},
+  './native-lyrics-model': {},
+  './use-reference-line-motion': { useReferenceLineMotion: () => currentMotion },
+  './amll-background': { AmllBackground: 'AmllBackground' },
+  './native-interlude': {},
+  './native-skia-voice': { NativeSkiaVoice: 'SkiaVoice' },
+  './reference-scroll': { useReferenceRowScroll: () => ({}) },
+  'react-native-reanimated': {
+    View: 'AnimatedView',
+    useSharedValue: value => ({ value }), useDerivedValue: fn => ({ get value() { return fn(); } }),
+    useAnimatedReaction() {},
+    useAnimatedStyle(fn) {
+      assert.ok(fn.__initData, 'Style must be compiled as a UI worklet');
+      assert.ok(Object.values(fn.__closure).every(value => value !== undefined), 'No undefined worklet captures');
+      const ui = vm.createContext({});
+      return vm.runInContext(fn.__initData.code, ui).bind({ __closure: fn.__closure });
+    },
+  },
+};
+const styleContext = vm.createContext({
+  __DEV__: false, module: styleModule, exports: styleModule.exports,
+  require: id => {
+    if (id.startsWith('@babel/runtime/')) return require(id);
+    assert.ok(Object.hasOwn(mocks, id), id);
+    return mocks[id];
+  },
+});
 styleContext.global = styleContext;
-vm.runInContext(styleBundle, styleContext);
+vm.runInContext(styleCode, styleContext);
+{
+  geometryHost = createComponentHost({ effects: true });
+  let refreshes = 0;
+  refreshGeometry = () => refreshes++;
+  const props = {
+    row: { index: 0, lead: { words: [{ text: 'first' }] }, backgrounds: [], line: {} },
+    fontScale: 1, presentationWindow: { value: {} },
+  };
+  const draw = () => geometryHost.render(styleModule.exports.NativeLyricRowView, props);
+  const row = draw();
+  assert.equal(refreshes, 1, 'Mounted row publishes geometry');
+  row.props.onLayout();
+  assert.equal(refreshes, 2, 'Native layout refreshes row geometry');
+  draw();
+  assert.equal(refreshes, 2, 'Unchanged row does not refresh on rerender');
+  props.row = { ...props.row, index: 1 };
+  draw();
+  assert.equal(refreshes, 3, 'A recycled row refreshes on identity change');
+  geometryHost.unmount();
+  geometryHost = undefined;
+  refreshGeometry = undefined;
+}
+
+function voiceStyle(spicy, staticLyrics, background, right, lineMotion) {
+  currentMotion = lineMotion;
+  const voice = { words: [{ text: 'fixture' }] };
+  const row = { index: 0, lead: voice, backgrounds: background ? [voice] : [], line: { oppositeAligned: right } };
+  const tree = styleModule.exports.NativeLyricRowView({
+    row, style: spicy ? 'spicy' : 'amll', staticLyrics, landscape: staticLyrics && right,
+    reveal: 'canvas', fontScale: 1, presentationWindow: { value: {} },
+  });
+  const child = nodes(tree).find(node => node.props.voice === voice && Boolean(node.props.background) === background);
+  assert.ok(child, 'The row must render the requested foreground or background voice');
+  return child.type(child.props).props.style[1];
+}
 for (const fps of [60, 120]) for (const background of [false, true]) for (const right of [false, true]) {
   const hook = mount(source, fps, { background });
   const lineMotion = { value: hook.motion };
-  const style = styleModule.exports.useVoiceStyle(false, false, background, right, lineMotion);
+  const style = voiceStyle(false, false, background, right, lineMotion);
+  const fixedStyles = [[true, false], [false, true]].map(([spicy, staticLyrics]) =>
+    voiceStyle(spicy, staticLyrics, background, right, lineMotion));
   for (const active of [false, true, false, true]) {
     hook.setActive(active);
     for (let frame = 0; frame < fps * 3; frame++) {
@@ -304,8 +371,7 @@ for (const fps of [60, 120]) for (const background of [false, true]) for (const 
       assert.equal(value.transform[0].scale, background ? 1 : hook.motion.scale,
         'Background geometry is fixed through attack/release; foreground follows its original spring');
       assert.equal(value.transformOrigin, right ? 'right center' : 'left center');
-      for (const [spicy, staticLyrics] of [[true, false], [false, true]])
-        assert.equal(styleModule.exports.useVoiceStyle(spicy, staticLyrics, background, right, lineMotion)().transform[0].scale, 1);
+      for (const fixedStyle of fixedStyles) assert.equal(fixedStyle().transform[0].scale, 1);
     }
   }
   hook.unmount();

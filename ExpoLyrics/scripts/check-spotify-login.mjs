@@ -1,3 +1,4 @@
+// Host login and security behavior with mocked native boundaries. Parent modal wiring assertions are source contracts.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import fs from 'node:fs';

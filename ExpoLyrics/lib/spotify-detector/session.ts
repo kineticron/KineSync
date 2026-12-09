@@ -11,6 +11,8 @@ import {
 const TOKEN_URL = 'https://open.spotify.com/api/token';
 export const SPOTIFY_COOKIE_CHECK_URL = 'https://open.spotify.com/api/server-time';
 const RENEWAL_MARGIN_MS = 60_000;
+const COOKIE_DEADLINE_MS = 5_000;
+const ROUTE_DEADLINE_MS = 5_000;
 
 // Versioned material from Spotify's mobile web-player bundle. A rejected version
 // is a protocol failure and must not be reported as an expired user login.
@@ -38,9 +40,27 @@ function spotifyCookieModule() {
   return requireOptionalNativeModule<SpotifyCookieModule>('KineSyncRustLyrics');
 }
 
-let cookie: Promise<string | null> | undefined;
+type CookieRead = { promise: Promise<string | null>; signal?: AbortSignal };
+let cookie: CookieRead | undefined;
 let cookieRevision = 0;
 let clearingCookie: Promise<void> | undefined;
+let nativeCookieClear: Promise<void> | undefined;
+
+function boundedCookieOperation<T>(work: Promise<T>, operation: 'read' | 'cleanup', signal?: AbortSignal) {
+  let timeout: ReturnType<typeof setTimeout>;
+  let abort: () => void;
+  return new Promise<T>((resolve, reject) => {
+    timeout = setTimeout(() => reject(new Error(`Spotify cookie ${operation} timed out.`)), COOKIE_DEADLINE_MS);
+    abort = () => reject(new Error(`Spotify cookie ${operation} interrupted.`));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    work.then(resolve, reject);
+  }).finally(() => {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+  });
+}
+
 export function invalidateSpotifyCredentials() {
   cookieRevision++;
   cookie = undefined;
@@ -50,31 +70,40 @@ export function invalidateSpotifyCredentials() {
 export function clearSpotifyCookie() {
   cookieRevision++;
   cookie = undefined;
-  clearingCookie = (async () => {
+  // A timed-out native clear can still complete. Share it with later cleanup
+  // attempts so login cannot race a second clear against the original one.
+  nativeCookieClear ??= (async () => {
     const native = spotifyCookieModule();
     if (!native?.clearSpotifyLoginCookie) throw new Error('Spotify logout requires an updated native app.');
     await native.clearSpotifyLoginCookie();
-  })();
+  })().finally(() => { nativeCookieClear = undefined; });
+  clearingCookie = boundedCookieOperation(nativeCookieClear, 'cleanup');
   return clearingCookie;
 }
 
-export function readSpotifyCookie(reload = false) {
-  if (reload) cookie = undefined;
-  if (cookie) return cookie;
-  const pending = (async () => {
-    await clearingCookie;
+export function readSpotifyCookie(reload = false, signal?: AbortSignal) {
+  if (reload || cookie?.signal?.aborted) cookie = undefined;
+  if (cookie) return cookie.promise;
+  const work = (clearingCookie ?? Promise.resolve()).then(() => {
+    if (cookie !== pending || signal?.aborted) throw new Error('Spotify cookie read interrupted.');
     const native = spotifyCookieModule();
     if (!native?.spotifyLoginCookie) throw new Error('Spotify login requires an updated native app.');
     return native.spotifyLoginCookie();
-  })().then(value => {
-    if (!value && cookie === pending) cookie = undefined;
-    return value;
-  }).catch(error => {
-    if (cookie === pending) cookie = undefined;
-    throw error;
   });
+  const pending: CookieRead = {
+    signal,
+    promise: boundedCookieOperation(work, 'read', signal).then(value => {
+      if (cookie !== pending || signal?.aborted) throw new Error('Spotify cookie read interrupted.');
+      if (value) pending.signal = undefined;
+      else cookie = undefined;
+      return value;
+    }).catch(error => {
+      if (cookie === pending) cookie = undefined;
+      throw error;
+    }),
+  };
   cookie = pending;
-  return pending;
+  return pending.promise;
 }
 
 export type SpotifyBearer = { token: string; expiresAt: number };
@@ -163,7 +192,7 @@ export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, in
   const cached = interactive ? null : await cachedSpotifyBearer();
   assertActive(signal, revision);
   if (!force && cached && cached.expiresAt > Date.now() + RENEWAL_MARGIN_MS) return { ...cached, fromCache: true };
-  const spDc = await readSpotifyCookie(force || interactive);
+  const spDc = await readSpotifyCookie(force || interactive, signal);
   assertActive(signal, revision);
   if (!spDc) return null;
   if (!/^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/.test(spDc)) {
@@ -209,22 +238,73 @@ export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, in
   return { token, expiresAt, fromCache: false };
 }
 
-export async function resolveSpotifyRoutes(signal: AbortSignal) {
+export class SpotifyRouteTransportError extends Error {
+  constructor(readonly stage: 'headers' | 'body', readonly reason: 'timeout' | 'transport') {
+    super(reason === 'timeout' ? 'Spotify route discovery timed out.' : 'Spotify route discovery could not connect.');
+  }
+}
+
+// Compare account scope only after bearer acquisition has verified the credential.
+// Opaque tokens can prove continuity only when the credential itself matches.
+export function spotifyRouteIdentity(token: string): string {
+  try {
+    const { Buffer } = require('buffer') as typeof import('buffer');
+    const subject: unknown = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString()).sub;
+    if (typeof subject === 'string' && subject) return `account:${subject}`;
+  } catch { /* The bearer may be opaque. */ }
+  return `bearer:${CryptoJS.SHA256(token)}`;
+}
+
+export type SpotifyRoutes = { dealer: string; spclient: string };
+
+export async function resolveSpotifyRoutes(signal: AbortSignal): Promise<SpotifyRoutes> {
   const revision = cookieRevision;
   assertActive(signal, revision);
-  const response = await fetch('https://apresolve.spotify.com/?type=dealer-g2&type=spclient', { signal });
-  assertActive(signal, revision);
-  checkResponse(response);
-  const data = await response.json();
-  assertActive(signal, revision);
-  const dealerHost = data['dealer-g2']?.[0];
-  const spclientHost = data.spclient?.[0];
-  if (typeof dealerHost !== 'string' || !/^[a-z0-9-]+-dealer\.g2\.spotify\.com:443$/.test(dealerHost) ||
-      typeof spclientHost !== 'string' || !/^[a-z0-9-]+-spclient\.spotify\.com:443$/.test(spclientHost)) {
-    throw new Error('Invalid Spotify service routes.');
-  }
-  return {
-    dealer: `wss://${dealerHost.slice(0, -4)}/`,
-    spclient: `https://${spclientHost.slice(0, -4)}`,
+  const route = new AbortController();
+  let stage: 'headers' | 'body' = 'headers';
+  let stop!: (error: Error) => void;
+  const stopped = new Promise<never>((_, reject) => { stop = reject; });
+  const interrupt = () => {
+    stop(new Error('Spotify session request interrupted.'));
+    route.abort();
   };
+  const deadline = setTimeout(() => {
+    stop(new SpotifyRouteTransportError(stage, 'timeout'));
+    route.abort();
+  }, ROUTE_DEADLINE_MS);
+  signal.addEventListener('abort', interrupt, { once: true });
+  try {
+    const discover = async () => {
+      const response = await fetch('https://apresolve.spotify.com/?type=dealer-g2&type=spclient', { signal: route.signal })
+        .catch(error => {
+          assertActive(route.signal, revision);
+          if (error?.name === 'AbortError') throw error;
+          throw new SpotifyRouteTransportError('headers', 'transport');
+        });
+      assertActive(route.signal, revision);
+      checkResponse(response);
+      stage = 'body';
+      const data = await response.json();
+      assertActive(route.signal, revision);
+      const dealerHost = data?.['dealer-g2']?.[0];
+      const spclientHost = data?.spclient?.[0];
+      if (typeof dealerHost !== 'string' || !/^[a-z0-9-]+-dealer\.g2\.spotify\.com:443$/.test(dealerHost) ||
+          typeof spclientHost !== 'string' || !/^[a-z0-9-]+-spclient\.spotify\.com:443$/.test(spclientHost)) {
+        throw new Error('Invalid Spotify service routes.');
+      }
+      return {
+        dealer: `wss://${dealerHost.slice(0, -4)}/`,
+        spclient: `https://${spclientHost.slice(0, -4)}`,
+      };
+    };
+    const endpoints = await Promise.race([stopped, discover()]);
+    assertActive(signal, revision);
+    return endpoints;
+  } catch (error) {
+    assertActive(signal, revision);
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    signal.removeEventListener('abort', interrupt);
+  }
 }

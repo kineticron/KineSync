@@ -396,16 +396,22 @@ function inspectPlayer(node) {
     assert.ok(node.attributes.properties.some(property => ts.isJsxAttribute(property) && property.name.getText(playerAst) === 'isSpicyResponse' && !property.initializer),
       'The Spicy-only caller passes its source provenance to the shared popup');
   }
-  if (ts.isVariableDeclaration(node) && ['showControls', 'hideControls'].includes(node.name.getText(playerAst))) controlCallbacks[node.name.getText(playerAst)] = node.initializer.arguments[0].getText(playerAst);
+  if (ts.isVariableDeclaration(node) && ['showControls', 'hideControls', 'requestControls'].includes(node.name.getText(playerAst))) controlCallbacks[node.name.getText(playerAst)] = node.initializer.arguments[0].getText(playerAst);
   ts.forEachChild(node, inspectPlayer);
 }
 inspectPlayer(playerAst);
 for (const [name, target] of [['showControls', 1], ['hideControls', 0]]) {
   const events = [];
-  vm.runInNewContext(`(${controlCallbacks[name]})()`, {
+  const controls = {
+    controlsIntent: { current: { shown: target === 0, generation: 0 } },
+    dockHideGeneration: { set() {} },
     animateControls: () => events.push(['react']), controlsTarget: { get: () => 0, set: value => events.push(['target', value]) },
-    withTiming: () => {}, ReanimatedEasing: { out: value => value, cubic: 'cubic' },
-  });
+  };
+  const script = ts.transpileModule(`
+    const requestControls = ${controlCallbacks.requestControls};
+    (${controlCallbacks[name]})();
+  `, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+  vm.runInNewContext(script, controls);
   assert.deepEqual(events[0], ['target', target], 'Shared target is sent before the controls React update');
 }
 assert.ok(attributionParent.openingElement.attributes.getText(playerAst).includes('styles.lyricsAttributionLayer'));

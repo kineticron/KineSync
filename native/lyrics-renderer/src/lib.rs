@@ -17,6 +17,7 @@ mod interlude;
 mod ios_fonts;
 pub mod live;
 pub mod motion;
+pub mod replay;
 pub mod scene;
 mod scheduling;
 pub mod style_timing;

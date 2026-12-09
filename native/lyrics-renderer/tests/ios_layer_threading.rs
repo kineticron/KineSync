@@ -1,4 +1,5 @@
-//! Source guards cover iOS-only code on host CI. They do not replace device tests.
+//! Host source contracts for Metal layer ownership and dispatch wiring.
+//! Thread scheduling and layer lifetime require iOS execution.
 
 use sha2::{Digest, Sha256};
 use std::path::Path;

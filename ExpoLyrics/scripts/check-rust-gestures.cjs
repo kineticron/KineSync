@@ -1,3 +1,4 @@
+// Host JS gesture behavior plus Swift and Rust source contracts. The translated release predicate does not execute native code.
 /* Execute the Rust renderer gesture contract with fake timers.
  * Mirrors native Skia row Pressables (540 ms long press, tap-to-seek) and the
  * list takeover that disables auto-follow until the next tap or resume. */

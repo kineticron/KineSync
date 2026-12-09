@@ -9,6 +9,9 @@ spotify_track_active="${HOME}/.kinesync-spotify-track-active"
 
 spotify_pid=""
 bridge_pid=""
+audio_pid=""
+audio_runtime=""
+audio_sink="kinesync_null"
 spotify_hidden=0
 spotify_force_visible_until=0
 
@@ -57,7 +60,54 @@ existing_bridge_pid() {
   pgrep -u "$(id -u)" -x electron | head -n1 || true
 }
 
+owns_audio() {
+  [ -n "$audio_pid" ] && jobs -p | grep -Fxq -- "$audio_pid"
+}
+
+start_audio() {
+  if owns_audio; then
+    return
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "[supervisor] refusing to start PulseAudio as root" >&2
+    return 1
+  fi
+  if [ -z "$audio_runtime" ]; then
+    audio_runtime="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/kinesync-audio.XXXXXX")"
+  else
+    wait "$audio_pid" 2>/dev/null || true
+    # Only our private directory can contain a stale socket from this child.
+    if [ -S "$audio_runtime/native" ]; then
+      unlink "$audio_runtime/native"
+    fi
+  fi
+
+  export PULSE_SERVER="unix:$audio_runtime/native"
+  export PULSE_SINK="$audio_sink"
+  PULSE_RUNTIME_PATH="$audio_runtime" PULSE_STATE_PATH="$audio_runtime" \
+    pulseaudio -n --daemonize=no --use-pid-file=no \
+    --exit-idle-time=-1 --fail=yes --log-target=stderr \
+    --load="module-native-protocol-unix socket=$audio_runtime/native" \
+    --load="module-null-sink sink_name=$audio_sink" >>"$log_dir/pulseaudio.log" 2>&1 &
+  audio_pid=$!
+
+  local attempt
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    if ! kill -0 "$audio_pid" 2>/dev/null; then
+      break
+    fi
+    if [ -S "$audio_runtime/native" ] &&
+      [ "$(timeout 1s pactl --server="$PULSE_SERVER" get-default-sink 2>/dev/null)" = "$audio_sink" ]; then
+      return
+    fi
+    sleep 0.25
+  done
+  echo "[supervisor] private PulseAudio sink failed to become ready" >&2
+  return 1
+}
+
 start_spotify() {
+  start_audio
   local existing_pid
   existing_pid="$(existing_spotify_pid)"
   if [ -n "$existing_pid" ]; then
@@ -89,9 +139,27 @@ start_bridge() {
 }
 
 stop_children() {
+  local status=$? attempt
+  trap - EXIT INT TERM
   [ -z "$spotify_pid" ] || kill "$spotify_pid" 2>/dev/null || true
   [ -z "$bridge_pid" ] || kill "$bridge_pid" 2>/dev/null || true
   [ -z "${DBUS_SESSION_BUS_PID:-}" ] || kill "$DBUS_SESSION_BUS_PID" 2>/dev/null || true
+  if owns_audio; then
+    kill "$audio_pid" 2>/dev/null || true
+    for ((attempt = 0; attempt < 10; attempt++)); do
+      owns_audio || break
+      sleep 0.1
+    done
+    if owns_audio; then
+      kill -KILL "$audio_pid" 2>/dev/null || true
+    fi
+    wait "$audio_pid" 2>/dev/null || true
+  fi
+  if [ -n "$audio_runtime" ]; then
+    [ ! -S "$audio_runtime/native" ] || unlink "$audio_runtime/native" || true
+    rmdir "$audio_runtime" 2>/dev/null || true
+  fi
+  exit "$status"
 }
 trap stop_children EXIT INT TERM
 
@@ -99,6 +167,7 @@ start_bridge
 start_spotify
 
 while true; do
+  start_audio
   if ! kill -0 "$spotify_pid" 2>/dev/null; then
     start_spotify
   fi

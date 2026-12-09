@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
-const { parseTtmlToLyrics, extractTtmlMetadata } = require("./lyricsTtmlImport");
+const { parseTtmlToLyrics, extractTtmlMetadata, normalizeImportedLyricsTimestamps } = require("./lyricsTtmlImport");
 const { lyricsToTtml, lyricsUseKaraokeTiming } = require("./lyricsTtmlExport");
 const { spicyLyricsExpiresAt, isSpicyCommunityLyrics, withSpicyFreshness } = require("./lyricsPolicy");
 
@@ -150,7 +150,8 @@ function pickVaultPersistedMetadata(metadata) {
     // Retain subtitle selection and background group metadata alongside the archived XML.
     for (const key of [
       "translationTracks", "selectedTranslationTrack", "appliedTranslations", "preservedTranslations",
-      "backgroundGroupCounts", "parentheticalBackgroundResolved",
+      "attachedBackgroundTranslations", "backgroundGroupCounts", "parentheticalBackgroundResolved",
+      "timestampsInMilliseconds",
     ]) {
       if (metadata.ttml[key] !== undefined) persisted.ttml[key] = JSON.parse(JSON.stringify(metadata.ttml[key]));
     }
@@ -165,12 +166,12 @@ function pickVaultPersistedMetadata(metadata) {
 function mergeVaultPersistedMetadata(existingMetadata, incomingMetadata) {
   const incoming = pickVaultPersistedMetadata(incomingMetadata);
   const existing = pickVaultPersistedMetadata(existingMetadata);
-  // Spicy provenance is sticky through relabel and rehydration.
+  // Spicy provenance is sticky through relabel and rehydration. TTML metadata
+  // belongs to the incoming lyrics, including timing units and translation row indexes.
   const existingSpicy = Boolean(existing.spicyApi) || String(existing.fetchOrigin?.host || "").includes("spicylyrics") || String(existing.fetchOrigin?.source || "").includes("spicy");
   if (existingSpicy) {
     incoming.fetchOrigin = { ...(incoming.fetchOrigin || {}), ...existing.fetchOrigin };
     if (existing.spicyApi && !incoming.spicyApi) incoming.spicyApi = { ...existing.spicyApi };
-    if (existing.ttml && !incoming.ttml) incoming.ttml = { ...existing.ttml };
   }
   if (incoming.credits?.songwriters?.length) {
     return incoming;
@@ -182,6 +183,14 @@ function mergeVaultPersistedMetadata(existingMetadata, incomingMetadata) {
     };
   }
   return incoming;
+}
+
+function normalizeVaultLyricsTimestamps(lyrics, metadata) {
+  // Parsed TTML settled its time units before removing or attaching rows.
+  // Compacted rows alone may fall on the other side of the legacy heuristic.
+  if (metadata?.ttml?.timestampsInMilliseconds !== true) {
+    normalizeImportedLyricsTimestamps(lyrics);
+  }
 }
 
 function cloneLyrics(lyrics) {
@@ -593,7 +602,7 @@ function createLyricsVaultStore({ userDataPath }) {
           const manifest = JSON.parse(fs.readFileSync(path.join(entryDir, MANIFEST_FILENAME), "utf8"));
           const lyrics = readLyricsFromEntryDir(entryDir);
           if (!lyrics.length) throw new Error(`Legacy vault entry ${dir.name} contains no lyrics.`);
-          require("./lyricsTtmlImport").normalizeImportedLyricsTimestamps(lyrics);
+          normalizeVaultLyricsTimestamps(lyrics, manifest.metadata);
           put(dir.name, manifest, lyrics);
         }
         // Preserve aliases from the old index, including historical fingerprints.
@@ -711,7 +720,7 @@ function createLyricsVaultStore({ userDataPath }) {
     if (!row) return null;
     const manifest = JSON.parse(row.manifest);
     const lyrics = expandLyricsFromStorage(gunzipJsonPayload(Buffer.from(row.lyrics)));
-    require("./lyricsTtmlImport").normalizeImportedLyricsTimestamps(lyrics);
+    normalizeVaultLyricsTimestamps(lyrics, manifest.metadata);
     return { vaultId, manifest, lyrics, sourceLabel: resolveVaultSourceLabel(lyrics, manifest.sourceLabel), metadata: manifest.metadata || {} };
   };
   const catalog = () => { purgeExpired(); return db.prepare("SELECT vault_id, catalog AS manifest FROM vault_entries WHERE expires_at IS NULL OR expires_at > ? ORDER BY saved_at DESC").all(Date.now()); };

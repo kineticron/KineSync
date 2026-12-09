@@ -4,101 +4,103 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
-const source = fs.readFileSync(path.resolve(__dirname, '../components/onboarding/onboarding-screen.tsx'), 'utf8');
-const ast = ts.createSourceFile('onboarding.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const callbacks = new Map();
-function visit(node) {
-  if (ts.isVariableDeclaration(node) && node.initializer) callbacks.set(node.name.getText(ast), node.initializer.getText(ast));
-  ts.forEachChild(node, visit);
+const { mountScanner } = require('./test-support/behavior/scanner.cjs');
+const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+
+function onboarding(mode, serverUrl = 'ws://localhost:3001') {
+  let dismissed = 0;
+  const scanner = mountScanner(true, { onDismiss: () => dismissed++, serverUrl, cameraGranted: true });
+  scanner.pressLabel(mode === 'phone' ? 'Use this phone only' : 'Use a Desktop Bridge');
+  return { scanner, dismissed: () => dismissed };
 }
-visit(ast);
-const flush = async () => { for (let i=0;i<30;i++) await Promise.resolve(); };
+
+const scannedUrl = 'ws://192.168.1.2:3001';
+const retryUrl = 'ws://192.168.1.3:3001';
+const qr = JSON.stringify({ u: scannedUrl, k: '0123456789abcdef0123456789abcdef' });
+const settle = save => save.resolve({ ...save.data });
+
 async function main() {
-  for (const outcome of ['success','failure','superseded']) {
-    let resolve, reject, dismissed=0;
-    const saved = new Promise((yes,no) => { resolve=yes; reject=no; });
-    const calls=[], errors=[];
-    const context = vm.createContext({useCallback:fn=>fn, playbackMode:'phone', setupGeneration:{current:0}, setupSaving:{current:false}, pendingQrSave:{current:null}, closeScanner(){},
-      saveBridgeSettings:()=>saved, onDismiss:()=>dismissed++, Alert:{alert:(_,message)=>errors.push(message)},
-      setPlaybackModeStore:mode=>calls.push(mode), setServerUrlStore:()=>{},setHandshakeKeyStore:()=>{},
-      bridgeClient:{disconnect:()=>calls.push('disconnect'),reconnectNow:()=>calls.push('connect')},
-      usePlaybackStore:{getState:()=>({serverUrl:'ws://localhost:3001'})},inferDefaultBridgeUrl:()=>'', console,
-    });
-    for (const name of ['persistBridgeSettings','handleSkip']) {
-      const js=ts.transpile(`const ${name} = ${callbacks.get(name)};`, {target:ts.ScriptTarget.ES2022});
-      vm.runInContext(js,context);
-    }
-    vm.runInContext('handleSkip()',context); await flush();
-    assert.equal(dismissed,0,'onboarding cannot dismiss before durable save');
-    assert.equal(calls.length,0,'activation waits for durable save');
-    if(outcome==='superseded') context.setupGeneration.current++;
-    if(outcome==='failure') reject(Error('storage unavailable')); else resolve({serverUrl:'',handshakeKey:'',playbackMode:'mobile'});
+  for (const outcome of ['success', 'failure', 'superseded']) {
+    const { scanner, dismissed } = onboarding('phone');
+    scanner.pressText('Skip');
     await flush();
-    assert.equal(dismissed,outcome==='success'?1:0);
-    assert.equal(errors.length,outcome==='failure'?1:0,'save errors are acknowledged without dismissing setup');
-    if(outcome==='superseded') assert.equal(calls.length,0,'superseded setup cannot activate');
+    assert.equal(dismissed(), 0, 'Onboarding waits for durable save');
+    assert.deepEqual(scanner.activation, []);
+    assert.equal(scanner.saves.length, 1);
+    if (outcome === 'superseded') scanner.host.unmount();
+    if (outcome === 'failure') scanner.saves[0].reject(Error('storage unavailable'));
+    else settle(scanner.saves[0]);
+    await flush();
+    assert.equal(dismissed(), outcome === 'success' ? 1 : 0);
+    assert.equal(scanner.alerts.length, outcome === 'failure' ? 1 : 0);
+    if (outcome === 'superseded') assert.deepEqual(scanner.activation, []);
   }
-  for (const order of ['qr-first','finish-first','qr-first-dispose']) {
-    const saves=[], activated=[], setupGeneration={current:0}, pendingQrSave={current:null};let dismissed=0, scanning=true;
-    const scannerSession={current:()=>scanning?1:null,isCurrent:run=>scanning&&run===1,cancel(){},schedule(){},close(){scanning=false;}};
-    const context=vm.createContext({useCallback:fn=>fn,playbackMode:'desktop',setupGeneration,setupSaving:{current:false},pendingQrSave,
-      scannerSession,scanHandled:{current:false},setScanError(){},setScanCompleted(){},setScannerOpen(){},
-      closeScanner:()=>scannerSession.close(),parseBridgeWebSocketUrl:x=>x,isValidBridgeKey:()=>true,
-      saveBridgeSettings:settings=>new Promise((resolve,reject)=>saves.push({settings,resolve,reject})),
-      onDismiss:()=>dismissed++,Alert:{alert(){}},setPlaybackModeStore(){},setServerUrlStore:url=>activated.push(url),setHandshakeKeyStore(){},
-      bridgeClient:{disconnect(){},reconnectNow(){}},usePlaybackStore:{getState:()=>({serverUrl:'ws://old-default:3001'})},inferDefaultBridgeUrl:()=>'',
-    });
-    for(const name of ['handleBarcodeScanned','persistBridgeSettings','handleSkip'])vm.runInContext(ts.transpile(`const ${name}=${callbacks.get(name)};`,{target:ts.ScriptTarget.ES2022}),context);
-    const scan=()=>vm.runInContext(`handleBarcodeScanned({data:JSON.stringify({u:'ws://scanned:3001',k:'scanned-key'})})`,context);
-    if(order==='finish-first'){vm.runInContext('handleSkip()',context);scan();}
-    else {scan();vm.runInContext('handleSkip()',context);}
-    await flush();assert.equal(saves.length,1,'QR and Finish cannot queue competing saves');
-    if(order==='qr-first-dispose') {setupGeneration.current++;scannerSession.close();}
-    saves[0].resolve({...saves[0].settings});await flush();
-    if(saves[1]) {assert.equal(saves[1].settings.serverUrl,'ws://scanned:3001','completion preserves scanned settings');saves[1].resolve({...saves[1].settings});await flush();}
-    assert.equal(dismissed,order==='qr-first-dispose'?0:1);
-    if(order==='qr-first-dispose')assert.equal(activated.length,0);
-    if(order==='qr-first')assert.equal(activated.at(-1),'ws://scanned:3001');
+
+  for (const order of ['qr-first', 'finish-first', 'qr-first-dispose']) {
+    const { scanner, dismissed } = onboarding('desktop');
+    await scanner.open();
+    if (order === 'finish-first') {
+      scanner.pressText('Skip');
+      scanner.scan(qr);
+    } else {
+      scanner.scan(qr);
+      scanner.pressText('Skip');
+    }
+    await flush();
+    assert.equal(scanner.saves.length, 1, 'QR and completion cannot queue competing saves');
+    if (order === 'qr-first-dispose') scanner.host.unmount();
+    settle(scanner.saves[0]);
+    await flush();
+    if (order === 'qr-first') {
+      assert.equal(scanner.saves.length, 2);
+      assert.equal(scanner.saves[1].data.serverUrl, scannedUrl);
+      settle(scanner.saves[1]);
+      await flush();
+      assert.ok(scanner.activation.some(([kind, value]) => kind === 'url' && value === scannedUrl));
+    }
+    assert.equal(dismissed(), order === 'qr-first-dispose' ? 0 : 1);
+    if (order === 'qr-first-dispose') assert.deepEqual(scanner.activation, []);
   }
-  for (const action of ['handleNext','handleSkip']) for (const finishBeforeFailure of [false,true]) {
-    const saves=[], activated=[], errors=[], pendingQrSave={current:null};let dismissed=0, scanning=true;
-    const scannerSession={current:()=>scanning?1:null,isCurrent:run=>scanning&&run===1,cancel(){},schedule(){},close(){scanning=false;}};
-    const context=vm.createContext({useCallback:fn=>fn,playbackMode:'desktop',setupGeneration:{current:0},setupSaving:{current:false},pendingQrSave,
-      scannerSession,scanHandled:{current:false},setScanError:message=>errors.push(message),setScanCompleted(){},setScannerOpen(){},
-      closeScanner:()=>scannerSession.close(),parseBridgeWebSocketUrl:x=>x,isValidBridgeKey:()=>true,
-      saveBridgeSettings:settings=>new Promise((resolve,reject)=>saves.push({settings,resolve,reject})),
-      onDismiss:()=>dismissed++,Alert:{alert(){}},setPlaybackModeStore(){},setServerUrlStore:url=>activated.push(url),setHandshakeKeyStore(){},
-      bridgeClient:{disconnect(){},reconnectNow(){}},usePlaybackStore:{getState:()=>({serverUrl:'ws://retry:3001'})},inferDefaultBridgeUrl:()=>'',
-      isLastStep:true,itemWidth:360,reduceMotion:false,step:3,
-    });
-    for(const name of ['handleBarcodeScanned','persistBridgeSettings','handleNext','handleSkip'])vm.runInContext(ts.transpile(`const ${name}=${callbacks.get(name)};`,{target:ts.ScriptTarget.ES2022}),context);
-    vm.runInContext(`handleBarcodeScanned({data:JSON.stringify({u:'ws://scanned:3001',k:'scanned-key'})})`,context);
-    if(finishBeforeFailure) vm.runInContext(`${action}()`,context);
-    saves[0].reject(Error('QR storage unavailable'));await flush();
-    assert.equal(dismissed,0);assert.equal(activated.length,0,'failed QR cannot activate playback');
-    vm.runInContext(`${action}()`,context);await flush();
-    assert.equal(saves.length,2,'completion retries persistence after QR failure instead of awaiting its old rejection');
-    assert.equal(saves[1].settings.serverUrl,'ws://retry:3001');
-    saves[1].resolve({...saves[1].settings});await flush();
-    assert.equal(dismissed,1,'successful completion retry dismisses setup');
-    assert.equal(activated.at(-1),'ws://retry:3001');
+
+  for (const action of ['Done', 'Skip']) for (const finishBeforeFailure of [false, true]) {
+    const { scanner, dismissed } = onboarding('desktop', retryUrl);
+    if (action === 'Done') scanner.page(3);
+    await scanner.open();
+    scanner.scan(qr);
+    if (finishBeforeFailure) scanner.pressText(action);
+    scanner.saves[0].reject(Error('QR storage unavailable'));
+    await flush();
+    assert.equal(dismissed(), 0);
+    assert.deepEqual(scanner.activation, []);
+    scanner.pressText(action);
+    await flush();
+    assert.equal(scanner.saves.length, 2, 'Completion retries persistence after a QR failure');
+    assert.equal(scanner.saves[1].data.serverUrl, retryUrl);
+    settle(scanner.saves[1]);
+    await flush();
+    assert.equal(dismissed(), 1);
+    assert.ok(scanner.activation.some(([kind, value]) => kind === 'url' && value === retryUrl));
   }
+
   {
-    const saves=[], pendingQrSave={current:null}, scanHandled={current:false};let scanRun=1;
-    const scannerSession={current:()=>scanRun,isCurrent:run=>run===scanRun,cancel(){},schedule(){}};
-    const context=vm.createContext({useCallback:fn=>fn,setupGeneration:{current:0},setupSaving:{current:false},pendingQrSave,
-      scannerSession,scanHandled,setScanError(){},setScanCompleted(){},closeScanner(){},
-      parseBridgeWebSocketUrl:x=>x,isValidBridgeKey:()=>true,
-      saveBridgeSettings:settings=>new Promise((resolve,reject)=>saves.push({settings,resolve,reject})),
-      setPlaybackModeStore(){},setServerUrlStore(){},setHandshakeKeyStore(){},bridgeClient:{reconnectNow(){}},
-    });
-    vm.runInContext(ts.transpile(`const handleBarcodeScanned=${callbacks.get('handleBarcodeScanned')};`,{target:ts.ScriptTarget.ES2022}),context);
-    const scan=()=>vm.runInContext(`handleBarcodeScanned({data:JSON.stringify({u:'ws://scanned:3001',k:'scanned-key'})})`,context);
-    scan();scanRun++;scanHandled.current=false;scan();
-    const replacement=pendingQrSave.current;
-    saves[0].reject(Error('old QR write failed'));await flush();
-    assert.equal(pendingQrSave.current,replacement,'old rejection cannot clear the newer QR owner');
-    saves[1].resolve({...saves[1].settings});await flush();
+    const { scanner, dismissed } = onboarding('desktop', retryUrl);
+    await scanner.open();
+    scanner.scan(qr);
+    scanner.modal().props.onRequestClose();
+    await scanner.open();
+    scanner.scan(qr);
+    assert.equal(scanner.saves.length, 2);
+    scanner.saves[0].reject(Error('Old QR write failed'));
+    await flush();
+    scanner.pressText('Skip');
+    await flush();
+    assert.equal(scanner.saves.length, 2, 'Completion still waits for the replacement QR write');
+    settle(scanner.saves[1]);
+    await flush();
+    assert.equal(scanner.saves[2].data.serverUrl, scannedUrl);
+    settle(scanner.saves[2]);
+    await flush();
+    assert.equal(dismissed(), 1);
   }
   // Execute the real serialized storage queue: superseded queued setup must
   // never overwrite the latest mode or mark onboarding complete.

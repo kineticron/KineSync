@@ -17,17 +17,52 @@ function fixture({ reveal = true, following = true } = {}) {
   });
   return { gesture, calls, tick: ms => { now += ms; }, show: () => { hidden = false; }, following: () => following };
 }
-// Invoke the production PanResponder callbacks too: the native target receives
-// pageY for policy, local coordinates for hits, and both movement axes.
-const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), ts = require('typescript');
-const view = ts.createSourceFile('rust.tsx', fs.readFileSync(path.resolve(__dirname, '../components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-let responder;
-function visit(node) {
-  if (ts.isVariableDeclaration(node) && node.name.getText(view) === 'panResponder') responder = node.initializer.arguments[0].body.arguments[0];
-  ts.forEachChild(node, visit);
+// Exercise the mounted view through the PanResponder and native view props.
+const { createLoader } = require('./test-support/behavior/module.cjs');
+const { createComponentHost, jsxRuntime, nodes } = require('./test-support/behavior/component.cjs');
+
+function mountView(os) {
+  const { react, render } = createComponentHost();
+  const line = { lineStartTime: 1000, lineEndTime: 1500, syllables: [{ text: 'Test', startTime: 1000, endTime: 1500 }] };
+  const calls = { hit: [], reveal: 0, press: [], follow: [], fling: [], reserve: [] };
+  const { RustLyricsView } = createLoader({
+    react, 'react/jsx-runtime': jsxRuntime,
+    'react-native': {
+      Platform: { OS: os }, View: 'View', Text: 'Text', StyleSheet: { create: styles => styles },
+      useWindowDimensions: () => ({ width: 390, height: 844 }),
+      PanResponder: { create: panHandlers => ({ panHandlers }) },
+    },
+    'expo-modules-core': {
+      requireOptionalNativeModule: () => ({ abiVersion: () => 11 }),
+      requireNativeViewManager: () => 'RustSurface',
+    },
+    '@/store/playback-store': {},
+    './static-lyrics-view': {},
+    './rust-fps-overlay': {},
+  })('components/lyrics/rust/rust-lyrics-view.tsx').exports;
+  const props = {
+    active: true, demoInteractive: true, demoLyrics: [line], tapToSeekEnabled: true,
+    shouldRevealTap: pageY => pageY >= 600,
+    onUserInteraction: () => calls.reveal++,
+    onLinePress: value => calls.press.push(value),
+  };
+  const draw = () => nodes(render(RustLyricsView, props));
+  const surface = draw().find(node => node.type === 'RustSurface');
+  assert.ok(surface, 'Timed demo must render the native surface');
+  surface.props.ref.current = {
+    hitTest: async (...coords) => { calls.hit.push(coords); return 0; },
+    setFollowing: async value => calls.follow.push(value),
+    reserveTouchEpoch: async (...args) => calls.reserve.push(args),
+    scrollBy: async () => {},
+    fling: async value => calls.fling.push(value),
+  };
+  assert.ok(!draw().some(node => node.props.onPanResponderGrant), 'Touch waits for a ready surface');
+  surface.props.onStatus({ nativeEvent: { state: 'ready', generation: JSON.parse(surface.props.trackJson).generation } });
+  calls.follow.length = 0;
+  const target = draw().find(node => node.props.onPanResponderGrant);
+  assert.ok(target, 'Ready surface must attach its PanResponder handlers');
+  return { handlers: target.props, calls, line };
 }
-visit(view);
-const bind = gesture => vm.runInNewContext(ts.transpileModule(`(${responder.getText(view)})`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText, { gesture, Platform: { OS: 'ios' } });
 module.exports = (async () => {
   for (const enabled of [true, false]) {
     const { createRustLyricsFollow } = require('../lib/rust-lyrics-follow');
@@ -72,18 +107,31 @@ module.exports = (async () => {
     assert.equal(h.calls.reveal, 1, 'only drag ownership reports interaction, never a second tap');
     assert.deepEqual([h.calls.hit, h.calls.press, h.calls.long, h.calls.footer], [0, 0, 0, 0]);
   }
-  const actual = fixture();
-  const handlers = bind(actual.gesture);
-  handlers.onPanResponderGrant({ nativeEvent: { locationY: 100, locationX: 20, pageY: 700 } });
-  handlers.onPanResponderMove({}, { dy: 0, dx: 10 });
-  handlers.onPanResponderRelease();
-  assert.equal(actual.calls.hit, 0);
-  assert.deepEqual(actual.calls.follow, [false], 'horizontal native drag is not classified as a reveal tap');
-  assert.equal(actual.calls.fling.length, 1);
-  const terminated = fixture(); const cancelHandlers = bind(terminated.gesture);
-  cancelHandlers.onPanResponderGrant({ nativeEvent: { locationY: 100, locationX: 20, pageY: 700 } });
-  cancelHandlers.onPanResponderTerminate(); cancelHandlers.onPanResponderRelease();
-  assert.equal(terminated.calls.reveal, 0); assert.deepEqual(terminated.calls.follow, []);
+  for (const os of ['ios', 'android']) {
+    const event = { nativeEvent: { locationY: 100, locationX: 20, pageY: 700 } };
+    const { handlers, calls } = mountView(os);
+    handlers.onPanResponderGrant(event);
+    handlers.onPanResponderMove({}, { dy: 0, dx: 10 });
+    handlers.onPanResponderRelease();
+    assert.deepEqual(calls.hit, [], 'Reveal policy receives page coordinates');
+    assert.deepEqual(calls.follow, [false], 'Horizontal movement takes drag ownership');
+    assert.equal(calls.fling.length, os === 'android' ? 1 : 0, 'UIKit owns the iOS fling');
+    assert.equal(calls.reserve.length, os === 'android' ? 1 : 0);
+
+    const terminated = mountView(os);
+    terminated.handlers.onPanResponderGrant(event);
+    terminated.handlers.onPanResponderTerminate();
+    terminated.handlers.onPanResponderRelease();
+    assert.equal(terminated.calls.reveal, 0);
+    assert.deepEqual(terminated.calls.follow, []);
+
+    const seek = mountView(os);
+    seek.handlers.onPanResponderGrant({ nativeEvent: { ...event.nativeEvent, pageY: 599 } });
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    seek.handlers.onPanResponderRelease();
+    assert.deepEqual(seek.calls.hit, [[20, 100]], 'Native hit testing receives local coordinates');
+    assert.deepEqual(seek.calls.press, [seek.line]);
+  }
   const slight = fixture(); slight.gesture.grant(100, 0, 600); slight.gesture.move(0, DRAG_SLOP); slight.gesture.release();
   assert.equal(slight.calls.reveal, 1, 'movement at the slop boundary remains a tap');
   assert.deepEqual(slight.calls.follow, []);

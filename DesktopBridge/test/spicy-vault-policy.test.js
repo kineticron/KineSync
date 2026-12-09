@@ -1,3 +1,4 @@
+// Vault and policy behavior runs on the host. The on-screen expiry case executes an extracted callback with stand-ins for the desktop session.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');

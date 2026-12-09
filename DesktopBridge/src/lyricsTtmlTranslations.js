@@ -151,6 +151,112 @@ function unwrapTtmlBackgroundText(text) {
     ? trimmed.slice(1, -1).trim() : trimmed;
 }
 
+function wholeParentheticalGroups(text) {
+  const groups = findParentheticalGroups(text);
+  let cursor = 0;
+  for (const { start, end } of groups) {
+    if (text.slice(cursor, start).trim()) return [];
+    cursor = end;
+  }
+  return text.slice(cursor).trim() ? [] : groups;
+}
+
+function separateBackgroundGroups(syllables) {
+  const last = syllables.at(-1);
+  if (last && !/\s$/.test(last.text)) {
+    syllables[syllables.length - 1] = { ...last, text: last.text + " ", isPartOfWord: false };
+  }
+}
+
+function extractWholeParentheticalBackground(syllables, separateGroups = separateBackgroundGroups) {
+  const text = syllables.map(syllable => String(syllable.text || "")).join("");
+  const groups = wholeParentheticalGroups(text);
+  if (!groups.length) return null;
+
+  let offset = 0;
+  const timed = syllables.map(syllable => {
+    const part = String(syllable.text || "");
+    const timedPart = { syllable, part, offset };
+    offset += part.length;
+    return timedPart;
+  });
+  const background = [];
+  let firstPart = 0;
+  for (const group of groups) {
+    const inner = text.slice(group.start + 1, group.end - 1);
+    const start = group.start + 1 + inner.length - inner.trimStart().length;
+    const end = start + inner.trim().length;
+    separateGroups(background);
+    while (firstPart < timed.length && timed[firstPart].offset + timed[firstPart].part.length <= start) {
+      firstPart += 1;
+    }
+    for (let index = firstPart; index < timed.length; index += 1) {
+      const { syllable, part, offset } = timed[index];
+      if (offset >= end) break;
+      const left = Math.max(start - offset, 0);
+      const right = Math.min(end - offset, part.length);
+      if (left < right) background.push({ ...syllable, text: part.slice(left, right) });
+    }
+  }
+  return { syllables: background, count: groups.length };
+}
+
+function attachWholeBackgroundLines(lyrics, wholeLines, authoredBackgroundLines) {
+  if (!wholeLines.size) return { lyrics, attachments: [] };
+  const isLead = line => line.syllables?.length && !wholeLines.has(line) && !authoredBackgroundLines?.has(line);
+  const firstLeadIndex = lyrics.findIndex(isLead);
+  if (firstLeadIndex < 0) return { lyrics, attachments: [] };
+  const firstLead = lyrics[firstLeadIndex];
+
+  // Keep the first lead in playback order when its opening vocal precedes
+  // retained rows such as an explicitly authored background paragraph.
+  const openerIndex = lyrics.findIndex(line => wholeLines.has(line));
+  const leadMoves = openerIndex < firstLeadIndex;
+  const kept = lyrics.flatMap((line, index) => {
+    if (leadMoves && index === openerIndex) return [firstLead];
+    if (wholeLines.has(line) || (leadMoves && index === firstLeadIndex)) return [];
+    return [line];
+  });
+  const indexes = new Map(kept.map((line, index) => [line, index]));
+  const attachments = [];
+  const groups = new Map();
+  let previousLead;
+  for (const line of lyrics) {
+    if (isLead(line)) previousLead = line;
+    if (!wholeLines.has(line)) continue;
+    const target = previousLead || firstLead;
+    const before = !previousLead;
+    const index = indexes.get(target);
+    if (!groups.has(index)) groups.set(index, { before: [], after: [] });
+    groups.get(index)[before ? "before" : "after"].push(line);
+    attachments.push({ index, before, line });
+  }
+
+  for (const [index, { before, after }] of groups) {
+    const target = kept[index];
+    const backgroundSyllables = [];
+    for (const line of [...before, target, ...after]) {
+      if (!line.backgroundSyllables?.length) continue;
+      separateBackgroundGroups(backgroundSyllables);
+      backgroundSyllables.push(...line.backgroundSyllables);
+    }
+    target.backgroundSyllables = backgroundSyllables;
+    // Playback activates the row at its start, including a backing vocal
+    // that arrives before the first lead syllable.
+    for (const line of before) {
+      if (Number.isFinite(line.lineStartTime)) {
+        target.lineStartTime = Math.min(target.lineStartTime ?? line.lineStartTime, line.lineStartTime);
+      }
+    }
+    for (const line of [...before, ...after]) {
+      if (Number.isFinite(line.lineEndTime)) {
+        target.lineEndTime = Math.max(target.lineEndTime ?? line.lineEndTime, line.lineEndTime);
+      }
+    }
+  }
+  return { lyrics: kept, attachments };
+}
+
 function markLiteralBackgroundParentheses(line) {
   const vocals = (line.backgroundSyllables || []).map(atom => atom.text).join("").trim();
   const translation = String(line.backgroundTranslatedText || "").trim();
@@ -256,13 +362,15 @@ function splitTtmlBackgroundTranslation(text, count) {
 
 function resolveTtmlTranslationLanes(line, text, count, dedicatedBackground) {
   if (line.backgroundSyllables?.length && !line.syllables.length) {
-    if (dedicatedBackground) return { backgroundText: dedicatedBackground };
-    const split = splitTtmlBackgroundTranslation(text, count);
-    return { backgroundText: split.backgroundText && !split.text
-      ? split.backgroundText : unwrapTtmlBackgroundText(text) };
+    return { backgroundText: dedicatedBackground || getBackgroundOnlyTranslation(text, count) };
   }
   return dedicatedBackground ? { text, backgroundText: dedicatedBackground }
     : splitTtmlBackgroundTranslation(text, count);
+}
+
+function getBackgroundOnlyTranslation(text, count) {
+  const split = splitTtmlBackgroundTranslation(text, count);
+  return split.backgroundText && !split.text ? split.backgroundText : unwrapTtmlBackgroundText(text);
 }
 
 const LANGUAGE_TAGS = {
@@ -291,12 +399,13 @@ function languageScore(language, target) {
 function selectTtmlTranslationTracks(packet, translationLanguage = "English") {
   const ttml = packet?.metadata?.ttml;
   const tracks = Array.isArray(ttml?.translationTracks) ? ttml.translationTracks : [];
-  if (!Array.isArray(packet?.lyrics) || (!tracks.length && !ttml?.parentheticalBackgroundResolved)) return packet;
+  const attachments = Array.isArray(ttml?.attachedBackgroundTranslations) ? ttml.attachedBackgroundTranslations : [];
+  if (!Array.isArray(packet?.lyrics) || (!tracks.length && !attachments.length && !ttml?.parentheticalBackgroundResolved)) return packet;
   const target = languageTag(translationLanguage);
   const translation = packet.metadata?.translation || packet.lyrics.translationMeta;
   const isAi = translation?.provider === "Gemini";
   const staleAi = isAi && translation.targetLanguage && languageTag(translation.targetLanguage) !== target;
-  if (!tracks.length && !staleAi && !ttml.preservedTranslations?.length) return packet;
+  if (!tracks.length && !attachments.length && !staleAi && !ttml.preservedTranslations?.length) return packet;
   const ranked = tracks.map((track, index) => ({ track, index, score: languageScore(track.language, target) }))
     .filter(entry => entry.score && (!entry.track.type || entry.track.type === "subtitle"))
     .sort((a, b) => b.score - a.score || Number(a.track.automaticallyCreated === true) - Number(b.track.automaticallyCreated === true) || a.index - b.index);
@@ -308,13 +417,21 @@ function selectTtmlTranslationTracks(packet, translationLanguage = "English") {
   }
   const counts = new Map();
   for (const line of packet.lyrics) if (line.ttmlKey) counts.set(line.ttmlKey, (counts.get(line.ttmlKey) || 0) + 1);
-  const previous = new Map((ttml.appliedTranslations || []).map(line => [line.key, line]));
+  const attachedByIndex = new Map();
+  // Removed rows still count towards subtitle key ambiguity.
+  for (const attachment of attachments) {
+    const { index, key } = attachment;
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    if (!attachedByIndex.has(index)) attachedByIndex.set(index, []);
+    attachedByIndex.get(index).push(attachment);
+  }
+  const previous = new Map((ttml.appliedTranslations || []).map(line => [line.index ?? line.key, line]));
   const preserved = new Map((ttml.preservedTranslations || []).map(line => [line.index, line]));
   const appliedTranslations = [];
   const lyrics = packet.lyrics.map((line, index) => {
     const current = String(line.translatedText || "").trim();
     const currentBackground = String(line.backgroundTranslatedText || "").trim();
-    const prior = previous.get(line.ttmlKey);
+    const prior = previous.get(index) || previous.get(line.ttmlKey);
     if (!isAi) {
       const saved = preserved.get(index);
       const text = current && current !== prior?.text ? current : "";
@@ -327,10 +444,10 @@ function selectTtmlTranslationTracks(packet, translationLanguage = "English") {
     if (staleAi || currentBackground === prior?.backgroundText) delete next.backgroundTranslatedText;
     const text = counts.get(line.ttmlKey) === 1 && lookup.get(line.ttmlKey);
     const choice = preserved.get(index);
+    const applied = { key: line.ttmlKey };
     if (text && (!choice?.text || !choice?.backgroundText)) {
       const count = line.backgroundSyllables?.length && ttml.backgroundGroupCounts?.[index];
       const split = resolveTtmlTranslationLanes(line, text, count, choice?.backgroundText);
-      const applied = { key: line.ttmlKey };
       if (!choice?.text) {
         if (split.text) next.translatedText = split.text;
         else delete next.translatedText;
@@ -340,10 +457,28 @@ function selectTtmlTranslationTracks(packet, translationLanguage = "English") {
         next.backgroundTranslatedText = split.backgroundText;
         applied.backgroundText = split.backgroundText;
       }
-      if (Object.keys(applied).length > 1) appliedTranslations.push(applied);
     }
     if (choice?.text) next.translatedText = choice.text;
     if (choice?.backgroundText) next.backgroundTranslatedText = choice.backgroundText;
+    if (attachedByIndex.has(index)) {
+      const before = [];
+      const after = [];
+      for (const attachment of attachedByIndex.get(index)) {
+        const { key } = attachment;
+        const subtitle = counts.get(key) === 1 ? lookup.get(key) : "";
+        const background = attachment.backgroundText || getBackgroundOnlyTranslation(subtitle || "", attachment.count);
+        if (background) (attachment.before ? before : after).push(background);
+      }
+      if (before.length || after.length) {
+        // Gemini translates the combined vocal lane. Only source or preserved
+        // row text can be safely combined with a source attachment.
+        const ownBackground = choice?.backgroundText || applied.backgroundText;
+        next.backgroundTranslatedText = [...before, ownBackground, ...after].filter(Boolean).join(" ");
+        applied.index = index;
+        applied.backgroundText = next.backgroundTranslatedText;
+      }
+    }
+    if (Object.keys(applied).length > 1) appliedTranslations.push(applied);
     return markLiteralBackgroundParentheses(next);
   });
   if (!staleAi && packet.lyrics.translationMeta) lyrics.translationMeta = packet.lyrics.translationMeta;
@@ -352,7 +487,7 @@ function selectTtmlTranslationTracks(packet, translationLanguage = "English") {
   delete original.appliedTranslations;
   const metadata = { ...packet.metadata, ttml: { ...original,
     ...(selected ? { selectedTranslationTrack: selected.index } : {}),
-    ...(tracks.length ? { appliedTranslations } : {}),
+    ...(tracks.length || attachments.length ? { appliedTranslations } : {}),
     ...(preserved.size ? { preservedTranslations: [...preserved.values()] } : {}) } };
   if (staleAi) delete metadata.translation;
   return { ...packet, lyrics, metadata };
@@ -390,7 +525,8 @@ function mergeTtmlTranslationResult(base, lyrics, targetLanguage) {
     lyrics = lyrics.map(markLiteralBackgroundParentheses);
     if (translationMeta) lyrics.translationMeta = translationMeta;
   }
-  if ((ttml?.translationTracks?.length || ttml?.parentheticalBackgroundResolved) && lyrics.translationMeta) {
+  if ((ttml?.translationTracks?.length || ttml?.attachedBackgroundTranslations?.length ||
+      ttml?.parentheticalBackgroundResolved) && lyrics.translationMeta) {
     lyrics = Object.assign([...lyrics], { translationMeta: { ...lyrics.translationMeta, targetLanguage } });
   }
   const packet = { ...base, lyrics, metadata: { ...base.metadata,
@@ -399,5 +535,6 @@ function mergeTtmlTranslationResult(base, lyrics, targetLanguage) {
 }
 
 module.exports = { decodeText, extractTtmlTranslations, extractTimedBackgroundGroups, unwrapTtmlBackgroundText,
+  wholeParentheticalGroups, extractWholeParentheticalBackground, attachWholeBackgroundLines,
   resolveTtmlTranslationLanes, markLiteralBackgroundParentheses,
   selectTtmlTranslationTracks, mergeTtmlTranslationResult };

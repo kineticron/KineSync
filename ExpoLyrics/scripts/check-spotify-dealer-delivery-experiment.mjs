@@ -3,11 +3,12 @@ import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 // Actual detector emit -> detectorPacket -> playback-store path. Only platform
 // storage/AppState are stubbed; no browser/WebView path is bundled.
-const bundle = await build({ stdin: { resolveDir: process.cwd(), contents: `
+const bundle = await build({ stdin: { resolveDir: fileURLToPath(new URL('../', import.meta.url)), contents: `
 export { SpotifyDetector } from './lib/spotify-detector/client';
 export { DealerDeliveryBaseline } from './lib/spotify-detector/dealer-delivery-baseline';
 export { logDealerDeliveryDecision } from './lib/spotify-detector/dealer-delivery-experiment-log';
@@ -26,13 +27,37 @@ const epoch = 1_800_000_000_000;
 let wall = epoch, mono = 1000;
 const consoleLines = [];
 const module = { exports: {} };
+const timeouts = new Map();
+let timeoutId = 0;
+const timers = {
+  setTimeout(callback, delay) {
+    assert.ok(Number.isFinite(delay) && delay > 0);
+    const id = ++timeoutId;
+    timeouts.set(id, { callback, deadline: mono + delay });
+    return id;
+  },
+  clearTimeout(id) { timeouts.delete(id); },
+};
+function advanceTo(deadline) {
+  for (;;) {
+    const next = [...timeouts].sort(([, a], [, b]) => a.deadline - b.deadline)[0];
+    if (!next || next[1].deadline > deadline) break;
+    const [id, timer] = next;
+    wall += timer.deadline - mono;
+    mono = timer.deadline;
+    timeouts.delete(id);
+    timer.callback();
+  }
+  wall += deadline - mono;
+  mono = deadline;
+}
 runInNewContext(bundle.outputFiles[0].text, { module, exports: module.exports,
   require: createRequire(import.meta.url), __DEV__: true,
   process: { env: { NODE_ENV: 'development' } }, console: { log(...args) { consoleLines.push(args.join(' ')); }, warn() {}, error() {} },
   Date: class extends Date { static now() { return wall; } }, performance: { now: () => mono },
   fetch: () => { throw new Error('Toggle must not make Spotify requests'); },
-  setTimeout: () => { throw new Error('No timers expected'); }, setInterval: () => { throw new Error('No timers expected'); },
-  clearTimeout() {}, clearInterval() {}, AbortController, TextDecoder, TextEncoder, URL, Buffer,
+  ...timers, setInterval: () => { throw new Error('No timers expected'); },
+  clearInterval() {}, AbortController, TextDecoder, TextEncoder, URL, Buffer,
 });
 const api = module.exports;
 // Execute the same compiled source in release mode, including detector/model/packet/store.
@@ -370,6 +395,7 @@ const detector = new api.SpotifyDetector({ sample: s => {
   store.getState().ingestPacket(api.detectorPacket(s), 'mobile');
 }, ready() {}, status() {}, sessionNeeded() {}, authenticated() {} });
 detector.setEnabled(true);
+assert.equal(timeouts.size, 1, "capture schedules one deadline");
 
 function state(serverMs, playerMs, positionMs = 10000) {
   return { server_timestamp_ms: serverMs, active_device_id: 'synthetic-device', player_state: {
@@ -460,5 +486,84 @@ assert.equal(malformedDecision.reason, 'registration-server-before-player-timest
 assert.equal(malformedDecision.excessMs, undefined, 'invalid timestamp fallback remains uncorrected');
 
 detector.clear();
+assert.equal(timeouts.size, 0, "clearing the detector cancels capture deadlines");
 
-console.log('Spotify delivery checks passed: dev/release correction, safety fallbacks, duplicate suppression and bounded dev-only diagnostics.');
+// Exercise capture expiry without delivering Dealer samples or opening a real socket.
+{
+  const requested = [], finished = [], statuses = [], authenticated = [], samples = [], sockets = [];
+  const intervals = new Map();
+  const capture = new api.SpotifyDetector({
+    sample: sample => samples.push(sample), ready() {},
+    status: message => statuses.push(message),
+    sessionNeeded: id => requested.push(id),
+    sessionFinished: id => finished.push(id),
+    authenticated: token => authenticated.push(token),
+  }, {
+    ...timers, wall: () => wall, mono: () => mono, random: () => 0.5,
+    setInterval(callback, delay) {
+      const id = ++timeoutId;
+      intervals.set(id, { callback, delay });
+      return id;
+    },
+    clearInterval: id => intervals.delete(id),
+    fetch: () => assert.fail('Capture recovery must stop at the socket boundary'),
+    socket: url => {
+      const socket = { readyState: 0, close() { this.readyState = 3; } };
+      sockets.push({ url, socket });
+      return socket;
+    },
+  });
+  const onlyTimer = delay => {
+    assert.equal(timeouts.size, 1);
+    const [timer] = timeouts.values();
+    assert.equal(timer.deadline - mono, delay);
+    return timer;
+  };
+  capture.setEnabled(true);
+  assert.equal(requested.length, 1);
+  const [first] = requested;
+  const firstDeadline = onlyTimer(20_000);
+  advanceTo(firstDeadline.deadline - 1);
+  assert.deepEqual(finished, []);
+  advanceTo(firstDeadline.deadline);
+  assert.deepEqual(finished, [first], 'deadline retires the expired capture');
+  assert.equal(capture.health.lastError.category, 'timeout');
+  assert.equal(requested.length, 2, 'first expiry requests a replacement capture');
+  assert.deepEqual(statuses, ['Refreshing Spotify session…', 'Refreshing Spotify session…']);
+  const second = requested[1];
+  assert.notEqual(second, first);
+  const secondDeadline = onlyTimer(20_000);
+  const snapshot = () => ({
+    requested: [...requested], finished: [...finished], statuses: [...statuses],
+    authenticated: [...authenticated], samples: [...samples], timers: [...timeouts], intervals: [...intervals], sockets: sockets.length,
+  });
+  const replacing = snapshot();
+  firstDeadline.callback();
+  assert.deepEqual(snapshot(), replacing, 'a stale deadline cannot affect the replacement capture');
+  advanceTo(secondDeadline.deadline);
+  assert.deepEqual(finished, [first, second]);
+  assert.equal(capture.health.phase, 'retryWait');
+  assert.equal(requested.length, 2, 'backoff defers the next capture');
+  advanceTo(onlyTimer(2000).deadline);
+  assert.equal(requested.length, 3);
+  const third = requested[2];
+  const thirdDeadline = onlyTimer(20_000);
+  capture.completeHttpSession(third, {
+    token: 'recovered-fixture-bearer', expiresAt: wall + 3_600_000,
+    spclient: 'https://edge-spclient.spotify.com', dealer: 'wss://edge-dealer.spotify.com',
+  });
+  assert.deepEqual(finished, [first, second, third]);
+  assert.deepEqual(authenticated, ['recovered-fixture-bearer']);
+  assert.equal(sockets.length, 1, 'successful retry opens a Dealer connection');
+  assert.equal(new URL(sockets[0].url).hostname, 'edge-dealer.spotify.com');
+  assert.equal(intervals.size, 1);
+  capture.clear();
+  assert.equal(sockets[0].socket.readyState, 3);
+  assert.equal(timeouts.size, 0);
+  assert.equal(intervals.size, 0);
+  const cleared = snapshot();
+  thirdDeadline.callback();
+  assert.deepEqual(snapshot(), cleared, 'a stale deadline after clear has no observable effects');
+}
+
+console.log('Spotify delivery checks passed: dev/release correction, safety fallbacks, duplicate suppression, bounded dev-only diagnostics, and capture deadline recovery.');

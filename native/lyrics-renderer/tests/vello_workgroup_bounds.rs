@@ -1,5 +1,5 @@
 // Inspect the generated shaders from the dependency Cargo actually resolved.
-// Source-only checks would miss an unused local patch or stale generated WGSL.
+// This checks generated WGSL text. Workgroup execution and GPU bounds behavior require a GPU test.
 #[test]
 fn generated_vello_prefix_reads_are_conditional() {
     let shaders = &vello_shaders::SHADERS;

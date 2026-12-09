@@ -1,0 +1,402 @@
+[
+  {
+    "trackId": "fixture",
+    "lyrics": [
+      {
+        "lineStartTime": 1000,
+        "lineEndTime": 9000,
+        "ttmlKey": "a",
+        "syllables": [
+          {
+            "text": "क्‍ष",
+            "startTime": 1000,
+            "endTime": 4000,
+            "graphemes": [
+              "क्‍ष"
+            ]
+          }
+        ],
+        "backgroundSyllables": [
+          {
+            "text": "bg",
+            "startTime": 2000,
+            "endTime": 5000
+          }
+        ],
+        "spicyBackgrounds": [
+          {
+            "lineStartTime": 2000,
+            "lineEndTime": 8000,
+            "syllables": [
+              {
+                "text": "duet",
+                "startTime": 2000,
+                "endTime": 8000
+              }
+            ]
+          }
+        ],
+        "translatedText": "English text"
+      }
+    ],
+    "source": "lrc-red-karaoke|desktop",
+    "metadata": {
+      "spicyApi": {
+        "fetchedAt": 1,
+        "expiresAt": 1800000100000
+      },
+      "ttml": {
+        "content": "<tt/>",
+        "translationTracks": [
+          {
+            "language": "en",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "English text"
+              }
+            ]
+          },
+          {
+            "language": "es",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "Texto español"
+              }
+            ]
+          }
+        ],
+        "selectedTranslationTrack": 0,
+        "appliedTranslations": [
+          {
+            "key": "a",
+            "text": "English text"
+          }
+        ]
+      },
+      "credits": {
+        "songwriters": [
+          "Writer"
+        ]
+      },
+      "translation": {
+        "provider": "source",
+        "targetLanguage": "English"
+      },
+      "attribution": {
+        "provider": "lrc.red",
+        "maker": {
+          "username": "maker"
+        }
+      }
+    },
+    "statusMessage": "fixture"
+  },
+  {
+    "trackId": "fixture",
+    "lyrics": [
+      {
+        "lineStartTime": 1000,
+        "lineEndTime": 9000,
+        "ttmlKey": "a",
+        "syllables": [
+          {
+            "text": "क्‍ष",
+            "startTime": 1000,
+            "endTime": 4000,
+            "graphemes": [
+              "क्‍ष"
+            ]
+          }
+        ],
+        "backgroundSyllables": [
+          {
+            "text": "bg",
+            "startTime": 2000,
+            "endTime": 5000
+          }
+        ],
+        "spicyBackgrounds": [
+          {
+            "lineStartTime": 2000,
+            "lineEndTime": 8000,
+            "syllables": [
+              {
+                "text": "duet",
+                "startTime": 2000,
+                "endTime": 8000
+              }
+            ]
+          }
+        ],
+        "translatedText": "Texto español"
+      }
+    ],
+    "source": "lrc-red-karaoke|desktop",
+    "metadata": {
+      "spicyApi": {
+        "fetchedAt": 1,
+        "expiresAt": 1800000100000
+      },
+      "ttml": {
+        "content": "<tt/>",
+        "translationTracks": [
+          {
+            "language": "en",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "English text"
+              }
+            ]
+          },
+          {
+            "language": "es",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "Texto español"
+              }
+            ]
+          }
+        ],
+        "selectedTranslationTrack": 1,
+        "appliedTranslations": [
+          {
+            "key": "a",
+            "text": "Texto español"
+          }
+        ]
+      },
+      "credits": {
+        "songwriters": [
+          "Writer"
+        ]
+      },
+      "translation": {
+        "provider": "source",
+        "targetLanguage": "English"
+      },
+      "attribution": {
+        "provider": "lrc.red",
+        "maker": {
+          "username": "maker"
+        }
+      }
+    },
+    "statusMessage": "fixture"
+  },
+  {
+    "track": {
+      "trackId": "fixture",
+      "title": "Example",
+      "artist": "Artist",
+      "durationMs": 9000
+    },
+    "lyrics": [
+      {
+        "lineStartTime": 1000,
+        "lineEndTime": 9000,
+        "ttmlKey": "a",
+        "syllables": [
+          {
+            "text": "क्‍ष",
+            "startTime": 1000,
+            "endTime": 4000,
+            "graphemes": [
+              "क्‍ष"
+            ]
+          }
+        ],
+        "backgroundSyllables": [
+          {
+            "text": "bg",
+            "startTime": 2000,
+            "endTime": 5000
+          }
+        ],
+        "spicyBackgrounds": [
+          {
+            "lineStartTime": 2000,
+            "lineEndTime": 8000,
+            "syllables": [
+              {
+                "text": "duet",
+                "startTime": 2000,
+                "endTime": 8000
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "sourceLabel": "lrc-red-karaoke",
+    "includeTranslations": true,
+    "originalSource": "lrc-red-karaoke",
+    "metadata": {
+      "matchedTrack": {
+        "title": "Example",
+        "isrc": "fixture"
+      },
+      "vault": {
+        "vaultId": "fixture"
+      },
+      "spicyVariantTitles": [
+        "Example",
+        "Alternate"
+      ],
+      "credits": {
+        "songwriters": [
+          "Writer"
+        ]
+      },
+      "spicyApi": {
+        "fetchedAt": 1,
+        "expiresAt": 1800000100000
+      },
+      "attribution": {
+        "provider": "lrc.red",
+        "maker": {
+          "username": "maker"
+        }
+      },
+      "translation": {
+        "provider": "source"
+      },
+      "ttml": {
+        "content": "<tt/>",
+        "translationTracks": [
+          {
+            "language": "en",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "English text"
+              }
+            ]
+          },
+          {
+            "language": "es",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "Texto español"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "track": {
+      "trackId": "fixture",
+      "title": "Example",
+      "artist": "Artist",
+      "durationMs": 9000
+    },
+    "lyrics": [
+      {
+        "lineStartTime": 1000,
+        "lineEndTime": 9000,
+        "ttmlKey": "a",
+        "syllables": [
+          {
+            "text": "क्‍ष",
+            "startTime": 1000,
+            "endTime": 4000,
+            "graphemes": [
+              "क्‍ष"
+            ]
+          }
+        ],
+        "backgroundSyllables": [
+          {
+            "text": "bg",
+            "startTime": 2000,
+            "endTime": 5000
+          }
+        ],
+        "spicyBackgrounds": [
+          {
+            "lineStartTime": 2000,
+            "lineEndTime": 8000,
+            "syllables": [
+              {
+                "text": "duet",
+                "startTime": 2000,
+                "endTime": 8000
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "sourceLabel": "lrc-red-karaoke",
+    "includeTranslations": false,
+    "originalSource": "lrc-red-karaoke",
+    "metadata": {
+      "matchedTrack": {
+        "title": "Example",
+        "isrc": "fixture"
+      },
+      "vault": {
+        "vaultId": "fixture"
+      },
+      "spicyVariantTitles": [
+        "Example",
+        "Alternate"
+      ],
+      "credits": {
+        "songwriters": [
+          "Writer"
+        ]
+      },
+      "spicyApi": {
+        "fetchedAt": 1,
+        "expiresAt": 1800000100000
+      },
+      "attribution": {
+        "provider": "lrc.red",
+        "maker": {
+          "username": "maker"
+        }
+      },
+      "translation": {
+        "provider": "source"
+      },
+      "ttml": {
+        "content": "<tt/>",
+        "translationTracks": [
+          {
+            "language": "en",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "English text"
+              }
+            ]
+          },
+          {
+            "language": "es",
+            "type": "subtitle",
+            "lines": [
+              {
+                "key": "a",
+                "text": "Texto español"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+]

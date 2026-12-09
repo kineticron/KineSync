@@ -8,7 +8,11 @@ import {
   registerPlaybackCommandTransport, schedulePlaybackCommandRefresh, submitPlaybackCommand,
 } from '@/lib/optimistic-playback';
 import type { PlaybackCommand } from '@/lib/playback-command-queue';
-import { fetchSpotifyBearer, resolveSpotifyRoutes, saveSpotifyBearer, SpotifySessionRateLimit } from '@/lib/spotify-detector/session';
+import {
+  fetchSpotifyBearer, resolveSpotifyRoutes, saveSpotifyBearer, spotifyRouteIdentity,
+  SpotifyRouteTransportError, SpotifySessionRateLimit, type SpotifyRoutes,
+} from '@/lib/spotify-detector/session';
+import type { SpotifyHealth } from '@/lib/spotify-detector/health';
 import { logDevelopmentLifecycle, logDevelopmentTiming } from '@/lib/spotify-detector/development-timing-log';
 import { detectorPacket } from '@/lib/spotify-detector/packet';
 import { clearTimingCapture, startTimingCapture, timingSnapshot } from '@/lib/spotify-detector/timing-diagnostics';
@@ -27,6 +31,22 @@ function hasUsableTitle(title: string) {
   return !!trimmed && !/^unknown track$/i.test(trimmed);
 }
 
+const ROUTE_FALLBACK_MAX_AGE_MS = 5 * 60_000;
+type SessionRequest = {
+  id: number; controller: AbortController; stage: 'bearer' | 'routes' | 'observer'; settled: boolean;
+};
+type ObservedRoutes = {
+  endpoints: SpotifyRoutes; identity: string; loginVersion: number; verifiedAt: number; used: boolean;
+};
+
+function logSession(event: 'acquire' | 'retry' | 'cancel' | 'fail' | 'handoff', activity: SpotifyHealth['appActivity'],
+  request: SessionRequest | null, outcome?: string) {
+  if (__DEV__) console.debug('[Spotify session]', {
+    event, captureId: request?.id ?? null, nativeActivity: AppState.currentState, detectorActivity: activity,
+    pendingStage: request?.stage ?? null, outcome,
+  });
+}
+
 /** Dealer owns detection. Controls and metadata use the native HTTP session. */
 export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(function SpotifyNativeDetector(_props, ref) {
   const mobile = usePlaybackStore(s => s.playbackMode === 'mobile' && s.connectionStatus !== 'connected');
@@ -35,7 +55,12 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
   const handledLogin = useRef(loginVersion);
   const hydrated = useSpotifySessionStore(s => s.hydrated);
   const mounted = useRef(false);
-  const sessionRequest = useRef<{ id: number; controller: AbortController } | null>(null);
+  const sessionRequest = useRef<SessionRequest | null>(null);
+  const observedRoutes = useRef<ObservedRoutes | null>(null);
+  const offeredRoutes = useRef<{ endpoints: SpotifyRoutes; loginVersion: number } | null>(null);
+  const awaitingObservation = useRef<{
+    endpoints: SpotifyRoutes; loginVersion: number; identity: string; generation: number;
+  } | null>(null);
   const bearerRejected = useRef(false);
   const lastSample = useRef<Sample | null>(null);
   const lyricsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -44,12 +69,17 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
   const enrichmentRun = useRef(0);
   const metadataPending = useRef('');
   const metadataAttempts = useRef(new Map<string, number>());
-  const callbacks = useRef({ sample: (_s: Sample) => {}, status: (_s: string) => {}, sessionNeeded: (_id: number) => {}, sessionFinished: (_id: number) => {} });
+  const callbacks = useRef({ sample: (_s: Sample) => {}, status: (_s: string) => {},
+    sessionNeeded: (_id: number, _bypassCachedBearer = false) => {}, sessionFinished: (_id: number) => {} });
   const detectorRef = useRef<SpotifyDetector | null>(null);
   if (!detectorRef.current) detectorRef.current = new SpotifyDetector({
     httpSession: true,
     health: health => {
       useSpotifyConnectionStore.setState({ health });
+      if (health.session === 'signInRequired' || health.session === 'denied') {
+        observedRoutes.current = null;
+        awaitingObservation.current = null;
+      }
       if (health.phase === 'signInRequired' && health.reason === 'sessionChallenge' && !useSpotifySessionStore.getState().loggedOut) {
         useSpotifySessionStore.getState().setSignedIn(false);
         void saveSpotifyBearer(null).catch(() => {});
@@ -57,12 +87,33 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       schedulePlaybackCommandRefresh();
     },
     sample: s => callbacks.current.sample(s), status: s => callbacks.current.status(s),
-    sessionNeeded: id => callbacks.current.sessionNeeded(id), sessionFinished: id => callbacks.current.sessionFinished(id), authenticated: () => {},
+    sessionNeeded: (id, bypassCachedBearer) => callbacks.current.sessionNeeded(id, bypassCachedBearer),
+    sessionFinished: id => callbacks.current.sessionFinished(id),
+    authenticated: token => {
+      const offered = offeredRoutes.current;
+      const current = detectorRef.current;
+      awaitingObservation.current = offered && current ? {
+        // The installed session opens its Dealer socket in the next generation.
+        ...offered, identity: spotifyRouteIdentity(token), generation: current.health.generation + 1,
+      } : null;
+    },
     bearerRejected: () => {
       bearerRejected.current = true;
+      observedRoutes.current = null;
+      awaitingObservation.current = null;
       void saveSpotifyBearer(null).catch(() => {});
     },
-    ready: () => {},
+    ready: () => {
+      const candidate = awaitingObservation.current;
+      if (!candidate) return;
+      awaitingObservation.current = null;
+      const current = detectorRef.current?.health;
+      const auth = useSpotifySessionStore.getState();
+      if (mounted.current && current?.observerConfirmed && current.generation === candidate.generation &&
+          !auth.loggedOut && auth.loginVersion === candidate.loginVersion) {
+        observedRoutes.current = { ...candidate, verifiedAt: Date.now(), used: false };
+      }
+    },
   });
   const detector = detectorRef.current;
   const canIngest = useCallback(() => AppState.currentState !== 'background' && mounted.current && !usePlayerTourStore.getState().active && !usePlayerTourStore.getState().pending && !useSpotifySessionStore.getState().loggedOut &&
@@ -153,37 +204,85 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
     status: s => {
       if (mounted.current && __DEV__) console.debug('[Spotify detector]', s);
     },
-    sessionNeeded: id => {
-      if (!mounted.current || useSpotifySessionStore.getState().loggedOut) return;
+    sessionNeeded: (id, bypassCachedBearer) => {
+      const auth = useSpotifySessionStore.getState();
+      if (!mounted.current || auth.loggedOut) return;
       sessionRequest.current?.controller.abort();
       const controller = new AbortController();
-      sessionRequest.current = { id, controller };
+      const request: SessionRequest = { id, controller, stage: 'bearer', settled: false };
+      sessionRequest.current = request;
       const { signal } = controller;
-      const ownsRequest = () => !signal.aborted && sessionRequest.current?.id === id &&
-        !useSpotifySessionStore.getState().loggedOut;
+      const ownsRequest = () => !request.settled && !signal.aborted && sessionRequest.current === request &&
+        mounted.current && !useSpotifySessionStore.getState().loggedOut &&
+        useSpotifySessionStore.getState().loginVersion === auth.loginVersion;
+      const failRequest = (error: unknown, outcome = 'request-failed') => {
+        if (!ownsRequest()) return;
+        request.settled = true;
+        const rateLimit = error instanceof SpotifySessionRateLimit;
+        logSession('fail', detector.health.appActivity, request, rateLimit ? 'rate-limit' : outcome);
+        detector.failHttpSession(id, rateLimit ? error.response : undefined);
+      };
+      logSession('acquire', detector.health.appActivity, request);
       void (async () => {
+        let routeFailure: string | undefined;
         try {
           const routes = resolveSpotifyRoutes(signal);
-          // The token verdict can finish the acquisition before route discovery.
-          void routes.catch(() => {});
-          const bearer = await fetchSpotifyBearer(signal, bearerRejected.current);
+          // Apply an owned cooldown even while bearer acquisition is pending.
+          // Other route failures still wait for the bearer verdict below.
+          void routes.catch(error => {
+            if (error instanceof SpotifySessionRateLimit) failRequest(error);
+          });
+          const bearer = await fetchSpotifyBearer(signal, bearerRejected.current || bypassCachedBearer === true);
           if (!ownsRequest()) return;
           if (!bearer) {
+            request.settled = true;
+            logSession('fail', detector.health.appActivity, request, 'sign-in');
             detector.completeHttpSession(id, null);
             return;
           }
           bearerRejected.current = false;
           useSpotifySessionStore.getState().setSignedIn(true);
           if (!bearer.fromCache) void saveSpotifyBearer(bearer).catch(() => {});
-          const endpoints = await routes;
-          if (ownsRequest()) detector.completeHttpSession(id, { ...bearer, ...endpoints });
+          request.stage = 'routes';
+          let endpoints: SpotifyRoutes;
+          let freshRoutes = true;
+          try {
+            endpoints = await routes;
+          } catch (error) {
+            if (!ownsRequest()) return;
+            if (!(error instanceof SpotifyRouteTransportError)) throw error;
+            routeFailure = `${error.stage}-${error.reason}`;
+            const previous = observedRoutes.current;
+            const health = detector.health;
+            if (!previous || previous.used || !canIngest() || AppState.currentState !== 'active' ||
+                health.appActivity !== 'active' || health.reachability === 'offline') throw error;
+            const age = Date.now() - previous.verifiedAt;
+            if (age < 0 || age >= ROUTE_FALLBACK_MAX_AGE_MS || previous.loginVersion !== auth.loginVersion ||
+                previous.identity !== spotifyRouteIdentity(bearer.token)) {
+              observedRoutes.current = null;
+              throw error;
+            }
+            previous.used = true;
+            endpoints = previous.endpoints;
+            freshRoutes = false;
+          }
+          if (!ownsRequest()) return;
+          request.stage = 'observer';
+          request.settled = true;
+          logSession('handoff', detector.health.appActivity, request, freshRoutes ? 'discovered' : 'route-fallback');
+          // Only the synchronous authenticated callback can associate this
+          // discovery with the installed generation. Ready confirms observation.
+          offeredRoutes.current = freshRoutes ? { endpoints, loginVersion: auth.loginVersion } : null;
+          try { detector.completeHttpSession(id, { ...bearer, ...endpoints }); }
+          finally { offeredRoutes.current = null; }
         } catch (error) {
-          if (ownsRequest()) detector.failHttpSession(id, error instanceof SpotifySessionRateLimit ? error.response : undefined);
+          failRequest(error, routeFailure);
         }
       })();
     },
     sessionFinished: id => {
       if (sessionRequest.current?.id !== id) return;
+      if (!sessionRequest.current.settled) logSession('cancel', detector.health.appActivity, sessionRequest.current);
       sessionRequest.current.controller.abort();
       sessionRequest.current = null;
     },
@@ -208,10 +307,33 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
     if (canIngest()) submitPlaybackCommand(command);
   }, [canIngest, openBrowser]);
   const resyncPlayback = useCallback(() => { metadataAttempts.current.clear(); detector.refresh(); }, [detector]);
-  const reload = useCallback(() => {
-    metadataAttempts.current.clear();
-    detector.refresh(true);
+  const updateObservationPolicy = useCallback((activity = AppState.currentState) => {
+    const auth = useSpotifySessionStore.getState();
+    const playback = usePlaybackStore.getState();
+    const mobile = playback.playbackMode === 'mobile' && playback.connectionStatus !== 'connected';
+    const enabled = auth.hydrated && mobile && !auth.loggedOut && activity !== 'background';
+    logDevelopmentLifecycle('observation-policy', { next: activity, enabled, mobile, loggedOut: auth.loggedOut });
+    detector.setEnabled(enabled);
   }, [detector]);
+  const reload = useCallback(() => {
+    const health = detector.health;
+    logSession('retry', health.appActivity, sessionRequest.current);
+    if (!canIngest() || !useSpotifySessionStore.getState().hydrated) return;
+    if (AppState.currentState !== 'active') {
+      if (health.appActivity === 'inactive' && health.phase === 'renewingSession' && !sessionRequest.current) {
+        useSpotifyConnectionStore.setState({ health: { ...health, phase: 'suspended', reason: 'suspended', session: 'unknown' } });
+      }
+      return;
+    }
+    metadataAttempts.current.clear();
+    if (health.appActivity === 'inactive' || health.appActivity === 'background') {
+      // Enable while acquisition is still gated by activity, then resume once.
+      updateObservationPolicy('active');
+      detector.setActivity('active');
+      return;
+    }
+    detector.refresh(true);
+  }, [canIngest, detector, updateObservationPolicy]);
   useImperativeHandle(ref, () => ({ openBrowser, reload,
     togglePlayPause: () => sendCommand('toggle'), resyncPlayback,
     skipPrevious: () => sendCommand({ type: 'previous' }), skipNext: () => sendCommand({ type: 'next' }),
@@ -241,6 +363,7 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       resolveTrackMetadata: id => canIngest() ? detector.metadata(`spotify:track:${id}`) : undefined,
       open: openBrowser, reload, logout: () => {
       sessionRequest.current?.controller.abort();
+      observedRoutes.current = null; awaitingObservation.current = null;
       detector.clear(); enrichmentRun.current++; enriched.current.clear(); lastSample.current = null;
       metadataAttempts.current.clear(); metadataPending.current = '';
     } });
@@ -255,16 +378,15 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
     if (handledLogin.current !== loginVersion) {
       handledLogin.current = loginVersion;
       bearerRejected.current = false;
+      observedRoutes.current = null; awaitingObservation.current = null;
       detector.restartAfterLogin();
     }
-    if (loggedOut) { enrichmentRun.current++; metadataAttempts.current.clear(); metadataPending.current = ''; lastSample.current = null; enriched.current.clear(); }
-    const update = (activity = AppState.currentState) => {
-      const enabled = hydrated && mobile && !loggedOut && activity !== 'background';
-      logDevelopmentLifecycle('observation-policy', { next: activity, enabled, mobile, loggedOut });
-      detector.setEnabled(enabled);
-    };
+    if (loggedOut) {
+      observedRoutes.current = null; awaitingObservation.current = null;
+      enrichmentRun.current++; metadataAttempts.current.clear(); metadataPending.current = ''; lastSample.current = null; enriched.current.clear();
+    }
     detector.setActivity(AppState.currentState === 'active' ? 'active' : AppState.currentState === 'background' ? 'background' : 'inactive');
-    update();
+    updateObservationPolicy();
     const unsubscribeNetwork = subscribeSpotifyReachability((hint, path) => detector.setReachability(hint, path));
     let previous = AppState.currentState;
     const sub = AppState.addEventListener('change', next => {
@@ -272,10 +394,10 @@ export const SpotifyNativeDetector = forwardRef<SpotifyBrowserFallbackHandle>(fu
       previous = next;
       detector.setActivity(next === 'active' ? 'active' : next === 'background' ? 'background' : 'inactive');
       if (next === 'background') detector.setEnabled(false);
-      else if (next === 'active') update(next);
+      else if (next === 'active') updateObservationPolicy(next);
     });
     return () => { sub.remove(); unsubscribeNetwork(); detector.setEnabled(false); };
-  }, [detector, hydrated, loginVersion, mobile, loggedOut]);
+  }, [detector, hydrated, loginVersion, mobile, loggedOut, updateObservationPolicy]);
 
   return null;
 });

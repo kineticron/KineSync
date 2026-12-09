@@ -10003,12 +10003,16 @@ async function fetchFromLrcRed(track, { spotifyAccessToken = "" } = {}) {
         if (!/^\s*(?:<\?xml\b[^?]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<(?:(?:\w+):)?tt\b/i.test(content) || !/<(?:p|span)\b[^>]*\bbegin\s*=/i.test(content)) return null;
         const timings = [...content.matchAll(/\b(?:begin|end)\s*=\s*["']([^"']+)["']/gi)];
         if (!timings.some(match => parseTtmlTimeExpression(match[1]) > 0)) return null;
-        const parsed = trace ? arrivalSpan(trace, 0, 'parser', () => parseTtmlToLyrics(content)) : parseTtmlToLyrics(content);
+        const parseCandidateTtml = () => {
+          const parsed = parseTtmlToLyrics(content);
+          // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
+          if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
+            Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
+          }
+          return parsed;
+        };
+        const parsed = trace ? arrivalSpan(trace, 0, 'parser', parseCandidateTtml) : parseCandidateTtml();
         if (trace && parsed.lyrics) linkArrival(parsed.lyrics, trace);
-        // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
-        if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
-          Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
-        }
         if (!parsed.lyrics?.some(line => Number(line.lineEndTime) > Number(line.lineStartTime))) return null;
         const ttmlTrack = extractTtmlMetadata(content);
         const textIdentityMatch = recordingIdentityMatches(matchTrack, {
@@ -13760,11 +13764,30 @@ function mergeCensorshipSyllablesInLyrics(lyrics) {
 
 function extractParenthesisToBackground(lyrics) {
   if (!Array.isArray(lyrics)) return lyrics;
+  const { attachWholeBackgroundLines, extractWholeParentheticalBackground,
+    markLiteralBackgroundParentheses, resolveTtmlTranslationLanes } = require("../../DesktopBridge/src/lyricsTtmlTranslations");
   const processedLyrics = [];
-  let previousLine = null;
+  const wholeLines = new Set();
 
-  for (let i = 0; i < lyrics.length; i++) {
-    const line = lyrics[i];
+  for (const line of lyrics) {
+    const wholeBackground = !line.backgroundSyllables?.length && !line.spicyBackgrounds?.length
+      ? extractWholeParentheticalBackground(line.syllables || [], appendBackgroundGroupSeparator) : null;
+    if (wholeBackground) {
+      line.syllables = [];
+      line.backgroundSyllables = wholeBackground.syllables;
+      const { backgroundText: translation } = resolveTtmlTranslationLanes(
+        line, String(line.translatedText || ""), wholeBackground.count,
+      );
+      if (translation) {
+        line.backgroundTranslatedText = [line.backgroundTranslatedText, translation].filter(Boolean).join(" ");
+      }
+      delete line.translatedText;
+      const marked = markLiteralBackgroundParentheses(line);
+      wholeLines.add(marked);
+      processedLyrics.push(marked);
+      continue;
+    }
+    mergeCensorshipSyllablesInLyrics([line]);
     const newSyllables = [];
     const bgSyllables = [];
     let inParen = false;
@@ -13851,31 +13874,25 @@ function extractParenthesisToBackground(lyrics) {
       (syl) => String(syl.text || "").trim().length > 0,
     );
 
-    if (cleanedLead.length === 0 && bgSyllables.length > 0) {
-      if (previousLine) {
-        mergeBackgroundSyllablesIntoLine(previousLine, bgSyllables);
-        previousLine.lineEndTime = Math.max(
-          previousLine.lineEndTime || 0,
-          line.lineEndTime || 0,
-        );
-      } else {
-        line.syllables = [];
-        line.backgroundSyllables = bgSyllables;
-        processedLyrics.push(line);
-        previousLine = line;
-      }
-    } else {
-      line.syllables = cleanedLead;
-      if (bgSyllables.length > 0) {
-        mergeBackgroundSyllablesIntoLine(line, bgSyllables);
-      }
-      processedLyrics.push(line);
-      previousLine = line;
-    }
+    line.syllables = cleanedLead;
+    mergeBackgroundSyllablesIntoLine(line, bgSyllables);
+    if (line.syllables.length || line.backgroundSyllables?.length) processedLyrics.push(line);
   }
-  return processedLyrics.filter(
-    (line) => line?.syllables?.length || line?.backgroundSyllables?.length,
-  );
+  const attached = attachWholeBackgroundLines(processedLyrics, wholeLines);
+  const translations = new Map();
+  for (const { index, before, line } of attached.attachments) {
+    if (!line.backgroundTranslatedText) continue;
+    if (!translations.has(index)) translations.set(index, { before: [], after: [] });
+    translations.get(index)[before ? "before" : "after"].push(line.backgroundTranslatedText);
+  }
+  for (const [index, { before, after }] of translations) {
+    const target = attached.lyrics[index];
+    target.backgroundTranslatedText = [...before, target.backgroundTranslatedText, ...after].filter(Boolean).join(" ");
+  }
+  for (const { index } of attached.attachments) {
+    attached.lyrics[index] = markLiteralBackgroundParentheses(attached.lyrics[index]);
+  }
+  return attached.lyrics;
 }
 
 async function finalizeFetchedLyricsResult(result) {
@@ -13890,9 +13907,10 @@ async function finalizeFetchedLyricsResult(result) {
 
   if (result.lyrics?.length) {
     const source = String(result.source || "").toLowerCase();
-    mergeCensorshipSyllablesInLyrics(result.lyrics);
     if (!isSpicyKaraokeSource(result.source) && !source.includes("local-vault")) {
       result.lyrics = extractParenthesisToBackground(result.lyrics);
+    } else {
+      mergeCensorshipSyllablesInLyrics(result.lyrics);
     }
   }
   return result;

@@ -1,3 +1,4 @@
+// Parsed Robo action contract with source-level accessibility wiring. Actual Android accessibility and action playback require Firebase Test Lab.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');

@@ -6,7 +6,10 @@ RUN --mount=type=secret,id=build_ca \
     if [ -f /run/secrets/build_ca ]; then \
       export NODE_EXTRA_CA_CERTS=/run/secrets/build_ca; \
     fi && \
-    npm ci && npm cache clean --force
+    npm ci && \
+    ./node_modules/.bin/install-electron && \
+    test -x node_modules/electron/dist/electron && \
+    npm cache clean --force
 
 FROM ubuntu:24.04@sha256:1e0a86e57d247923571b75e0aaf48a1449cf8c543d51fb3e07a4a7d7bfa79316
 
@@ -14,7 +17,7 @@ ARG TARGETARCH
 ARG VCS_REF=unknown
 ARG SPOTIFY_VERSION=1.2.95.453.g0eeebbed
 ARG XPRA_VERSION=6.5.3-r0-1
-ARG SPICETIFY_VERSION=2.44.0
+ARG SPICETIFY_VERSION=2.46.7
 ARG ADBLOCKIFY_COMMIT=64cb2b8c235b13cf943e4c265c19199f69e5d170
 ARG SPICETIFY_MARKETPLACE_VERSION=1.0.9
 ARG SPICETIFY_MARKETPLACE_COMMIT=332cdeb2c82285be333fc6b203955fd38a912886
@@ -34,10 +37,10 @@ LABEL org.opencontainers.image.title="KineSync Desktop Bridge" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 
 ADD --checksum=sha256:256e2eb1ec96fbc0c51afab247298e4e6eabfabbafafd4617584f44cca2fb31f \
-    https://repository.spotify.com/pool/non-free/s/spotify-client/spotify-client_${SPOTIFY_VERSION}_amd64.deb \
+    https://repo.linuxliteos.com/linuxlite/pool/main/s/spotify-client/spotify-client_${SPOTIFY_VERSION}_amd64.deb \
     /tmp/spotify-client.deb
 
-ADD --checksum=sha256:115045610a609a2084af389e65aa4f60351a4b8ef1497ce98bdbdf379544ef9b \
+ADD --checksum=sha256:be73b8c82c445f0d5425ef6044d5d46330fb7a3413d81031225c71bba55bb3e2 \
     https://github.com/spicetify/cli/releases/download/v${SPICETIFY_VERSION}/spicetify-${SPICETIFY_VERSION}-linux-amd64.tar.gz \
     /tmp/spicetify.tar.gz
 
@@ -72,15 +75,16 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
     export DEBIAN_FRONTEND=noninteractive && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-      ca-certificates dbus-x11 findutils fonts-liberation libasound2t64 \
+      ca-certificates dbus-x11 findutils fonts-liberation libasound2-plugins libasound2t64 \
       libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 libgbm1 \
       libgtk-3-0t64 libnotify4 libnss3 libnss3-tools libxkbcommon0 libxss1 \
-      libxtst6 playerctl procps tini unzip xauth xdg-utils xdotool \
+      libxtst6 playerctl procps pulseaudio pulseaudio-utils tini unzip xauth xdg-utils xdotool \
       "xpra=${XPRA_VERSION}" "xpra-common=${XPRA_VERSION}" \
       "xpra-client=${XPRA_VERSION}" "xpra-client-gtk3=${XPRA_VERSION}" \
       "xpra-server=${XPRA_VERSION}" "xpra-codecs=${XPRA_VERSION}" \
       "xpra-x11=${XPRA_VERSION}" \
       /tmp/spotify-client.deb && \
+    printf '%s\n' 'pcm.!default { type pulse }' 'ctl.!default { type pulse }' > /etc/asound.conf && \
     groupadd --gid 568 abc && \
     useradd --uid 568 --gid 568 --create-home --home-dir /config --shell /bin/bash abc && \
     mkdir -p /opt/spicetify \
@@ -90,7 +94,13 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
     tar -xzf /tmp/spicetify.tar.gz -C /opt/spicetify && \
     chmod 0755 /opt/spicetify/spicetify && \
     ln -s /opt/spicetify/spicetify /usr/local/bin/spicetify && \
-    cp /opt/kinesync-assets/adblock.js /opt/kinesync-spicetify-home/.config/spicetify/Extensions/adblock.js && \
+    adblock_source=/opt/kinesync-assets/adblock.js && \
+    adblock_extension=/opt/kinesync-spicetify-home/.config/spicetify/Extensions/adblock.js && \
+    test "$(grep -Fo 'await e.disable(),await t?.disableLeaderboard()' "$adblock_source" | wc -l)" -eq 1 && \
+    sed 's/await e\.disable(),await t?\.disableLeaderboard()/await e?.disable(),await t?.disableLeaderboard()/' \
+      "$adblock_source" > "$adblock_extension" && \
+    printf '%s  %s\n' 33d07a957e14cac6cc1cb0d032cf0e38b195875eac64d259daa9309ff0649261 "$adblock_extension" \
+      | sha256sum -c - && \
     unzip -q /tmp/spicetify-marketplace.zip -d /tmp/spicetify-marketplace && \
     mv /tmp/spicetify-marketplace/marketplace-dist \
       /opt/kinesync-spicetify-home/.config/spicetify/CustomApps/marketplace && \

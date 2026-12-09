@@ -2,27 +2,25 @@
 'use strict';
 // Audited: actual generated service and transpiled client/sync. Explicit native
 // storage/vault/store/bridge mocks; no renderer, conversion wrapper or network.
-const assert=require('node:assert/strict'), fs=require('node:fs'), path=require('node:path'), vm=require('node:vm');
-const ts=require('typescript'), {createRequire}=require('node:module');
-const {Buffer}=require('node:buffer');
-const lib=path.resolve(__dirname,'../lib'), quiet={log(){},debug(){},warn(){},error(){}};
-const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
-const flush=async()=>{for(let n=0;n<40;n++)await Promise.resolve();};
-const core=vm.createContext({AbortController,Buffer,TextDecoder,URL,URLSearchParams,console:quiet,
- setTimeout,clearTimeout,setInterval,clearInterval,global:{},require:createRequire(path.join(lib,'mobile-lyrics-service.js')),
- CryptoJS:require('crypto-js'),pako:require('pako'),fetch(){throw Error('Unexpected network');}});
-const source=fs.readFileSync(path.join(lib,'mobile-lyrics-service.js'),'utf8').replace(/^import .*;\r?\n/gm,'');
-vm.runInContext(source.slice(0,source.indexOf('export {')),core);
-const api=vm.runInContext('({createLyricsService,fetchFromSpicyLyrics,isLikelySameTrack})',core);
-const fetchers=vm.runInContext('SOURCE_FETCHERS',core);
-for(const key of Object.keys(fetchers))fetchers[key]=async()=>null;
-function load(file,mocks){
- const module={exports:{}};
- const code=ts.transpileModule(fs.readFileSync(path.join(lib,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022},fileName:file}).outputText;
- vm.runInNewContext(code,{module,exports:module.exports,console:quiet,process:{env:{}},setTimeout,clearTimeout,require:name=>{
-  assert(Object.hasOwn(mocks,name),`Unexpected dependency ${name}`);return mocks[name];
- }},{filename:file});return module.exports;
-}
+const vm = require('node:vm');
+const { createLoader } = require('./test-support/behavior/module.cjs');
+const assert = require('node:assert/strict');
+
+const quiet = { log() {}, debug() {}, warn() {}, error() {} };
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
+const globals = {
+ AbortController, Buffer, TextDecoder, URL, URLSearchParams, console: quiet,
+ setInterval, clearInterval, process: { env: {} }, global: {},
+ fetch() { throw Error('Unexpected network'); },
+};
+const serviceModule = createLoader({}, globals)('lib/mobile-lyrics-service.js');
+const api = serviceModule.exports;
+// Replace provider I/O at the registry seam so these cases test the picker
+// and its callers independently of provider parsing and wire formats.
+const fetchers = vm.runInContext('SOURCE_FETCHERS', serviceModule.context);
+for (const key of Object.keys(fetchers)) fetchers[key] = async () => null;
+const load = (file, mocks) => createLoader(mocks, globals)('lib/' + file).exports;
 const a={id:'a',title:'Example A',artist:'Artist',album:'Album',durationMs:10000,spotifyTrackId:'0000000000000000000001'};
 const b={...a,id:'b',title:'Example B',spotifyTrackId:'0000000000000000000002'};
 let bridgeCalls=0,clearCalls=0;
@@ -131,6 +129,22 @@ const packet=(source,text='Fixture')=>({source,metadata:{attribution:{source:'sp
  manualUpgrade.resolve(packet('spicy-lyrics-syllable','Automatic override'));await flush();
  assert.equal(state.lyricsSource,'musixmatch-richsync|mobile','pending automatic work cannot override a manual source');
  assert.equal(manualCalls,settledManualCalls,'stale automatic work cannot schedule another request');
+
+ // Same-track explicit A -> B -> A while B's IO is still pending.
+ for(const key of Object.keys(fetchers))fetchers[key]=async()=>null;
+ const lateManual=deferred();
+ fetchers.musixmatch=async()=>packet('musixmatch-richsync','Selected A');
+ fetchers['spicy-lyrics']=()=>lateManual.promise;
+ state.currentTrack={...a,id:'manual-roundtrip',title:'Manual roundtrip'};
+ await sync.refreshLyricsForCurrentTrack('musixmatch',{force:true});
+ assert.equal(state.lyrics[0].syllables[0].text,'Selected A');
+ const switching=sync.refreshLyricsForCurrentTrack('spicy-lyrics',{force:true});
+ await flush();
+ await sync.refreshLyricsForCurrentTrack('musixmatch',{force:true});
+ lateManual.resolve(packet('spicy-lyrics-syllable','Retired B'));
+ await switching;await flush();
+ assert.equal(state.lyricsSource,'musixmatch-richsync|mobile','retired manual B must not own returned A');
+ assert.equal(state.lyrics[0].syllables[0].text,'Selected A','returned A retains its actual payload');
 
  for(const key of Object.keys(fetchers))fetchers[key]=async()=>null;
  const equalLrc=deferred(),equalSpicy=deferred();

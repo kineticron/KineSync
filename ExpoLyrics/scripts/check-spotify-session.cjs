@@ -99,7 +99,7 @@ function harness({
     },
   };
   const context = {
-    exports: {}, URL, URLSearchParams, Date: { now: () => now },
+    exports: {}, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, Date: { now: () => now },
     fetch: async (url, options) => {
       requests.push({ url, options });
       if (url === clockUrl) return response({ serverTime: now / 1000 });

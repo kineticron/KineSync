@@ -1,12 +1,8 @@
 /* global __dirname */
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
+const { installBrowserControlScript: script } =
+  require('../../scripts/test/support/spotify-browser.cjs')();
 
-const source = fs.readFileSync(path.join(__dirname, '../lib/spotify-browser.ts'), 'utf8');
-const marker = 'export const installBrowserControlScript = String.raw`';
-const start = source.indexOf(marker) + marker.length;
-const script = source.slice(start, source.indexOf('`;', start));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const makeState = (name, id, paused) => ({
   position: 33738, duration: 203520, paused, playback_speed: paused ? 0 : 1,

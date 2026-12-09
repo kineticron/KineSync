@@ -1,3 +1,4 @@
+// Host view and packet behavior plus a Rust first-frame source contract. Native first-frame presentation requires a device.
 /* Execute the production Rust view, preparation and gesture callbacks with store
  * snapshots. Native scheduling and GPU pixels are checked separately. */
 const assert = require('node:assert/strict');

@@ -66,3 +66,11 @@ Documentation must contain no em dashes or semicolons.
 Do not stop Metro, cancel CI, change build inputs, or restart services for docs-only work.
 Use .agents/skills/renderer-parity-fix/SKILL.md for parity work and .agents/skills/verify-changes/SKILL.md to choose checks.
 read docs/REPO_MAP.md and open only listed files for your subsystem. don't scan the whole repo
+
+Verification evidence before claims
+
+Use .agents/skills/reproduce-first/SKILL.md before fixing a reported bug, .agents/skills/hypotheses/SKILL.md during investigation, .agents/skills/verify-kinesync/SKILL.md for host capture and .agents/skills/blast-radius-review/SKILL.md before handoff. Keep one hypothesis per thread and report after about three experiments.
+
+Before claiming fixed or verified, preserve revision, command, inputs, expected result, observed result and PASS, FAIL or NOT_RUN. A compiling build, source-text assertion, mock of the behavior under test or self-generated oracle is not behavioral proof. Record injected external boundaries honestly. PNG repeatability is not visual parity. A Linux capture does not establish native lifecycle, mobile GPU performance, touch, rotation or album smoothness.
+
+Rust root fixes must retain bounded preparation and smooth album behavior. Never change Skia references, add a WebView workaround or rebase to make verification pass. No phone means native-only claims stay NOT_RUN. A generated verification skill is a draft until its own doctor, launch, drive, evidence and cleanup instructions have been trialed.

@@ -2,6 +2,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const { assertBudget, assertShellCleanup } = require('./support/cache-contract.cjs');
+
+// Workflow source contracts for the dependency-free repository CI job.
 
 const workflows = path.resolve(__dirname, '../../.github/workflows');
 const read = name => fs.readFileSync(path.join(workflows, name + '.yml'), 'utf8');
@@ -57,7 +60,7 @@ test('Android cold and warm share native cache identities and account for every 
   assert.match(gradleSetup, /gradle\/actions\/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c/);
   assert.match(gradleSetup, /cache-provider: external/);
   assert.match(cachePaths(gradle), /caches\/modules-2\n[^\n]+wrapper\/dists$/);
-  assert.match(findStep(android, 'Bound Gradle download cache'), /1048576/);
+  assertBudget(findStep(android, 'Bound Gradle download cache'), /kib <= (\d+) \)\); then echo 'within-budget=true'/, 2 * 1024 ** 2);
   const summary = findStep(android, 'Summarize Android cache evidence');
   for (const cache of ['npm', 'Rust registry and targets', 'cargo-ndk binaries', 'Gradle downloads']) {
     assert.ok(summary.includes(cache));
@@ -93,8 +96,8 @@ test('Rust caches keep target mappings and publish after successful builds withi
     const envLine = iosRust.split('\n').find(line => line.trimStart().startsWith(`${envVar}:`));
     assert.ok(envLine && iosBuild.includes(envLine), `Rust key and build disagree on ${envVar}`);
   }
-  assert.match(findStep(android, 'Bound Android Rust and cargo-ndk caches'), /2621440.*RUST_CACHE_WITHIN_BUDGET=true/);
-  assert.match(findStep(ios, 'Bound iOS Release Rust cache'), /1572864.*RUST_CACHE_WITHIN_BUDGET=true/);
+  assertBudget(findStep(android, 'Bound Android Rust and cargo-ndk caches'), /rust_kib <= (\d+) .*RUST_CACHE_WITHIN_BUDGET=true/, 4 * 1024 ** 2);
+  assertBudget(findStep(ios, 'Bound iOS Release Rust cache'), /kib <= (\d+) .*RUST_CACHE_WITHIN_BUDGET=true/, 2 * 1024 ** 2);
   const devCache = findStep(iosDev, 'Cache Rust registry and device target work on a prebuilt miss');
   assert.match(devCache, /cache-on-failure: false/);
   assert.match(devCache, /save-if: true/);
@@ -122,7 +125,7 @@ test('iOS Release and Windows cache download inputs without caching generated ar
   const windowsPaths = cachePaths(windowsRestore);
   assert.match(windowsPaths, /NUGET_PACKAGES[\s\S]*outputs\.electron[\s\S]*outputs\.node_gyp/);
   assert.doesNotMatch(windowsPaths, /node_modules|\.pfx|dist-native/);
-  assert.match(findStep(windows, 'Bound Windows native download cache'), /\$bytes -le 768MB/);
+  assertBudget(findStep(windows, 'Bound Windows native download cache'), /\$bytes -le (\d+)MB\) \{\s*'within-budget=true'/, 1024);
 });
 
 test('iOS Release DerivedData reuses only compiler caches with exact build inputs', () => {
@@ -137,7 +140,7 @@ test('iOS Release DerivedData reuses only compiler caches with exact build input
   const paths = cachePaths(restore);
   assert.match(paths, /ModuleCache\.noindex[\s\S]*SDKStatCaches\.noindex/);
   assert.doesNotMatch(paths, /Build\/|\.app/);
-  assert.match(findStep(ios, 'Bound Release DerivedData compiler caches'), /262144/);
+  assertBudget(findStep(ios, 'Bound Release DerivedData compiler caches'), /kib > 0 && kib <= (\d+) .*within-budget=true/, 512 * 1024);
   assert.ok(ios.indexOf(restore) < ios.indexOf(findStep(ios, 'Build Release and locate .app')));
 });
 
@@ -164,28 +167,37 @@ test('cache bookkeeping is nonfatal while build and artifact gates stay strict',
 test('unconfirmed restores clear only cache paths before the consumer runs', () => {
   for (const [workflow, restore, cleanup, consumer, restored, paths] of [
     [android, 'Restore cargo-ndk binaries', 'Clear incomplete cargo-ndk restore', 'Install or verify cargo-ndk',
-      'cache-matched-key', ['/bin/cargo-ndk*']],
+      'cache-matched-key', ['CARGO_HOME/bin/cargo-ndk*']],
     [android, 'Cache Android Rust dependencies and target work', 'Clear unconfirmed Android Rust restore',
-      'Build Android Rust static libraries', 'cache-hit', ['CARGO_TARGET_DIR', '/registry', '/git']],
+      'Build Android Rust static libraries', 'cache-hit', ['CARGO_TARGET_DIR', 'CARGO_HOME/registry', 'CARGO_HOME/git']],
     [android, 'Restore Gradle downloads', 'Clear incomplete Gradle restore', 'Configure release signing and version',
-      'cache-matched-key', ['/caches/modules-2', '/wrapper/dists']],
+      'cache-matched-key', ['GRADLE_USER_HOME/caches/modules-2', 'GRADLE_USER_HOME/wrapper/dists']],
     [ios, 'Cache iOS Release Rust dependencies and target work', 'Clear unconfirmed iOS Release Rust restore',
-      'Prepare Rust lyrics framework for iOS Release', 'cache-hit', ['CARGO_TARGET_DIR', '/registry', '/git']],
+      'Prepare Rust lyrics framework for iOS Release', 'cache-hit', ['CARGO_TARGET_DIR', 'CARGO_HOME/registry', 'CARGO_HOME/git']],
     [ios, 'Restore CocoaPods release downloads', 'Clear incomplete CocoaPods restore', 'Expo prebuild (iOS)',
-      'cache-matched-key', ['CP_CACHE_DIR', '/Pods']],
+      'cache-matched-key', ['CP_CACHE_DIR/Pods']],
     [ios, 'Restore Release DerivedData compiler caches', 'Clear incomplete Release DerivedData restore',
-      'Build Release and locate .app', 'cache-matched-key', ['/ModuleCache.noindex', '/SDKStatCaches.noindex']],
+      'Build Release and locate .app', 'cache-matched-key', ['DERIVED_DATA_PATH/ModuleCache.noindex', 'DERIVED_DATA_PATH/SDKStatCaches.noindex']],
     [windows, 'Restore Windows native downloads', 'Clear incomplete Windows download restore', 'Install root DesktopBridge deps',
       'cache-matched-key', ['NUGET_PACKAGES', 'ELECTRON_DOWNLOADS', 'NODE_GYP_DOWNLOADS']],
   ]) {
     const attempt = findStep(workflow, restore);
     const retry = findStep(workflow, cleanup);
     assert.match(attempt, /continue-on-error: true/);
-    assert.match(retry, /outcome != 'skipped'.*outcome != 'success'/);
-    assert.ok(retry.includes(restored));
+    const id = attempt.match(/^        id: ([\w-]+)$/m)?.[1];
+    assert.ok(id, restore + ' must have an ID');
+    const condition = retry.match(/^        if: (.*)$/m)?.[1];
+    const outputCheck = restored === 'cache-hit' ? "!= 'true'" : "== ''";
+    assert.ok(condition?.includes(
+      `steps.${id}.outcome != 'skipped' && (steps.${id}.outcome != 'success' || steps.${id}.outputs.${restored} ${outputCheck})`),
+    cleanup + ' must run when its restore fails or returns an unconfirmed cache');
     assert.doesNotMatch(retry, /continue-on-error:/);
-    assert.match(retry, /run: rm -r?f --|Remove-Item -LiteralPath .* -ErrorAction Stop/);
-    for (const cachePath of paths) assert.ok(retry.includes(cachePath), cleanup + ' misses ' + cachePath);
+    if (workflow === windows) {
+      assert.match(retry, /Remove-Item -LiteralPath .* -ErrorAction Stop/);
+      for (const cachePath of paths) assert.ok(retry.includes(cachePath), cleanup + ' misses ' + cachePath);
+    } else {
+      assertShellCleanup(retry, paths.map(target => '/fixture/' + target));
+    }
     assert.ok(workflow.indexOf(attempt) < workflow.indexOf(retry));
     assert.ok(workflow.indexOf(retry) < workflow.indexOf(findStep(workflow, consumer)));
   }

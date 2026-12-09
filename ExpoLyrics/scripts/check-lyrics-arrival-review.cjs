@@ -3,11 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { execFileSync } = require('node:child_process');
+const expected = require('./fixtures/test-contracts/arrival-release.json');
 const { buildSync } = require('esbuild');
 const root = path.resolve(__dirname, '..');
 const directory = path.join(root, 'components/lyrics/native');
-const baseline = file => execFileSync('git', ['show', `c2aaa20:${path.relative(path.resolve(root, '..'), file)}`], { encoding: 'utf8' });
 function build(file, dev, original, extra = '') {
   return buildSync({ stdin: { contents: (original ?? fs.readFileSync(file, 'utf8')) + extra, resolveDir: path.dirname(file), loader: 'tsx' },
     bundle: true, platform: 'node', format: 'cjs', write: false, minifySyntax: true, define: { __DEV__: String(dev) },
@@ -43,18 +42,36 @@ function hooks() {
   return { react, calls, memo, begin() { cursor = 0; }, commit() { while (effects.length) effects.shift()(); },
     unmount() { for (const cell of slots) cell?.cleanup?.(); } };
 }
-function pictureDriver(dev, original) {
+function pictureDriver(dev) {
   const h = hooks(), queue = [], frames = [], rnCalls = [], commandFrames = [];
   const measurementCells=[];
   let mutables = 0, shared = 0, pictures = 0, paintCreates = 0, filters = 0, shaders = 0;
   const mutable = value => ({ value, modify(fn) { this.value = fn(this.value); } });
-  const paint = () => { paintCreates++; return { setAntiAlias() {}, setBlendMode() {}, setColor() {}, setAlphaf() {}, setShader() {}, setImageFilter() {} }; };
+  const paintState = new WeakMap();
+  const paint = () => {
+    paintCreates++;
+    const state = {};
+    const setters = {};
+    for (const property of ['AntiAlias', 'BlendMode', 'Color', 'Alphaf', 'Shader', 'ImageFilter']) {
+      setters['set' + property] = value => { state[property] = value; };
+    }
+    paintState.set(setters, state);
+    return setters;
+  };
   const skia = { XYWHRect: (x,y,width,height) => ({x,y,width,height}), Paint: paint, Color: value => value,
-    ImageFilter: { MakeBlur: () => { filters++; return {}; } }, Shader: { MakeLinearGradient: () => { shaders++; return {}; } } };
-  const createPicture = draw => {
-    pictures++; const commands = [];
-    draw(new Proxy({}, { get: (_, name) => (...args) => commands.push(String(name)) }));
-    commandFrames.push(commands); return { picture: pictures };
+    ImageFilter: { MakeBlur: (...args) => { filters++; return { blur: args }; } },
+    Shader: { MakeLinearGradient: (...args) => { shaders++; return { gradient: args }; } } };
+  const createPicture = (draw, bounds) => {
+    pictures++;
+    const commands = [];
+    // Snapshot paint arguments when Skia would consume them, before a later
+    // draw mutates the reusable paint. Round subpixel values to six decimals.
+    draw(new Proxy({}, { get: (_, name) => (...args) => {
+      commands.push(JSON.parse(JSON.stringify([name, ...args], (_, value) =>
+        paintState.get(value) ?? (typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(6)) : value))));
+    } }));
+    commandFrames.push({ bounds: { ...bounds }, commands });
+    return { picture: pictures };
   };
   const modules = { react: h.react, 'react/jsx-runtime': { jsx: (type, props) => ({type,props}) },
     '@shopify/react-native-skia': { Skia: skia, createPicture, Picture:'Picture', BlendMode:{SrcIn:5,SrcOver:3}, ClipOp:{Intersect:0}, TileMode:{Clamp:0,Decal:1} },
@@ -66,15 +83,17 @@ function pictureDriver(dev, original) {
     },
     'react-native-worklets': { scheduleOnUI: (fn,...args) => queue.push(() => fn(...args)), scheduleOnRN: (fn,...args) => { rnCalls.push(fn.name); fn(...args); } },
   };
-  const extra = original ? '' : '\nexport { startArrivalCapture, stopArrivalCapture, beginArrival, flushArrivalUiCounts, snapshotArrivalCapture, registerArrivalUiReader, requestArrivalUiSample, receiveArrivalUiSample } from "@/lib/lyrics-arrival-trace";';
-  const api = evaluate(build(path.join(directory, 'native-glyph-picture.tsx'), dev, original, extra), modules);
+  const extra = '\nexport { startArrivalCapture, stopArrivalCapture, beginArrival, flushArrivalUiCounts, snapshotArrivalCapture, registerArrivalUiReader, requestArrivalUiSample, receiveArrivalUiSample } from "@/lib/lyrics-arrival-trace";';
+  const api = evaluate(build(path.join(directory, 'native-glyph-picture.tsx'), dev, undefined, extra), modules, dev ? {} : {
+    performance: { now() { throw new Error('release picture read the measurement clock'); } },
+  });
   const rect = {x:0,y:0,width:20,height:24};
   const words = [{ word:{text:'sing',start:0,end:1000,offset:0,letters:['s','i','n','g'],emphasized:false,joined:false},
     rects:[rect],letters:[],revealRects:[rect],width:20,before:0,clips:[{}],pictures:[{}],emojiMask:[false],
     runs:[[{glyphs:[1],positions:[{x:0,y:20}],font:{}}]] }];
   const props = { words,width:100,height:24,position:{value:0},active:{value:true},spicy:true,background:false,fontSize:36,lineEnd:1000,
     lineMotion:{value:{dark:.2,bright:.8}} };
-  return { api, props, h, rnCalls, commandFrames, measurementCells,
+  return { api, props, h, rnCalls, commandFrames, measurementCells, queue,
     render(next={}) { Object.assign(props,next); h.begin(); const tree=api.NativeGlyphPicture(props); h.commit(); return tree; },
     tick(time) { props.position.value=time; props.lineMotion.value={...props.lineMotion.value,dark:.2+time/10000};
       for(const frame of frames) if(frame.active) frame.fn({timeSincePreviousFrame:16}); },
@@ -83,15 +102,116 @@ function pictureDriver(dev, original) {
     stats:()=>({mutables,shared,frames:frames.length,pictures,paintCreates,filters,shaders}),
   };
 }
+function releaseWords() {
+  return [
+    { text: 'sing', start: 100, end: 500, x: 12, y: 3, width: 24, glyph: 21 },
+    { text: 'again', start: 550, end: 1000, x: 43, y: 5, width: 37, glyph: 34 },
+  ].map(({ text, start, end, x, y, width, glyph }, index) => {
+    const rect = { x, y, width, height: 24 };
+    return {
+      word: { text, start, end, offset: index, letters: [...text], emphasized: false, joined: false },
+      rects: [rect], letters: [], revealRects: [rect], width, before: index ? 31 : 0,
+      clips: [{ rect }], pictures: [{ glyphPicture: glyph }], emojiMask: [false],
+      runs: [[{ glyphs: [glyph, glyph + 1], positions: [{ x, y: y + 19 }, { x: x + 8, y: y + 19 }], font: { fixture: 'lead' } }]],
+    };
+  });
+}
+function releasePaint(style) {
+  const release = pictureDriver(false);
+  release.api.startArrivalCapture();
+  const owner = release.api.beginArrival({}, 'release');
+  release.render({ words: releaseWords(), spicy: style === 'spicy', arrivalOwner: owner, arrivalGeneration: 1 });
+  const phases = { mount: release.commandFrames.slice() };
+  for (const [phase, time, active] of [['before', 0, true], ['first-word', 300, true],
+    ['second-word', 800, true], ['after', 1200, true], ['inactive', 1250, false]]) {
+    const start = release.commandFrames.length;
+    release.props.active.value = active;
+    release.tick(time);
+    phases[phase] = release.commandFrames.slice(start);
+  }
+  return { release, phases };
+}
+// Decorate the host Skia boundary before the bundled voice imports it.
+function observeParagraphs(load) {
+  return name => {
+    const dependency = load(name);
+    if (name !== '@shopify/react-native-skia') return dependency;
+    const skia = dependency.Skia;
+    return { ...dependency, Skia: { ...skia, ParagraphBuilder: { Make(style, fonts) {
+      const builder = skia.ParagraphBuilder.Make(style, fonts);
+      const buildParagraph = builder.build.bind(builder);
+      builder.build = () => {
+        const paragraph = buildParagraph();
+        const layout = paragraph.layout.bind(paragraph);
+        paragraph.layout = width => {
+          layout(width);
+          paragraph.metrics = { width, height: paragraph.getHeight() };
+        };
+        paragraph.textStyle = style;
+        return paragraph;
+      };
+      return builder;
+    } } } };
+  };
+}
+function translationDrawing(tree, text, ancestors = []) {
+  if (!tree || typeof tree !== 'object') return undefined;
+  if (Array.isArray(tree)) {
+    for (const child of tree) {
+      const result = translationDrawing(child, text, ancestors);
+      if (result) return result;
+    }
+    return undefined;
+  }
+  const { children, ...props } = tree.props ?? {};
+  if (tree.type === 'Paragraph' && props.paragraph?.text === text) {
+    const { x, y, width, paragraph } = props;
+    // The translation is a declarative Skia paragraph. Capture its placement,
+    // style, and any enclosing clip, mask, transform, or paint layer.
+    return JSON.parse(JSON.stringify({ text, x, y, width, metrics: paragraph.metrics,
+      textStyle: paragraph.textStyle, ancestors }));
+  }
+  const { style, clip, mask, transform, origin, layer, invertClip, opacity } = props;
+  return translationDrawing(children, text, [...ancestors,
+    { type: tree.type, style, clip, mask, transform, origin, layer, invertClip, opacity }]);
+}
+function releaseTranslation(createVoiceHarness, code, spicy, arrivalContextModule) {
+  const observedCode = `require = (${observeParagraphs.toString()})(require);
+    performance = { now() { throw new Error('release voice read the measurement clock'); } };
+    ${code}`;
+  const harness = createVoiceHarness(observedCode, spicy, { arrivalContextModule });
+  const word = releaseWords()[0].word;
+  const voice = {
+    words: [{ text: word.text, starts: [word.start], ends: [word.end], weights: [word.text.length] }],
+    paintWords: [word], paintText: word.text, start: word.start, end: word.end,
+    translation: 'translation: cantamos',
+  };
+  const position = { value: 0 }, lineActive = { value: true }, blur = { value: 4 };
+  const render = () => harness.render(voice, { position, lineActive, blur });
+  render().props.onLayout({ nativeEvent: { layout: { width: 240 } } });
+  const phases = {};
+  for (const [phase, time, active] of [['before', 0, true], ['singing', 300, true],
+    ['after', 800, true], ['inactive', 850, false]]) {
+    position.value = time;
+    lineActive.value = active;
+    phases[phase] = translationDrawing(render(), voice.translation);
+    assert.ok(phases[phase], `populated translation is drawn in ${phase}`);
+  }
+  harness.unmount();
+  return phases;
+}
 (async () => {
-  const file=path.join(directory,'native-glyph-picture.tsx');
-  const old=pictureDriver(false,baseline(file)), release=pictureDriver(false);
-  old.render(); release.render();
-  for(const time of [100,200,300,800,1200]) { old.tick(time);release.tick(time); }
-  assert.deepEqual(release.h.calls,old.h.calls,'release hook/shared/frame ownership equals c2aaa20');
-  assert.deepEqual(release.stats(),old.stats());
-  assert.deepEqual(release.commandFrames,old.commandFrames,'instrumentation preserves release draw calls');
-  assert.equal(release.stats().mutables,0);
+  for (const style of ['amll', 'spicy']) {
+    const { release, phases } = releasePaint(style);
+    for (const [phase, drawings] of Object.entries(phases)) {
+      assert.deepEqual(drawings, expected.picture[style][phase], `release ${style} ${phase} canvas geometry and paint`);
+    }
+    assert.equal(release.stats().mutables, 0, 'release allocates no measurement cells');
+    assert.equal(release.rnCalls.length, 0, 'release schedules no measurement JS traffic');
+    assert.equal(release.queue.length, 0, 'release schedules no measurement UI traffic');
+    assert.equal(await release.flush(), undefined, 'release exposes no capture');
+    assert.equal(release.measurementCells.length, 0);
+  }
 
   const d=pictureDriver(true); d.api.startArrivalCapture();
   const a=d.api.beginArrival({},'a'), b=d.api.beginArrival({},'b');
@@ -152,22 +272,35 @@ function pictureDriver(dev, original) {
   const {createVoiceHarness,bundle}=require('./check-native-translation-toggle.cjs');
   const voiceFile=path.join(directory,'native-skia-voice.tsx');
   for(const spicy of [false,true]) {
-    const before=createVoiceHarness(bundle(baseline(voiceFile)),spicy);
     const after=createVoiceHarness(bundle(fs.readFileSync(voiceFile,'utf8')),spicy,{arrivalContextModule:releaseAdapters});
     const voice={words:[],paintWords:[],paintText:'',start:0,end:100,translation:''};
-    before.render(voice).props.onLayout({nativeEvent:{layout:{width:240}}});
     after.render(voice).props.onLayout({nativeEvent:{layout:{width:240}}});
-    assert.deepEqual(normalize(after.render(voice)),normalize(before.render(voice)), 'release voice tree/props equal baseline');
-    assert.deepEqual(after.hookCalls,before.hookCalls,'release voice hook sequence equals baseline');
+    assert.deepEqual(normalize(after.render(voice)),expected.voice[spicy], 'release voice layout and paint properties');
+    const style = spicy ? 'spicy' : 'amll';
+    const phases = releaseTranslation(createVoiceHarness, bundle(fs.readFileSync(voiceFile, 'utf8')), spicy, releaseAdapters);
+    for (const [phase, drawing] of Object.entries(phases)) {
+      assert.deepEqual(drawing, expected.translation[style][phase], `release ${style} ${phase} translation placement and paint`);
+    }
   }
   const {harness}=require('./check-native-translation-scroll.cjs');
   const viewFile=path.join(directory,'native-lyrics-view.tsx');
   const compileView=source=>buildSync({jsx:'automatic',stdin:{contents:source,resolveDir:directory,loader:'tsx'},bundle:true,platform:'node',format:'cjs',write:false,external:['*'],define:{__DEV__:'false'},minifySyntax:true}).outputFiles[0].text;
+  function releaseListLayout(tree) {
+    const types = [];
+    while (tree && tree.props) {
+      types.push(tree.type);
+      const props = tree.props;
+      if (tree.type === 'FlashList' || tree.type === 'FlatList') {
+        return normalize({ types, padding: props.contentContainerStyle,
+          rows: props.data.map(row => [row.index, row.lead.paintText, row.lead.start, row.lead.end]) });
+      }
+      tree = props.children;
+    }
+    throw new Error('release list is missing');
+  }
   for(const style of ['amll','spicy'])for(const list of ['flash','flat']) {
-    const before=harness(style,list,{code:compileView(baseline(viewFile))});
     const after=harness(style,list,{code:compileView(fs.readFileSync(viewFile,'utf8')),arrivalContextModule:releaseAdapters});
-    assert.deepEqual(after.hookCalls,before.hookCalls,'release view hook sequence equals baseline');
-    assert.deepEqual(normalize(after.treeSnapshot()),normalize(before.treeSnapshot()),'release native tree has no trace wrapper');
+    assert.deepEqual(releaseListLayout(after.treeSnapshot()),expected.view[style+':'+list],'release native tree has no trace wrapper');
   }
   let contextApi, fontProvider = {};
   const contextExtra = '\nexport { startArrivalCapture, stopArrivalCapture, beginArrival, arrivalSpan, arrivalEvent, snapshotArrivalCapture, arrivalCounter, arrivalNow, arrivalProduced } from "./lyrics-arrival-trace";';
@@ -250,7 +383,5 @@ function pictureDriver(dev, original) {
   const disabledContext=devHost.treeSnapshot().props.children.props.value;
   devHost.viewport(700);fontProvider={};devHost.render({fontScale:1.4});
   assert.equal(devHost.treeSnapshot().props.children.props.value,disabledContext,'inactive geometry changes preserve context value identity');
-  const expectedProduction=baseline(file).split('export const NativeGlyphPicture = memo(')[1].trim().slice(0,-2);
-  assert.ok(fs.readFileSync(file,'utf8').includes('const NativeGlyphPictureProduction = '+expectedProduction), 'production component body remains byte-identical to c2aaa20');
-  console.log('review regressions passed: recycled UI epochs, complete dynamic counts, retirement/flush/capture isolation, no per-frame JS and release hook/tree/worklet parity against c2aaa20; mocked hosts only');
+  console.log('review regressions passed: recycled UI epochs, complete dynamic counts, retirement/flush/capture isolation, no per-frame JS and release layout/paint and measurement isolation; mocked hosts only');
 })().catch(error=>{console.error(error);process.exitCode=1;});
