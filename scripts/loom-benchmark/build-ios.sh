@@ -28,6 +28,12 @@ derivation="$RUNNER_TEMP/loom-release-derived"
   npm ci --ignore-scripts --legacy-peer-deps=false --strict-peer-deps --no-audit --no-fund
 ) 2>&1 | tee "$output/npm.log"
 
+(
+  cd ExpoLyrics
+  npm run typecheck
+  npm test
+) 2>&1 | tee "$output/app-checks.log"
+
 # Catch full-app Loom compiler failures before building Rust or Xcode targets.
 bundle_check="$RUNNER_TEMP/loom-release-bundle-check"
 mkdir -p "$bundle_check/assets"

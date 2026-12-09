@@ -1,0 +1,129 @@
+diff --git a/packages/react-native-loom/src/React/Fabric/RCTSurfacePresenter.mm b/packages/react-native-loom/src/React/Fabric/RCTSurfacePresenter.mm
+--- a/packages/react-native-loom/src/React/Fabric/RCTSurfacePresenter.mm
++++ b/packages/react-native-loom/src/React/Fabric/RCTSurfacePresenter.mm
+@@ -30,6 +30,7 @@
+ #import <React/RCTMountingManager.h>
+ #import <React/RCTMountingManagerDelegate.h>
+ #import <React/RCTMountingTransactionObserving.h>
++#import <React/RCTParagraphComponentView.h>
+ #import <React/RCTScheduler.h>
+ #import <React/RCTSurfaceRegistry.h>
+ #import <React/RCTSurfaceView+Internal.h>
+@@ -61,6 +62,7 @@
+ #import <react/renderer/mounting/MountingTransaction.h>
+ #import <react/renderer/textlayoutmanager/TextLayoutContext.h>
+ #import <react/renderer/textlayoutmanager/TextLayoutManager.h>
++#import <react/renderer/textlayoutmanager/TextLayoutManagerExtended.h>
+ #import <react/renderer/runtimescheduler/RuntimeScheduler.h>
+ #import <react/renderer/scheduler/SchedulerToolbox.h>
+ #import <react/utils/ContextContainer.h>
+@@ -1094,6 +1096,8 @@
+     ParagraphAttributes paragraphAttributes;
+     facebook::react::Size layoutSize;
+     ParagraphShadowNode::ConcreteState::Shared state;
++    // A cached paragraph state can outlive its component view when a tag is reused.
++    bool stateDelivered = false;
+   };
+   std::unordered_map<Tag, DirectTextState> _directTextStates;
+   std::unordered_map<Tag, folly::dynamic> _directImageProps;
+@@ -1553,6 +1557,48 @@
+   }
+ }
+ 
++- (void)directEmitParagraphTextLayout:(UIView<RCTComponentViewProtocol> *)view
++{
++  if (![view isKindOfClass:[RCTParagraphComponentView class]]) {
++    return;
++  }
++  const auto tag = static_cast<Tag>(view.tag);
++  if ([_mountingManager.componentViewRegistry findComponentViewWithTag:tag] != view) {
++    return;
++  }
++  const auto props = [view props];
++  if (!props || !static_cast<const ParagraphProps &>(*props).onTextLayout) {
++    return;
++  }
++
++  const auto textState = _directTextStates.find(tag);
++  const auto layout = _directLayoutMetrics.find(tag);
++  const auto family = _directEventFamilies.find(tag);
++  const auto surface = _directSurfaceByTag.find(tag);
++  if (textState == _directTextStates.end() || !textState->second.stateDelivered || !textState->second.state ||
++      layout == _directLayoutMetrics.end() || layout->second.displayType == DisplayType::None ||
++      family == _directEventFamilies.end() || surface == _directSurfaceByTag.end() ||
++      family->second->getComponentHandle() != ParagraphShadowNode::Handle() ||
++      family->second->getTag() != tag || family->second->getSurfaceId() != surface->second) {
++    return;
++  }
++
++  const auto size = layout->second.getContentFrame().size;
++  if (!std::isfinite(size.width) || !std::isfinite(size.height) || size.width < 0 || size.height < 0) {
++    return;
++  }
++  const auto state = textState->second.state;
++  const auto &data = state->getData();
++  const auto layoutManager = data.layoutManager.lock();
++  const auto emitter = std::static_pointer_cast<const ParagraphEventEmitter>(family->second->getEventEmitter());
++  if (layoutManager && emitter) {
++    // Direct paragraphs draw from the final content frame without running ParagraphShadowNode::layout.
++    auto lines = TextLayoutManagerExtended(*layoutManager).measureLines(
++        AttributedStringBox{data.attributedString}, data.paragraphAttributes, size);
++    emitter->onTextLayout(lines);
++  }
++}
++
+ - (void)directFinalizeUpdates
+ {
+   if (_directFinalizeViews.count == 0) {
+@@ -1564,6 +1610,9 @@
+   _directFinalizeMasks.clear();
+   for (UIView<RCTComponentViewProtocol> *view in views) {
+     [view finalizeUpdates:masks[(__bridge const void *)view]];
++  }
++  for (UIView<RCTComponentViewProtocol> *view in views) {
++    [self directEmitParagraphTextLayout:view];
+   }
+ }
+ 
+@@ -1712,6 +1761,9 @@
+             const bool wasViewless = _directViewlessTags.erase(operation.tag) != 0;
+             if (oldView != nil || wasViewless) {
+               _directLayoutMetrics.erase(operation.tag);
++              if (auto textState = _directTextStates.find(operation.tag); textState != _directTextStates.end()) {
++                textState->second.stateDelivered = false;
++              }
+               if (oldView != nil) {
+                 [oldView removeFromSuperview];
+                 [self directDropFinalize:oldView];
+@@ -1764,12 +1816,20 @@
+                 [viewDescriptor.view updateEventEmitter:eventEmitter];
+               }
+             }
++            if (!eventEmitter && componentDescriptor.getComponentHandle() == ParagraphShadowNode::Handle()) {
++              // A paragraph recreated under this tag must wait for its own emitter.
++              _directEventFamilies.erase(operation.tag);
++            }
+             [self directDeferFinalize:viewDescriptor.view
+                                  mask:RNComponentViewUpdateMaskProps |
+                                  (eventEmitter ? RNComponentViewUpdateMaskEventEmitter : RNComponentViewUpdateMaskNone)];
+             auto pendingState = _directPendingStates.find(operation.tag);
+             if (pendingState != _directPendingStates.end()) {
+               [viewDescriptor.view updateState:pendingState->second oldState:nullptr];
++              if (auto textState = _directTextStates.find(operation.tag); textState != _directTextStates.end() &&
++                  textState->second.state == pendingState->second) {
++                textState->second.stateDelivered = true;
++              }
+               [self directDeferFinalize:viewDescriptor.view mask:RNComponentViewUpdateMaskState];
+               _directPendingStates.erase(pendingState);
+             }
+@@ -2453,8 +2513,10 @@
+   }
+   if (auto *view = [_mountingManager.componentViewRegistry findComponentViewWithTag:tag]) {
+     [view updateState:state oldState:nullptr];
++    last.stateDelivered = true;
+     [self directDeferFinalize:view mask:RNComponentViewUpdateMaskState];
+   } else {
++    last.stateDelivered = false;
+     _directPendingStates[tag] = std::move(state);
+   }
+ }
