@@ -75,11 +75,11 @@
     },
     {
       "path": "DesktopBridge/src/lyricsTtmlTranslations.js",
-      "sha256": "1888c7da215d0b0e8a0e7f90d49e8cdc2d22a4dcc008e81d3eb8ac30634b3c13"
+      "sha256": "7b4f6b547100501aefa1f2d4ba264ab0e3400040287e3395ae8c90939895a63a"
     },
     {
       "path": "ExpoLyrics/lib/lyrics-ttml-import.js",
-      "sha256": "283f8b4edc4e6d89524c05698584c318253c7f4f09047127a35e6b991c14c626"
+      "sha256": "b8e09b43cf31ee9abd9db01e0e078e0d620257a67f66bf418d7bae15be538372"
     },
     {
       "path": "DesktopBridge/test/fixtures/lrc-red/ZZA0P2622376.ttml",

@@ -7,7 +7,7 @@
     },
     {
       "path": "DesktopBridge/src/lyricsTtmlTranslations.js",
-      "sha256": "1888c7da215d0b0e8a0e7f90d49e8cdc2d22a4dcc008e81d3eb8ac30634b3c13"
+      "sha256": "7b4f6b547100501aefa1f2d4ba264ab0e3400040287e3395ae8c90939895a63a"
     },
     {
       "path": "DesktopBridge/test/fixtures/lrc-red/ZZA0P2622376.ttml",
@@ -55,7 +55,7 @@
     },
     {
       "path": "ExpoLyrics/lib/lyrics-ttml-import.js",
-      "sha256": "283f8b4edc4e6d89524c05698584c318253c7f4f09047127a35e6b991c14c626"
+      "sha256": "b8e09b43cf31ee9abd9db01e0e078e0d620257a67f66bf418d7bae15be538372"
     },
     {
       "path": "ExpoLyrics/lib/rust-lyrics-preparation.ts",
@@ -91,7 +91,7 @@
     },
     {
       "path": "ExpoLyrics/package-lock.json",
-      "sha256": "80118a8da9c5115f79953102e56bc7c6ae6db2f8b1dcad7b39007eb12f93becd"
+      "sha256": "1921cdad9f6114f49a1a1fe81e7e54449dccf882da3fbae41582982565c59600"
     }
   ],
   "packets": [
