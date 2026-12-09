@@ -64,13 +64,31 @@ tools=$(sdk_value buildTools)
 ndk=$(sdk_value ndkVersion)
 cmake=$(sed -nE 's/.*System.getenv\("CMAKE_VERSION"\) \?: "([0-9.]+)".*/\1/p' node_modules/react-native/ReactAndroid/build.gradle.kts)
 test -n "$sdk" && test -n "$tools" && test -n "$ndk" && test -n "$cmake"
+"$sdkmanager_bin" --sdk_root="$sdk_root" --list 2>&1 | tee "$output/android-sdk-catalog.log"
+# API 37 uses the dotted package name in the current catalog. Accept the
+# equivalent integer identifier when listed, without selecting a newer minor.
+sdk_package=$(awk -F '|' -v api="$sdk" '
+  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1) }
+  $1 == "platforms;android-" api ".0" { dotted = $1 }
+  $1 == "platforms;android-" api { integer = $1 }
+  END { if (dotted != "") print dotted; else if (integer != "") print integer; else exit 1 }
+' "$output/android-sdk-catalog.log") || {
+  echo "The runner SDK catalog has no base platform for compile SDK $sdk." >&2
+  exit 1
+}
+export KINESYNC_ANDROID_COMPILE_API="$sdk"
+export KINESYNC_ANDROID_COMPILE_TARGET="${sdk_package#platforms;}"
+export KINESYNC_ANDROID_COMPILE_JAR="$sdk_root/platforms/$KINESYNC_ANDROID_COMPILE_TARGET/android.jar"
+
 export ANDROID_NDK_HOME="$sdk_root/ndk/$ndk"
 export CARGO_TARGET_DIR="$RUNNER_TEMP/loom-benchmark-$variant-cargo"
 {
-  printf 'sdk=%s\nbuild_tools=%s\nndk=%s\ncmake=%s\n' "$sdk" "$tools" "$ndk" "$cmake"
+  printf 'sdk=%s\nsdk_package=%s\ncompile_target=%s\nbuild_tools=%s\nndk=%s\ncmake=%s\n' \
+    "$sdk" "$sdk_package" "$KINESYNC_ANDROID_COMPILE_TARGET" "$tools" "$ndk" "$cmake"
   java -version
 } >> "$output/build-info.txt" 2>&1
-"$sdkmanager_bin" --install "platforms;android-$sdk" "build-tools;$tools" "ndk;$ndk" "cmake;$cmake" 2>&1 | tee "$output/android-sdk.log"
+"$sdkmanager_bin" --sdk_root="$sdk_root" --install "$sdk_package" "build-tools;$tools" "ndk;$ndk" "cmake;$cmake" 2>&1 | tee "$output/android-sdk.log"
+test -s "$KINESYNC_ANDROID_COMPILE_JAR"
 
 rustup toolchain install 1.97.0 --profile minimal 2>&1 | tee "$output/rust-toolchain.log"
 rustc +1.97.0 -vV >> "$output/build-info.txt"
@@ -165,11 +183,47 @@ if [[ "$variant" == loom ]]; then
   printf 'loom_source_sha=%s\n' "$loom_commit" >> "$output/build-info.txt"
 fi
 
+# A Gradle init script also reaches Loom's included ReactAndroid build. Leave
+# any modules declaring a different API alone and verify the actual android.jar.
+cat > android/kinesync-benchmark-sdk.gradle <<'GRADLE'
+def api = Integer.parseInt(System.getenv('KINESYNC_ANDROID_COMPILE_API'))
+def platform = System.getenv('KINESYNC_ANDROID_COMPILE_TARGET')
+def expectedJar = new File(System.getenv('KINESYNC_ANDROID_COMPILE_JAR')).canonicalFile
+
+gradle.beforeProject { project ->
+  ['com.android.application', 'com.android.library'].each { plugin ->
+    project.pluginManager.withPlugin(plugin) {
+      def components = project.extensions.getByName('androidComponents')
+      components.finalizeDsl { android ->
+        if (android.compileSdk == api && (android.compileSdkMinor ?: 0) == 0) {
+          android.compileSdkVersion(platform)
+          if (plugin == 'com.android.application' || project.name == 'ReactAndroid') {
+            def check = project.tasks.register('verifyBenchmarkCompileSdk') {
+              doLast {
+                def files = project.files(components.sdkComponents.bootClasspath).files*.canonicalFile
+                if (!files.contains(expectedJar)) {
+                  throw new GradleException("Expected ${expectedJar} on ${project.path} boot classpath, found ${files}")
+                }
+                logger.lifecycle("Benchmark compile SDK ${project.path}: ${expectedJar}")
+              }
+            }
+            project.tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn(check) }
+          }
+        } else if (plugin == 'com.android.application') {
+          throw new GradleException("Unexpected app compile SDK: ${android.compileSdk}")
+        }
+      }
+    }
+  }
+}
+GRADLE
+cp android/kinesync-benchmark-sdk.gradle "$output/"
+
 (
   cd android
-  ./gradlew --no-daemon --stacktrace --max-workers=2 \
+  ./gradlew --init-script kinesync-benchmark-sdk.gradle --no-daemon --stacktrace --max-workers=2 \
     '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g' \
-    -PreactNativeArchitectures=x86_64 assembleDebug
+    -PreactNativeArchitectures=x86_64 :app:verifyBenchmarkCompileSdk :app:assembleDebug
 ) 2>&1 | tee "$output/gradle.log"
 apk=android/app/build/outputs/apk/debug/app-debug.apk
 python3 - "$apk" <<'PY'

@@ -17,7 +17,9 @@ Loom uses strict peer resolution. The RC baseline uses its own recorded npm
 peer policy and the exact lockfile with `npm ci --ignore-scripts`. Async
 Storage 2.2.0 and Reanimated 4.7.0 exclude the baseline's RN prerelease, so
 strict peer resolution cannot install that unmodified checkout. Both sides
-record the effective npm policy alongside the source and APK hashes.
+record the effective npm policy alongside the source and APK hashes. The
+runner resolves the base platform package from its SDK catalog and checks the
+Gradle boot classpath against that installed platform's `android.jar`.
 
 The Loom archive is from upstream commit `355e53b9e36129fbee6d6bc1257156755965c720` and
 npm verifies its integrity. Skia's published x86_64 static binary is verified
@@ -32,7 +34,10 @@ the previous importer exactly before their source hashes were refreshed.
 
 The benchmark alternates baseline, Loom, baseline, Loom, baseline, Loom using
 one boot of an API 35 Google APIs x86_64 emulator at 1080 × 1920 and 420 dpi,
-with SwiftShader and Vulkan selected. It primes each trial's isolated Metro,
+with software graphics requested through SwiftShader. The artifacts include
+the running emulator's Vulkan adapter inventory. KVM accelerates the guest
+CPU. The Rust runtime gates establish whether the app renders through Vulkan.
+Each trial primes its isolated Metro,
 force-stops the app and records `am start -W` for a cold Android process launch.
 The activity timing includes the dev-client launch path with a warm bundler.
 

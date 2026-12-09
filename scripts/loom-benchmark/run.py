@@ -349,6 +349,11 @@ def main():
     capture(args.output / "adb-devices.txt", adb, "devices", "-l")
     capture(args.output / "emulator-version.txt", command, ["emulator", "-version"])
     capture(args.output / "kvm.txt", command, ["emulator", "-accel-check"])
+    vulkan = args.output / "emulator-vulkan.json"
+    capture(vulkan, shell, "cmd", "gpu", "vkjson")
+    devices = json.loads(vulkan.read_text())["devices"]
+    if not devices:
+        raise RuntimeError("The running emulator exposes no Vulkan adapters")
     session = adb("emu", "avd", "name", capture_output=True, text=True).stdout.splitlines()[0].strip()
     identity = text_shell("cat", "/proc/sys/kernel/random/boot_id").strip()
     if not session or not identity:
