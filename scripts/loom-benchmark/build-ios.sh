@@ -31,7 +31,8 @@ derivation="$RUNNER_TEMP/loom-release-derived"
 (
   cd ExpoLyrics
   npm run typecheck
-  npm test
+  # The app's test harness expects stock React Native modules.
+  KINESYNC_RENDERER=fabric npm test
 ) 2>&1 | tee "$output/app-checks.log"
 
 # Catch full-app Loom compiler failures before building Rust or Xcode targets.
