@@ -1,0 +1,37 @@
+name: Loom unsigned iOS Release IPA
+
+on:
+  push:
+    branches: [loom-spike]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loom-release-ipa
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    if: github.ref == 'refs/heads/loom-spike'
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Checkout experiment
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - name: Build unsigned Release IPA with embedded JavaScript
+        run: bash scripts/loom-benchmark/build-ios.sh "$GITHUB_WORKSPACE/loom-ios-artifacts"
+      - name: Upload unsigned IPA and build evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loom-unsigned-release-ipa
+          path: loom-ios-artifacts/
+          compression-level: 0
+          retention-days: 3
