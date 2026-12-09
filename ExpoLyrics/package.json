@@ -83,7 +83,7 @@
     "react-dom": "19.3.0",
     "react-native": "0.88.1",
     "react-native-gesture-handler": "~3.4.0",
-    "react-native-loom": "file:../../files/loom-spike/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz",
+    "react-native-loom": "file:../vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz",
     "react-native-reanimated": "4.7.1",
     "react-native-safe-area-context": "~5.11.1",
     "react-native-screens": "~4.30.1",
