@@ -28,6 +28,18 @@ derivation="$RUNNER_TEMP/loom-release-derived"
   npm ci --ignore-scripts --legacy-peer-deps=false --strict-peer-deps --no-audit --no-fund
 ) 2>&1 | tee "$output/npm.log"
 
+# Catch full-app Loom compiler failures before building Rust or Xcode targets.
+bundle_check="$RUNNER_TEMP/loom-release-bundle-check"
+mkdir -p "$bundle_check/assets"
+(
+  cd ExpoLyrics
+  node scripts/loom-compiler-check.cjs
+  node node_modules/expo/bin/cli export:embed \
+    --entry-file node_modules/expo-router/entry.js --platform ios --dev false --minify false \
+    --bundle-output "$bundle_check/main.jsbundle" --assets-dest "$bundle_check/assets"
+  test -s "$bundle_check/main.jsbundle"
+) 2>&1 | tee "$output/production-bundle-check.log"
+
 rustup toolchain install "$toolchain" --profile minimal --target "$target" --component llvm-tools-preview 2>&1 | tee "$output/rust-toolchain.log"
 export RUST_DEVICE_KEY
 RUST_DEVICE_KEY=$(node scripts/ios-dev-ci/ci.cjs rust-key)
