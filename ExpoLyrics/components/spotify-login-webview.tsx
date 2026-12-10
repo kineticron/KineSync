@@ -125,7 +125,9 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
           if (!native) reason = 0;
           else if (completed.current) reason = 1;
           else if (verification.current) reason = 2;
-          else if ((comparedUrl = event.nativeEvent.url) !== SPOTIFY_COOKIE_CHECK_URL) reason = 3;
+          else if (scope && trace.current === scope) {
+            if ((comparedUrl = event.nativeEvent.url) !== SPOTIFY_COOKIE_CHECK_URL) reason = 3;
+          } else if (event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) reason = 3;
           if (scope && trace.current === scope) {
             diagnostics?.recordCookieGuard(scope, event, SPOTIFY_COOKIE_CHECK_URL, reason,
               native, completed.current, verification.current !== null, comparedUrl);
