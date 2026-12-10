@@ -105,6 +105,12 @@ function inferDefaultBridgeUrl() {
 
 type IoniconName = ComponentProps<typeof Ionicons>["name"];
 
+const diagnosticsEnabled = typeof process !== 'undefined' && process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const diagnostics = diagnosticsEnabled ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')) : undefined;
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const DiagnosticsButton = diagnosticsEnabled ? (require('@/components/ui/device-diagnostics-button') as typeof import('@/components/ui/device-diagnostics-button')).DeviceDiagnosticsButton : undefined;
+
 const ONBOARDING_STEPS: {
   icon: IoniconName;
   title: string;
@@ -266,6 +272,8 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const itemWidth = Math.max(1, windowWidth);
   const scrollX = useSharedValue(0);
   const [step, setStep] = useState(0);
+  const [diagnosticSteps] = useState(() => diagnostics?.deviceDiagnostics?.beginPreview());
+  useEffect(() => { diagnosticSteps?.record('step', step); }, [diagnosticSteps, step]);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanError, setScanError] = useState("");
   const [scanCompleted, setScanCompleted] = useState(false);
@@ -705,6 +713,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
             locations={_stableLocations4}
             style={StyleSheet.absoluteFill}
           />
+          {DiagnosticsButton && <DiagnosticsButton style={styles.diagnosticsButton} />}
           <View style={[styles.nextWrap, landscape && styles.nextWrapLandscape]}>
             <Reanimated.View style={[styles.footerSkip, skipAnimatedStyle]} pointerEvents={step === 0 ? 'auto' : 'none'} accessibilityElementsHidden={step !== 0} importantForAccessibility={step === 0 ? 'auto' : 'no-hide-descendants'}>
               <Pressable onPress={handleSkip} style={styles.skipButton}>
@@ -773,6 +782,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
                   <Text style={styles.scannerErrorText}>{scanError}</Text>
                 </View>
               )}
+              {DiagnosticsButton && <DiagnosticsButton style={styles.scannerDiagnosticsButton} />}
               <Pressable
                 onPress={closeScanner}
                 style={styles.scannerCloseButton}
@@ -796,6 +806,8 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
 export const Onboarding = memo(OnboardingScreen);
 
 const styles = StyleSheet.create({
+  diagnosticsButton: { alignSelf: 'flex-end' },
+  scannerDiagnosticsButton: { position: 'absolute', zIndex: 10, top: 50, left: 24 },
   root: {
     flex: 1,
   },

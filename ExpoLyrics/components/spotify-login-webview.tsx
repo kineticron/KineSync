@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Platform, StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
 import { WebView, type WebViewProps } from 'react-native-webview';
 
 import {
@@ -11,9 +11,15 @@ import {
 import { fetchSpotifyBearer, SPOTIFY_COOKIE_CHECK_URL } from '@/lib/spotify-detector/session';
 import { finishSpotifyLogin, prepareSpotifyLogin, useSpotifySessionStore } from '@/store/spotify-session-store';
 import { NativeTouchable } from '@/components/ui/native-touchable';
+import type { AuthPhase, TraceScope } from '@/lib/device-diagnostics';
 
 const native = Platform.OS === 'ios' || Platform.OS === 'android';
 const LOGIN_URL = `https://accounts.spotify.com/login?continue=${encodeURIComponent(native ? SPOTIFY_COOKIE_CHECK_URL : 'https://open.spotify.com/')}`;
+const diagnostics = Platform.OS === 'ios' && typeof process !== 'undefined' &&
+  process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1'
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')) : undefined;
+const recorder = diagnostics?.deviceDiagnostics;
 
 export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage'>) {
   const committing = useSpotifySessionStore(state => state.loginCommitting);
@@ -24,20 +30,35 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
   const completed = useRef(false);
   const verification = useRef<AbortController | null>(null);
   const documentUrl = useRef(LOGIN_URL);
+  const trace = useRef<TraceScope<AuthPhase> | undefined>(undefined);
   useEffect(() => {
     let active = true;
-    void prepareSpotifyLogin().then(revision => {
-      if (active) setLoginRevision(revision);
-    }).catch(() => { if (active) setError(true); });
+    const scope = recorder?.beginAuth();
+    trace.current = scope;
+    scope?.record(generation === 0 ? 'prepare-requested' : 'retry');
+    const observe = scope && ((phase: AuthPhase) => { if (trace.current === scope) scope.record(phase); });
+    void prepareSpotifyLogin(observe).then(revision => {
+      if (active) {
+        observe?.('prepare-ok');
+        observe?.('webview-requested');
+        setLoginRevision(revision);
+      }
+    }).catch(() => {
+      if (active) { observe?.('prepare-failed'); setError(true); }
+    });
     return () => {
       active = false;
       if (useSpotifySessionStore.getState().loginCommitting) return;
+      observe?.('attempt-retired');
+      if (trace.current === scope) trace.current = undefined;
       attempt.current++;
       verification.current?.abort();
     };
   }, [generation]);
   const retry = () => {
     if (useSpotifySessionStore.getState().loginCommitting) return;
+    trace.current?.record('attempt-retired');
+    trace.current = undefined;
     documentUrl.current = LOGIN_URL;
     setError(false);
     setLoginRevision(null);
@@ -47,6 +68,9 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
     completed.current = false;
     setGeneration(value => value + 1);
   };
+
+  const scope = trace.current;
+  const record = (phase: AuthPhase) => { if (scope && trace.current === scope) scope.record(phase); };
 
   return (
     <View style={styles.container}>
@@ -60,14 +84,30 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
         source={{ uri: LOGIN_URL }}
         originWhitelist={SPOTIFY_WEBVIEW_ORIGIN_WHITELIST}
         injectedJavaScript={native ? undefined : spotifyAuthProbeScript}
+        nativeConfig={scope && diagnostics ? { props: {
+          onLayout: (event: LayoutChangeEvent) => {
+            const layout = event?.nativeEvent?.layout;
+            record(diagnostics.layoutPhase(layout?.width, layout?.height));
+          },
+        } } : undefined}
+        onLoadStart={scope ? () => record('load-start') : undefined}
         onShouldStartLoadWithRequest={({ url, isTopFrame }) => {
           const allowed = isAllowedSpotifyLoginNavigation(url, isTopFrame);
+          if (scope) {
+            const frame = isTopFrame === true ? 'main' : isTopFrame === false ? 'other' : 'unknown';
+            record(`policy-${frame}-${allowed ? 'allow' : 'deny'}`);
+          }
           if (allowed && isTopFrame !== false) documentUrl.current = url;
           return allowed;
         }}
         onNavigationStateChange={({ url }) => { documentUrl.current = url; }}
         onLoad={event => {
-          if (!native || completed.current || verification.current || event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) return;
+          record('load-finished');
+          if (!native || completed.current || verification.current || event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) {
+            record('cookie-check-skipped');
+            return;
+          }
+          record('cookie-check-matched');
           const current = attempt.current;
           // Retain the native event before the asynchronous cookie lookup.
           const message = {
@@ -79,14 +119,16 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
           const { signal } = controller;
           void (async () => {
             try {
-              const bearer = await fetchSpotifyBearer(signal, true, true);
-              if (attempt.current !== current || signal.aborted) return;
+              const bearer = await fetchSpotifyBearer(signal, true, true, scope ? record : undefined);
+              if (attempt.current !== current || signal.aborted) { record('verification-superseded'); return; }
+              record(bearer ? 'bearer-present' : 'bearer-empty');
               if (!bearer) { setError(true); return; }
               completed.current = true;
-              if (await finishSpotifyLogin(loginRevision, bearer, signal)) onMessage?.(message);
+              if (await finishSpotifyLogin(loginRevision, bearer, signal, scope ? record : undefined)) onMessage?.(message);
               else completed.current = false;
             } catch {
               if (attempt.current === current && !signal.aborted) {
+                record('verification-failed');
                 completed.current = false;
                 setError(true);
               }
@@ -100,12 +142,14 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
         domStorageEnabled
         javaScriptEnabled
         setSupportMultipleWindows={false}
-        onError={() => setError(true)}
+        onError={() => { record('load-error'); setError(true); }}
         onHttpError={({ nativeEvent }) => {
+          if (scope) record(nativeEvent.statusCode >= 400 && nativeEvent.statusCode < 500 ? 'http-4xx' :
+            nativeEvent.statusCode >= 500 && nativeEvent.statusCode < 600 ? 'http-5xx' : 'http-other');
           if (nativeEvent.statusCode >= 400) setError(true);
         }}
-        onContentProcessDidTerminate={() => setError(true)}
-        onRenderProcessGone={() => setError(true)}
+        onContentProcessDidTerminate={() => { record('process-exited'); setError(true); }}
+        onRenderProcessGone={() => { record('process-exited'); setError(true); }}
         onMessage={event => {
           // iOS may omit the message URL. Challenge pages may navigate here,
           // but only Accounts/the player may report a session or token.

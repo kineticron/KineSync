@@ -17,11 +17,16 @@ import { usePlaybackStore } from "@/store/playback-store";
 import type { PreviewPlaybackAnchor } from "@/components/lyrics/use-playback-timeline-clock";
 import { DEMO_LYRICS } from "@/lib/onboarding-demo-lyrics";
 
+const diagnosticsEnabled = typeof process !== 'undefined' && process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const diagnostics = diagnosticsEnabled ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')) : undefined;
+
 const PREVIEW_DURATION_MS = 25000;
 
 export function RendererPreview({ active, sideBySide = false }: { active: boolean; sideBySide?: boolean }) {
   const selected = usePlaybackStore((s) => s.lyricsStyle);
   const select = usePlaybackStore((s) => s.setLyricsStyle);
+  const [trace] = useState(() => diagnostics?.deviceDiagnostics?.beginPreview());
   const [playback, setPlayback] = useState<PreviewPlaybackAnchor | null>(null);
   const [foreground, setForeground] = useState(
     AppState.currentState === "active",
@@ -30,6 +35,16 @@ export function RendererPreview({ active, sideBySide = false }: { active: boolea
   const landscape = width > height;
   const insets = useSafeAreaInsets();
   const running = active && foreground;
+  useEffect(() => {
+    trace?.record('fixture-lines', DEMO_LYRICS.length);
+    return () => trace?.record('preview-ended');
+  }, [trace]);
+  useEffect(() => { trace?.record(foreground ? 'foreground' : 'background'); }, [foreground, trace]);
+  useEffect(() => { trace?.record(active ? 'active' : 'inactive'); }, [active, trace]);
+  useEffect(() => {
+    trace?.record(selected === 'amll' ? 'style-amll' : 'style-spicy');
+    if (!running || !playback) trace?.record('static-sample');
+  }, [selected, running, playback, trace]);
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) =>
       setForeground(state === "active"),
@@ -44,12 +59,13 @@ export function RendererPreview({ active, sideBySide = false }: { active: boolea
     }
     let timer: ReturnType<typeof setTimeout>;
     const restart = () => {
+      trace?.record('demo-anchor');
       setPlayback({ anchorPositionMs: 0, anchorMonotonicMs: performance.now(), isPlaying: true });
       timer = setTimeout(restart, PREVIEW_DURATION_MS);
     };
     restart();
     return () => clearTimeout(timer);
-  }, [running]);
+  }, [running, trace]);
   const previewProps = playback && {
     demoLyrics: DEMO_LYRICS,
     demoPlayback: playback,
@@ -103,9 +119,14 @@ export function RendererPreview({ active, sideBySide = false }: { active: boolea
                 color={selected === style ? Design.accent : Design.muted}
               />
             </MotionPressable>
-            <View style={styles.lyrics}>
+            <View style={styles.lyrics} onLayout={trace && diagnostics && selected === style
+              ? event => {
+                const layout = event?.nativeEvent?.layout;
+                trace.record(diagnostics.layoutPhase(layout?.width, layout?.height));
+              }
+              : undefined}>
               {running && previewProps && selected === style ? (
-                <RustLyricsView {...previewProps} demoStyle={style} />
+                <RustLyricsView {...previewProps} demoStyle={style} diagnosticPreview={trace} />
               ) : (
                 <View style={styles.sample}>
                   {DEMO_LYRICS.slice(0, 2).map((line) => (

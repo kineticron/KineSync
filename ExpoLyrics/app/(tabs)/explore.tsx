@@ -97,6 +97,10 @@ function sanitizeNumberInput(value: string, fallback = 0) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+const diagnosticsEnabled = typeof process !== 'undefined' && process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const DiagnosticsButton = diagnosticsEnabled ? (require('@/components/ui/device-diagnostics-button') as typeof import('@/components/ui/device-diagnostics-button')).DeviceDiagnosticsButton : undefined;
+
 function SettingSection({ title, children, collapsible = false }: SettingSectionProps) {
   const [expanded, setExpanded] = useState(false);
   return (
@@ -632,6 +636,8 @@ export default function BridgeSettingsScreen() {
               </SettingSection> : null}
 
               {playbackMode === 'mobile' ? <View style={styles.divider} /> : null}
+
+              {DiagnosticsButton && <DiagnosticsButton />}
 
               <SettingSection title="Translations">
                 <View style={styles.sectionToggle}>

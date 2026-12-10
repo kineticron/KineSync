@@ -9,6 +9,7 @@ export KINESYNC_RENDERER=loom KINESYNC_ISOLATED_LYRICS_LAB=0 KINESYNC_IOS_BUILD_
 export EXPO_NO_TELEMETRY=1 RUST_PREBUILT_DIR="$RUNNER_TEMP/loom-release-rust"
 export CI_EVIDENCE_DIR="$output" CARGO_TARGET_DIR="$RUNNER_TEMP/loom-release-cargo"
 unset SKIP_BUNDLING EXPO_PUBLIC_LYRICS_LAB
+unset EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA
 toolchain=$(node -p 'require("./scripts/ios-dev-ci/config.json").rust.toolchain')
 target=$(node -p 'require("./scripts/ios-dev-ci/config.json").rust.target')
 derivation="$RUNNER_TEMP/loom-release-derived"
@@ -33,9 +34,13 @@ derivation="$RUNNER_TEMP/loom-release-derived"
   npm run typecheck
   # The app's test harness expects stock React Native modules.
   KINESYNC_RENDERER=fabric npm test
+  node --test scripts/check-device-diagnostics.cjs
 ) 2>&1 | tee "$output/app-checks.log"
 
 # Catch full-app Loom compiler failures before building Rust or Xcode targets.
+diagnostics_sha=$(git rev-parse HEAD)
+[[ $diagnostics_sha =~ ^[a-f0-9]{40}$ ]]
+export EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS=1 EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA="$diagnostics_sha"
 bundle_check="$RUNNER_TEMP/loom-release-bundle-check"
 mkdir -p "$bundle_check/assets"
 (
@@ -45,6 +50,8 @@ mkdir -p "$bundle_check/assets"
     --entry-file node_modules/expo-router/entry.js --platform ios --dev false --minify false \
     --bundle-output "$bundle_check/main.jsbundle" --assets-dest "$bundle_check/assets"
   test -s "$bundle_check/main.jsbundle"
+  grep -Fq 'Export diagnostics' "$bundle_check/main.jsbundle"
+  grep -Fq "$diagnostics_sha" "$bundle_check/main.jsbundle"
 ) 2>&1 | tee "$output/production-bundle-check.log"
 
 rustup toolchain install "$toolchain" --profile minimal --target "$target" --component llvm-tools-preview 2>&1 | tee "$output/rust-toolchain.log"
@@ -120,6 +127,7 @@ ditto -c -k --sequesterRsrc --keepParent "$stage/Payload" "$ipa"
 python3 - "$ipa" "$app/main.jsbundle" <<'PY' > "$output/ipa-verification.json"
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from zipfile import ZipFile
@@ -135,6 +143,7 @@ with ZipFile(ipa) as archive:
     # Hermes magic is emitted by the Release Xcode bundle phase.
     assert data[:8] == bytes.fromhex('c61fbc03c103191f'), 'Packaged bundle is not Hermes bytecode'
     assert b'loomRenderer' in data, 'Packaged bundle is missing the Loom renderer marker'
+    assert b'Export diagnostics' in data and os.environ['EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA'].encode('ascii') in data
     print(json.dumps({'configuration': 'Release', 'entry': entries[0], 'bytes': len(data),
                       'sha256': hashlib.sha256(data).hexdigest(), 'hermes_bytecode': True}, indent=2))
 PY

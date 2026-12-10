@@ -3,6 +3,7 @@ import { fetch as nativeFetch } from 'expo/fetch';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import { requireOptionalNativeModule } from 'expo-modules-core';
+import type { AuthObserver, AuthPhase } from '../device-diagnostics';
 import {
   readSpotifyCredentialBarrier, saveMobileLyricsSettings,
   SPOTIFY_LOGOUT_TOMBSTONE, SPOTIFY_VERIFIED_BEARER_KEY,
@@ -184,7 +185,10 @@ function assertActive(signal: AbortSignal, revision: number) {
   if (signal.aborted || revision !== cookieRevision) throw new Error('Spotify session request interrupted.');
 }
 
-export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, interactive = false): Promise<AcquiredSpotifyBearer | null> {
+export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, interactive = false, observer?: AuthObserver): Promise<AcquiredSpotifyBearer | null> {
+  function observe(phase: AuthPhase) {
+    try { if (interactive) observer?.(phase); } catch { /* Diagnostics cannot affect credentials. */ }
+  }
   assertActive(signal, cookieRevision);
   const revision = cookieRevision;
   if (!interactive && await readSpotifyCredentialBarrier()) throw new Error('Spotify credentials are blocked.');
@@ -192,8 +196,16 @@ export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, in
   const cached = interactive ? null : await cachedSpotifyBearer();
   assertActive(signal, revision);
   if (!force && cached && cached.expiresAt > Date.now() + RENEWAL_MARGIN_MS) return { ...cached, fromCache: true };
-  const spDc = await readSpotifyCookie(force || interactive, signal);
+  observe('cookie-start');
+  let spDc: Awaited<ReturnType<typeof readSpotifyCookie>>;
+  try {
+    spDc = await readSpotifyCookie(force || interactive, signal);
+  } catch (error) {
+    observe('cookie-failed');
+    throw error;
+  }
   assertActive(signal, revision);
+  observe(spDc ? 'cookie-present' : 'cookie-empty');
   if (!spDc) return null;
   if (!/^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/.test(spDc)) {
     throw new Error('Invalid Spotify cookie.');
@@ -217,6 +229,7 @@ export async function fetchSpotifyBearer(signal: AbortSignal, force: boolean, in
     totpServer: serverTime === undefined ? 'unavailable' : totp(serverTime),
     totpVer: TOTP_VERSION,
   });
+  observe('exchange-start');
   const response = await nativeFetch(`${TOKEN_URL}?${query}`, {
     signal,
     credentials: 'omit',
