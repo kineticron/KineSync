@@ -104,6 +104,22 @@ jobs:
             echo 'EXPO_NO_TELEMETRY=1'
           } >> "$GITHUB_ENV"
 
+      - name: Fetch historical Loom test inputs
+        if: github.ref == 'refs/heads/loom-spike'
+        run: |
+          set -euo pipefail
+          # Fast lyric loading, artwork history, and device diagnostics fixture commits.
+          git -c protocol.version=2 fetch --no-tags --no-write-fetch-head --depth=1 origin \
+            b8342083c617a56cebe18822ce589ce12a34d515 \
+            cee743904c5c8280b77fa2e9d2ce4fd630704064 \
+            3e2ba4169655bcf7ed8d5de0a0a39499de43dddb \
+            9b6ee5c2f186c3fb4e36ab8dc6c5cd5ce515b081 \
+            c0c27dc5264e2744039acf143f16f6defc88c226 \
+            b6dd6eb198e697f5a8f060d1973cb6e511161864 \
+            630b3f75146f6dad7f49cd98284f72f1d0cdc0e2 \
+            e570f4db099174f4c15b27d7a27b21227d85c0fd
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
       - name: Setup Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
