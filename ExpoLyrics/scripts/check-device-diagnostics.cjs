@@ -137,12 +137,20 @@ test('share dismissal, presentation and cleanup failures release the global guar
   assert.equal(JSON.stringify(h.alerts).includes(secret), false);
 });
 
-function authHarness(active = true, { baseline, compiled, platform = 'ios' } = {}) {
+function authHarness(active = true, { baseline, compiled, platform = 'ios', renderer } = {}) {
   const host = createComponentHost({ effects: true });
   const storage = new Map(), credentials = new Map(), writes = [];
-  const control = { clear: async () => {}, exchange: async () => {}, document: async () => [1, 3, 1, 1] };
+  const cookieReads = [], tokenRequests = [];
+  const control = {
+    clear: async () => {}, cookie: async () => secret, exchange: async () => false,
+    writeStorage: async () => {},
+    document: async () => [1, 3, 1, 1],
+  };
   const activations = [];
-  const injections = { AbortController, URL, URLSearchParams, process: { env: active ? env : {} }, globalThis: {} };
+  const injections = {
+    AbortController, URL, URLSearchParams, process: { env: active ? env : {} },
+    globalThis: renderer ? { nativeFabricUIManager: { loomSettings: { jsRenderer: renderer } } } : {},
+  };
   const mocks = {
     react: host.react, 'react/jsx-runtime': jsxRuntime,
     'react-native': { ...native, Platform: { OS: platform } }, 'react-native-webview': { WebView: 'WebView' },
@@ -153,7 +161,11 @@ function authHarness(active = true, { baseline, compiled, platform = 'ios' } = {
     } },
     '@react-native-async-storage/async-storage': {
       getItem: async key => storage.get(key) ?? null,
-      setItem: async (key, value) => { storage.set(key, value); writes.push([key, value]); },
+      setItem: async (key, value) => {
+        await control.writeStorage(key, value);
+        storage.set(key, value);
+        writes.push([key, value]);
+      },
       removeItem: async key => { storage.delete(key); },
     },
     'expo-secure-store': {
@@ -162,17 +174,21 @@ function authHarness(active = true, { baseline, compiled, platform = 'ios' } = {
       deleteItemAsync: async key => { credentials.delete(key); },
     },
     'expo-modules-core': { requireOptionalNativeModule: () => ({
-      spotifyLoginCookie: async () => secret,
+      spotifyLoginCookie: async (...args) => {
+        cookieReads.push(args);
+        return control.cookie();
+      },
       clearSpotifyLoginCookie: () => control.clear(),
       diagnosticActivateRuntime: async id => { activations.push(['runtime', id]); },
       diagnosticActivateLogin: async (token, active) => { activations.push([active ? 'login' : 'retire', token]); },
       diagnosticWebViewDocument: () => control.document(),
     }) },
     'expo/fetch': { fetch: async (url, options) => {
-      await control.exchange(options.signal);
+      tokenRequests.push({ url, options });
+      const isAnonymous = (await control.exchange(options.signal)) === true;
       return {
         ok: true, status: 200, url, redirected: false, headers: new Headers(),
-        json: async () => ({ isAnonymous: false, accessToken: secret, accessTokenExpirationTimestampMs: Date.now() + 600_000 }),
+        json: async () => ({ isAnonymous, accessToken: secret, accessTokenExpirationTimestampMs: Date.now() + 600_000 }),
       };
     } },
   };
@@ -196,6 +212,7 @@ function authHarness(active = true, { baseline, compiled, platform = 'ios' } = {
   const render = () => nodes(host.render(SpotifyLoginWebView, { onMessage: () => completed++ }));
   return {
     control, credentials, writes, store, diagnostics, previousDiagnostics, activations, SPOTIFY_COOKIE_CHECK_URL,
+    cookieReads, tokenRequests, storage,
     render, webview: () => render().find(n => n.type === 'WebView'),
     unmount: host.unmount, completed: () => completed,
     loadComplete: props => props.onLoad({ nativeEvent: { url: SPOTIFY_COOKIE_CHECK_URL, headers: { secret } } }),
@@ -426,6 +443,188 @@ test('actual auth callback preserves baseline exchange, durable writes and URL a
   assert(token.length <= 24 && /^\d+$/.test(token.slice(17)) && Number(token.slice(17)) <= 1_000_000);
   assert.equal(current.webview().props.nativeConfig.props.testID, 'kinesync-login-' + token);
   assert.equal(JSON.stringify(data).includes(secret), false);
+});
+
+async function loadLogin(h) {
+  h.render();
+  await flush();
+  return h.webview().props;
+}
+
+function finishLoad(props, url) {
+  props.onLoad({ nativeEvent: { url } });
+}
+
+const playerUrl = 'https://open.spotify.com/';
+
+function assertSignedOut(h) {
+  assert.equal(h.store.useSpotifySessionStore.getState().signedIn, false);
+  assert.equal(h.storage.get(durableMarker), 'true');
+  assert.equal(h.completed(), 0);
+}
+
+test('Loom iOS player load enters the fixed cookie exchange and commits once', async () => {
+  const baseline = process.env.KINESYNC_AUTH_GUARD_BASELINE;
+  const compiled = baseline ? transpileBaseline('components/spotify-login-webview.tsx', baseline) : undefined;
+  const settings = { compiled, renderer: 'loom' };
+  const exact = authHarness(false, settings);
+  exact.loadComplete(await loadLogin(exact));
+  await flush();
+  assert.equal(exact.completed(), 1, 'exact endpoint is the positive control');
+  for (const [active, url] of [[true, playerUrl], [false, 'https://open.spotify.com:443/api/server-time?fixture=1#ready']]) {
+    const h = authHarness(active, settings);
+    const props = await loadLogin(h);
+    const exchange = deferred();
+    const cookie = 'fixture-session-cookie';
+    h.control.cookie = async () => cookie;
+    h.control.exchange = () => exchange.promise;
+    finishLoad(props, 'https://accounts.spotify.com/login');
+    await flush();
+    assert.deepEqual(h.cookieReads, []);
+    finishLoad(props, url);
+    finishLoad(props, url);
+    await flush();
+    assert.deepEqual(h.cookieReads, [[]], 'the finished player URL must start one argument-free cookie read');
+    assert.equal(h.tokenRequests.length, 1);
+    const [{ url: requestUrl, options }] = h.tokenRequests;
+    const tokenUrl = new URL(requestUrl);
+    assert.equal(tokenUrl.origin + tokenUrl.pathname, 'https://open.spotify.com/api/token');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.headers.Cookie, `sp_dc=${cookie}`);
+    assertSignedOut(h);
+    if (active) {
+      const entries = JSON.parse(h.diagnostics.snapshot()).auth.entries;
+      const matched = entries.findIndex(event => event.phase === 'guard-matched');
+      assert.deepEqual(entries[matched].counts, [15, 17, 3]);
+      const phases = entries.slice(matched + 1).map(event => event.phase);
+      assert(phases.indexOf('cookie-check-matched') >= 0);
+      assert(phases.indexOf('cookie-start') > phases.indexOf('cookie-check-matched'));
+    }
+    exchange.resolve(false);
+    await flush();
+    assert.equal(h.store.useSpotifySessionStore.getState().signedIn, true);
+    assert.deepEqual(h.writes.filter(([key]) => key === durableMarker).map(([, value]) => value), ['true', 'false']);
+    assert([...h.credentials.values()].some(value => value.includes(secret)));
+    finishLoad(props, url);
+    await flush();
+    assert.deepEqual(h.cookieReads, [[]]);
+    assert.equal(h.completed(), 1);
+  }
+});
+
+test('Loom iOS player guard rejects untrusted finish URLs without falling back to navigation state', async () => {
+  const h = authHarness(false, { renderer: 'loom' });
+  const props = await loadLogin(h);
+  assert(props.onShouldStartLoadWithRequest({ url: playerUrl, isTopFrame: true }));
+  props.onNavigationStateChange({ url: playerUrl });
+  for (const url of [
+    'https://accounts.spotify.com/login', 'https://challenge.spotify.com/verify', 'http://open.spotify.com/',
+    'https://open.spotify.com.evil.invalid/', 'https://sub.open.spotify.com/',
+    'https://open.spotify.com@evil.invalid/', 'https://user:pass@open.spotify.com/',
+    'https://@open.spotify.com/', 'https://open.spotify.com:444/', 'https://open.spotify.com\\@evil.invalid/',
+    'https://open.spotify.com/a\\b', 'https://open.spotify.com/a b', 'https://open.spotify.com/a\nb',
+    'https://open.spotify.com/\n', 'https://open.spotify.com/a\x7fb', 'https://open.spotify.com/a\x85b',
+    'spotify:open.spotify.com', '//open.spotify.com/', 'https:///open.spotify.com',
+    'https://open%2espotify.com/', 'https://open.spotify.com./', 'malformed', undefined, '', 10,
+  ]) {
+    finishLoad(props, url);
+    await flush();
+    assert.deepEqual(h.cookieReads, [], String(url));
+  }
+  assert.deepEqual(h.tokenRequests, []);
+  assertSignedOut(h);
+});
+
+test('player loads cannot sign in with an empty cookie or anonymous bearer', async () => {
+  for (const emptyCookie of [true, false]) {
+    const h = authHarness(false, { renderer: 'loom' });
+    if (emptyCookie) h.control.cookie = async () => null;
+    h.control.exchange = async () => true;
+    finishLoad(await loadLogin(h), playerUrl);
+    await flush();
+    assert.deepEqual(h.cookieReads, [[]]);
+    assert.equal(h.tokenRequests.length, emptyCookie ? 0 : 1);
+    assertSignedOut(h);
+  }
+});
+
+test('Loom iOS player eligibility retires with retry and unmount', async () => {
+  for (const retry of [true, false]) {
+    const h = authHarness(false, { renderer: 'loom' });
+    const old = await loadLogin(h);
+    const exchange = deferred();
+    h.control.exchange = () => exchange.promise;
+    finishLoad(old, playerUrl);
+    await flush();
+    assert.equal(h.tokenRequests.length, 1);
+    if (retry) {
+      h.render().find(node => node.type === 'Retry').props.onPress();
+      await loadLogin(h);
+    } else {
+      assert.equal(h.store.cancelSpotifyLogin(), true);
+      h.unmount();
+    }
+    assert(h.tokenRequests[0].options.signal.aborted);
+    exchange.resolve(false);
+    await flush();
+    finishLoad(old, playerUrl);
+    await flush();
+    assert.deepEqual(h.cookieReads, [[]], 'retired callback cannot start another cookie read');
+    assert.equal(h.tokenRequests.length, 1);
+    assertSignedOut(h);
+    if (retry) {
+      finishLoad(h.webview().props, playerUrl);
+      await flush();
+      assert.equal(h.store.useSpotifySessionStore.getState().signedIn, true);
+      assert.equal(h.completed(), 1);
+    }
+  }
+});
+
+test('a callback retired during the commit lock cannot probe after commit fails', async () => {
+  const h = authHarness(false, { renderer: 'loom' });
+  const props = await loadLogin(h);
+  const markerWrite = deferred();
+  h.control.writeStorage = (key, value) => key === durableMarker && value === 'false' ? markerWrite.promise : undefined;
+  finishLoad(props, playerUrl);
+  await flush();
+  assert(h.store.useSpotifySessionStore.getState().loginCommitting);
+  h.unmount();
+  assert.equal(h.tokenRequests[0].options.signal.aborted, false);
+  markerWrite.reject(Error('fixture marker write rejected'));
+  await flush();
+  assert.equal(h.store.useSpotifySessionStore.getState().loginCommitting, false);
+  finishLoad(props, playerUrl);
+  await flush();
+  assert.deepEqual(h.cookieReads, [[]]);
+  assertSignedOut(h);
+});
+
+test('Fabric iOS and Android retain exact native auth and web retains message auth', async () => {
+  for (const settings of [{ platform: 'ios' }, { platform: 'ios', renderer: 'fabric' }, { platform: 'android', renderer: 'loom' }]) {
+    const h = authHarness(false, settings);
+    const props = await loadLogin(h);
+    finishLoad(props, playerUrl);
+    await flush();
+    assert.deepEqual(h.cookieReads, []);
+    assertSignedOut(h);
+    h.loadComplete(props);
+    await flush();
+    assert.equal(h.completed(), 1);
+  }
+  const web = authHarness(false, { platform: 'web', renderer: 'loom' });
+  const props = await loadLogin(web);
+  finishLoad(props, playerUrl);
+  web.loadComplete(props);
+  await flush();
+  assertSignedOut(web);
+  props.onMessage({ nativeEvent: { url: playerUrl, data: '{"type":"signedIn","signedIn":true}' } });
+  await flush();
+  assert.equal(web.store.useSpotifySessionStore.getState().signedIn, true);
+  assert.equal(web.completed(), 1);
+  assert.deepEqual(web.cookieReads, []);
+  assert.deepEqual(web.tokenRequests, []);
 });
 
 test('Web browser still skips the native exchange and sends no diagnostic native props', async () => {

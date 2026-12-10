@@ -20,6 +20,21 @@ const diagnostics = Platform.OS === 'ios' && typeof process !== 'undefined' &&
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')) : undefined;
 
+function isLoomIos(): boolean {
+  if (Platform.OS !== 'ios') return false;
+  // Read the same native setting as the pinned Loom renderer selector.
+  const { nativeFabricUIManager } = globalThis as typeof globalThis & {
+    nativeFabricUIManager?: { loomSettings?: { jsRenderer?: string } };
+  };
+  return nativeFabricUIManager?.loomSettings?.jsRenderer === 'loom';
+}
+
+function isSpotifyPlayerLoad(url: unknown): boolean {
+  // eslint-disable-next-line no-control-regex
+  return typeof url === 'string' && !/[\\\s\x00-\x1f\x7f-\x9f]/.test(url) &&
+    /^https:\/\/open\.spotify\.com(?::443)?(?:[/?#]|$)/i.test(url);
+}
+
 export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage'>) {
   const committing = useSpotifySessionStore(state => state.loginCommitting);
   const [generation, setGeneration] = useState(0);
@@ -74,6 +89,7 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
     setGeneration(value => value + 1);
   };
 
+  const renderedAttempt = attempt.current;
   const scope = trace.current;
   const record = (phase: AuthPhase) => { if (scope && trace.current === scope) scope.record(phase); };
   const activateProbe = () => {
@@ -125,9 +141,16 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
           if (!native) reason = 0;
           else if (completed.current) reason = 1;
           else if (verification.current) reason = 2;
-          else if (scope && trace.current === scope) {
-            if ((comparedUrl = event.nativeEvent.url) !== SPOTIFY_COOKIE_CHECK_URL) reason = 3;
-          } else if (event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) reason = 3;
+          else {
+            const loom = isLoomIos();
+            if (loom || (scope && trace.current === scope)) {
+              comparedUrl = event.nativeEvent.url;
+              // Cleanup retires the document even when a durable commit keeps the attempt alive.
+              if (comparedUrl !== SPOTIFY_COOKIE_CHECK_URL &&
+                  (!loom || renderedAttempt !== attempt.current || documentProbe.current.retired ||
+                   !isSpotifyPlayerLoad(comparedUrl))) reason = 3;
+            } else if (event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) reason = 3;
+          }
           if (scope && trace.current === scope) {
             diagnostics?.recordCookieGuard(scope, event, SPOTIFY_COOKIE_CHECK_URL, reason,
               native, completed.current, verification.current !== null, comparedUrl);
