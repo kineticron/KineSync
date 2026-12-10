@@ -77,6 +77,18 @@ public final class KineSyncRustLyricsModule: Module {
         }
       }
     }.runOnQueue(.main)
+    AsyncFunction("diagnosticActivateRuntime") { (id: String) in
+      MainActor.assumeIsolated { DeviceViewDiagnostics.activateRuntime(id) }
+    }.runOnQueue(.main)
+    AsyncFunction("diagnosticActivateLogin") { (token: String, active: Bool) in
+      MainActor.assumeIsolated { DeviceViewDiagnostics.activateLogin(token, active: active) }
+    }.runOnQueue(.main)
+    AsyncFunction("diagnosticWebViewDocument") { (promise: Promise) in
+      MainActor.assumeIsolated { DeviceViewDiagnostics.readDocument(promise) }
+    }.runOnQueue(.main)
+    AsyncFunction("diagnosticViewSnapshot") { () -> [Int] in
+      MainActor.assumeIsolated { DeviceViewDiagnostics.snapshot() }
+    }.runOnQueue(.main)
     Function("abiVersion") { kr_abi_version() }
     Function("contentTransitionAvailable") { true }
     Function("monotonicMs") { CACurrentMediaTime() * 1000 }
@@ -92,6 +104,9 @@ public final class KineSyncRustLyricsModule: Module {
       #else
       Events("onStatus")
       #endif
+      Prop("diagnosticScope") { (view: KineSyncRustLyricsView, value: String?) in
+        view.setDiagnosticScope(value)
+      }
       Prop("trackJson") { (view: KineSyncRustLyricsView, value: String) in view.setTrack(value) }
       Prop("active") { (view: KineSyncRustLyricsView, value: Bool) in view.setActive(value) }
       #if DEBUG
@@ -1038,6 +1053,249 @@ private final class CallbackTrace {
 }
 #endif
 
+// Main-queue only. Retain no views, URLs, document objects or account data.
+@MainActor
+private enum DeviceViewDiagnostics {
+  private static var runtime: String?
+  private static var login: String?
+  private static weak var previousWeb: WKWebView?
+  private static weak var retiredWeb: WKWebView?
+  private static weak var rust: KineSyncRustLyricsView?
+  private static var documentTicket: UInt64 = 0
+  private static var pendingDocument: (ticket: UInt64, promise: Promise)?
+  private static var documentPending: Bool { pendingDocument != nil }
+  private static var remainingReads = 0
+
+  static func activateRuntime(_ id: String) {
+    guard id.utf8.count == 16, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+          runtime != id else { return }
+    runtime = id
+    login = nil
+    retiredWeb = previousWeb ?? retiredWeb
+    previousWeb = nil
+    rust = nil
+    remainingReads = 0
+    // A replaced runtime invalidates the reply, but does not cancel WebKit's pending call.
+  }
+
+  static func scope(_ token: String) -> Int? {
+    guard let runtime, token.utf8.count <= 24, token.hasPrefix(runtime + "-"),
+          let scope = Int(token.dropFirst(17)), (1...1_000_000).contains(scope),
+          token == runtime + "-" + String(scope) else { return nil }
+    return scope
+  }
+
+  static func activateLogin(_ token: String, active: Bool) {
+    guard scope(token) != nil else { return }
+    if active {
+      guard login != token else { return }
+      login = token
+      remainingReads = 4
+    } else {
+      guard login == token else { return }
+      login = nil
+      remainingReads = 0
+    }
+    retiredWeb = previousWeb ?? retiredWeb
+    previousWeb = nil
+  }
+
+  static func registerRust(_ view: KineSyncRustLyricsView, token: String?) {
+    if let token, scope(token) != nil { rust = view }
+    else if rust === view { rust = nil }
+  }
+
+  private static func hostClass(_ web: WKWebView) -> Int {
+    guard let url = web.url, url.scheme == "https",
+          url.port == nil || url.port == 443 else { return 0 }
+    switch url.host?.lowercased() {
+    case "accounts.spotify.com": return 1
+    case "open.spotify.com": return 2
+    case "challenge.spotify.com": return 3
+    default: return 0
+    }
+  }
+
+  // 0 inactive, 1 marker, 2 unique foreground fallback, 3 unassociated,
+  // 4 ambiguous, 5 budget exceeded, 6 previously associated and detached,
+  // 7 exact marker found before budget exhaustion (search incomplete).
+  private static func locate() -> (Int, UIView?, WKWebView?) {
+    guard let login else { return (0, nil, nil) }
+    let marker = "kinesync-login-" + login
+    var visited = 0
+    var windows = 0
+    var limited = false
+    var markedHosts = 0
+    var markedCount = 0
+    var totalCount = 0
+    var marked: (UIView, WKWebView)?
+    var uniqueForeground: WKWebView?
+    func visit(_ view: UIView, depth: Int, host: UIView?, foregroundContent: Bool,
+               fallbackContent: Bool = false, skip: UIView? = nil) {
+      if view === skip { return }
+      guard visited < 2048, depth <= 32 else { limited = true; return }
+      visited += 1
+      var host = host
+      if foregroundContent && view.accessibilityIdentifier == marker {
+        markedHosts += 1
+        host = view
+      }
+      if let web = view as? WKWebView {
+        totalCount += 1
+        if fallbackContent { uniqueForeground = web }
+        if let host {
+          markedCount += 1
+          marked = (host, web)
+        }
+        return
+      }
+      if depth == 32 {
+        if !view.subviews.isEmpty { limited = true }
+        return
+      }
+      for child in view.subviews {
+        if visited >= 2048 { limited = true; break }
+        visit(child, depth: depth + 1, host: host, foregroundContent: foregroundContent,
+              fallbackContent: fallbackContent, skip: skip)
+      }
+    }
+    for case let scene as UIWindowScene in UIApplication.shared.connectedScenes where scene.activationState == .foregroundActive {
+      for window in scene.windows where window.isKeyWindow && !window.isHidden {
+        windows += 1
+        if windows > 4 || visited >= 2048 { limited = true; break }
+        var presented = window.rootViewController
+        for _ in 0..<32 {
+          guard let next = presented?.presentedViewController else { break }
+          presented = next
+        }
+        if presented?.presentedViewController != nil { limited = true }
+        let hasPresentation = presented !== window.rootViewController
+        if hasPresentation, let presented, !presented.isBeingDismissed, let top = presented.viewIfLoaded, top.window === window {
+          // Login lives in a native modal. Never fall back to a player underneath a dismissed login.
+          visit(top, depth: 0, host: nil, foregroundContent: true, fallbackContent: true)
+          visit(window, depth: 0, host: nil, foregroundContent: false, skip: top)
+        } else {
+          visit(window, depth: 0, host: nil, foregroundContent: !hasPresentation)
+        }
+      }
+      if windows > 4 || visited >= 2048 { break }
+    }
+    if markedHosts > 1 || markedCount > 1 { return (4, nil, nil) }
+    if let (host, web) = marked, web !== retiredWeb {
+      previousWeb = web
+      return (limited ? 7 : 1, host, web)
+    }
+    if limited { return (5, nil, nil) }
+    if markedHosts == 0 {
+      if totalCount > 1 { return (4, nil, nil) }
+      if let web = uniqueForeground, web !== retiredWeb, isLoginDocument(web) {
+        let state = visibility(web)
+        if state.hidden == 0 && state.alpha > 0 {
+          previousWeb = web
+          return (2, nil, web)
+        }
+      }
+    }
+    return (previousWeb.map { $0.window == nil } == true ? 6 : 3, nil, nil)
+  }
+
+  static func dimension(_ value: CGFloat) -> Int {
+    guard value.isFinite, value > 0 else { return 0 }
+    return Int(ceil(min(value, 2048) / 16))
+  }
+
+  private static func alphaClass(_ alpha: CGFloat) -> Int {
+    alpha <= 0 ? 0 : alpha < 0.99 ? 1 : 2
+  }
+
+  private static func isLoginDocument(_ web: WKWebView) -> Bool {
+    let host = hostClass(web)
+    return host == 1 || host == 2
+  }
+
+  private static func visibility(_ web: WKWebView) -> (hidden: Int, alpha: Int, clipping: Int) {
+    guard let window = web.window else { return (web.isHidden ? 1 : 0, alphaClass(web.alpha), 2) }
+    var rect = web.convert(web.bounds, to: window).intersection(window.bounds)
+    var effectiveAlpha: CGFloat = 1
+    var hidden = false
+    var current: UIView? = web
+    for _ in 0..<32 {
+      guard let view = current else { break }
+      hidden = hidden || view.isHidden
+      effectiveAlpha *= view.alpha
+      if view.clipsToBounds { rect = rect.intersection(view.convert(view.bounds, to: window)) }
+      current = view.superview
+    }
+    return (hidden ? 1 : 0, alphaClass(effectiveAlpha),
+            current != nil ? 2 : rect.isEmpty ? 1 : 0)
+  }
+
+  static func snapshot() -> [Int] {
+    let (association, host, web) = locate()
+    var result = [association, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, documentPending ? 1 : 0, 0, 0, 0, 0]
+    if let web {
+      let state = visibility(web)
+      result = [
+        association, hostClass(web), dimension(host?.frame.width ?? 0), dimension(host?.frame.height ?? 0),
+        dimension(web.bounds.width), dimension(web.bounds.height), web.window == nil ? 0 : 1,
+        state.hidden, state.alpha, state.clipping, web.isLoading ? 1 : 0,
+        web.estimatedProgress >= 1 ? 2 : web.estimatedProgress > 0 ? 1 : 0,
+        web.scrollView.contentSize.width > 0 && web.scrollView.contentSize.height > 0 ? 1 : 0,
+        documentPending ? 1 : 0, dimension(web.frame.width), dimension(web.frame.height),
+        web.isHidden ? 1 : 0, alphaClass(web.alpha),
+      ]
+    }
+    result += rust?.diagnosticSnapshot() ?? Array(repeating: 0, count: 15)
+    return result
+  }
+
+  static func readDocument(_ promise: Promise) {
+    guard let login, remainingReads > 0 else { promise.resolve([0, 0, 0, 0]); return }
+    remainingReads -= 1
+    let (association, _, selected) = locate()
+    guard !documentPending else { promise.resolve([association, 6, 0, 0]); return }
+    guard let web = selected, isLoginDocument(web) else {
+      promise.resolve([association, 7, 0, 0])
+      return
+    }
+    documentTicket &+= 1
+    let ticket = documentTicket
+    pendingDocument = (ticket, promise)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+      MainActor.assumeIsolated {
+        Self.finishDocument(ticket, [association, 5, 0, 0])
+      }
+    }
+    let script = """
+      (() => {
+        const s = document.readyState;
+        const b = document.body;
+        return [s === 'loading' ? 1 : s === 'interactive' ? 2 : s === 'complete' ? 3 : 4,
+                b ? 1 : 0, b && b.childElementCount > 0 ? 1 : 0];
+      })()
+      """
+    web.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak web] result in
+      MainActor.assumeIsolated {
+        guard Self.pendingDocument?.ticket == ticket else { return }
+        guard let web, Self.login == login, web.window?.windowScene?.activationState == .foregroundActive,
+              Self.isLoginDocument(web),
+              case let .success(payload) = result, let values = payload as? [Int], values.count == 3,
+              (1...4).contains(values[0]), (0...1).contains(values[1]), (0...1).contains(values[2]) else {
+          Self.finishDocument(ticket, [association, 0, 0, 0])
+          return
+        }
+        Self.finishDocument(ticket, [association] + values)
+      }
+    }
+  }
+
+  private static func finishDocument(_ ticket: UInt64, _ result: [Int]) {
+    guard let pending = pendingDocument, pending.ticket == ticket else { return }
+    pendingDocument = nil
+    pending.promise.resolve(result)
+  }
+}
+
 final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   let onStatus = EventDispatcher()
   #if DEBUG
@@ -1094,6 +1352,30 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   private var retryWork: DispatchWorkItem?
   private static let retryDelays: [TimeInterval] = [0.1, 0.2, 0.4, 0.8]
   private static let recoveryDelay: TimeInterval = 1.0
+  private var diagnosticScope: String?
+  private var diagnosticReadyGeneration: UInt64?
+  private var diagnosticRejectedPacket = false
+
+  func setDiagnosticScope(_ token: String?) {
+    if let token, DeviceViewDiagnostics.scope(token) != nil { diagnosticScope = token }
+    else { diagnosticScope = nil }
+    DeviceViewDiagnostics.registerRust(self, token: diagnosticScope)
+  }
+
+  func diagnosticSnapshot() -> [Int]? {
+    guard let token = diagnosticScope, let scope = DeviceViewDiagnostics.scope(token) else { return nil }
+    let packet = diagnosticRejectedPacket ? 2 : generation != 0 ? 1 : 0
+    // Existing main-queue draw completion sets displayedGeneration after a validated submission.
+    let submitted = owner != nil && generation != 0 && displayedGeneration == generation
+    return [
+      scope, window == nil ? 0 : 1, DeviceViewDiagnostics.dimension(bounds.width), DeviceViewDiagnostics.dimension(bounds.height),
+      DeviceViewDiagnostics.dimension(metal.bounds.width), DeviceViewDiagnostics.dimension(metal.bounds.height),
+      owner == nil ? 0 : 1, packet, anchor == nil ? 0 : 1, surfaceWaiting ? 1 : 0, failed ? 1 : 0,
+      owner != nil && diagnosticReadyGeneration == generation ? 1 : 0, submitted ? 1 : 0,
+      surfaceVisible ? 1 : 0, metal.isHidden ? 1 : 0,
+    ]
+  }
+
   private var displayedGeneration: UInt64 = 0
   private var surfaceWaiting = false
   private var failed = false
@@ -1169,6 +1451,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       session &+= 1
       let epoch = session
       displayedGeneration = 0
+      diagnosticReadyGeneration = nil
       failed = false; surfaceWaiting = false; metal.isHidden = true; markDirty()
       #if DEBUG
       rotationOwnerID = RotationTrace.shared.makeID()
@@ -1204,6 +1487,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         if event["state"] as? String == "ready" {
           self.markDirty()
           self.lifecycle()
+          if self.diagnosticScope != nil { self.diagnosticReadyGeneration = self.generation }
         }
         self.onStatus(event)
       }
@@ -1230,7 +1514,13 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   }
   func setTrack(_ value: String) {
     guard value.utf8.count <= 2_000_000,
-          let data = value.data(using: .utf8), let identity = try? JSONDecoder().decode(TrackIdentity.self, from: data), identity.generation > generation else { return }
+          let data = value.data(using: .utf8), let identity = try? JSONDecoder().decode(TrackIdentity.self, from: data) else {
+      if diagnosticScope != nil { diagnosticRejectedPacket = true }
+      return
+    }
+    guard identity.generation > generation else { return }
+    diagnosticRejectedPacket = false
+    diagnosticReadyGeneration = nil
     generation = identity.generation; sequence = 0; anchor = nil; animating = false
     reportedWakeSequence = 0
     ownershipEpoch = 0; ownershipFloor = 0; touchActive = false

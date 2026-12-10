@@ -637,7 +637,7 @@ export default function BridgeSettingsScreen() {
 
               {playbackMode === 'mobile' ? <View style={styles.divider} /> : null}
 
-              {DiagnosticsButton && <DiagnosticsButton />}
+              {DiagnosticsButton && <DiagnosticsButton origin="settings" />}
 
               <SettingSection title="Translations">
                 <View style={styles.sectionToggle}>

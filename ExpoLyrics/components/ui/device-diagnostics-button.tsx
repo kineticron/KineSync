@@ -3,24 +3,27 @@ import { useEffect } from 'react';
 import { File, Paths } from 'expo-file-system';
 import { isAvailableAsync, shareAsync } from 'expo-sharing';
 import { Design } from '@/constants/design';
-import { deviceDiagnostics, exportDeviceDiagnostics } from '@/lib/device-diagnostics';
+import { diagnosticBuild, diagnosticsForExport, exportDeviceDiagnostics, getDeviceDiagnostics, probeDiagnosticViews, type ExportOrigin } from '@/lib/device-diagnostics';
 
-export function DeviceDiagnosticsButton({ style, spotifyModalVisible }: { style?: StyleProp<ViewStyle>; spotifyModalVisible?: boolean }) {
+export function DeviceDiagnosticsButton({ origin, step, style, spotifyModalVisible }: { origin: ExportOrigin; step?: number; style?: StyleProp<ViewStyle>; spotifyModalVisible?: boolean }) {
   useEffect(() => {
-    if (!spotifyModalVisible || !deviceDiagnostics) return;
-    const trace = deviceDiagnostics.beginAuth();
-    trace.record('modal-open');
-    return () => trace.record('modal-closed');
+    if (!spotifyModalVisible) return;
+    const trace = getDeviceDiagnostics()?.beginAuth();
+    trace?.record('modal-open');
+    return () => trace?.record('modal-closed');
   }, [spotifyModalVisible]);
-  if (!deviceDiagnostics) return null;
-  const recorder = deviceDiagnostics;
+  if (!diagnosticBuild) return null;
   async function share() {
+    const recorder = diagnosticsForExport();
+    if (!recorder) return;
     let file: File | undefined;
-    const result = await exportDeviceDiagnostics(recorder, {
+    const result = await exportDeviceDiagnostics(recorder, origin, step, {
+      probe: probeDiagnosticViews,
       available: isAvailableAsync,
-      write: snapshot => {
-        file = new File(Paths.cache, 'kinesync-device-diagnostics.json');
-        file.create({ overwrite: true });
+      write: (snapshot, name) => {
+        const scratch = new File(Paths.cache, name);
+        scratch.create();
+        file = scratch;
         file.write(snapshot);
       },
       share: async () => {
@@ -29,6 +32,7 @@ export function DeviceDiagnosticsButton({ style, spotifyModalVisible }: { style?
       },
       cleanup: () => { if (file?.exists) file.delete(); },
     });
+    if (result === 'busy') Alert.alert('Diagnostics are busy', 'Try again after the current capture.');
     if (result === 'unavailable' || result === 'failed') {
       Alert.alert('Could not export diagnostics', 'Try again from Bridge settings.');
     }

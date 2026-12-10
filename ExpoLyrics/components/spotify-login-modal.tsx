@@ -11,16 +11,17 @@ import { SpotifyLoginWebView } from './spotify-login-webview';
 const enabled = typeof process !== 'undefined' &&
   process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const recorder = enabled ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')).deviceDiagnostics : undefined;
+const diagnostics = enabled ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')) : undefined;
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const DiagnosticsButton = recorder ? (require('@/components/ui/device-diagnostics-button') as typeof import('@/components/ui/device-diagnostics-button')).DeviceDiagnosticsButton : undefined;
+const DiagnosticsButton = enabled ? (require('@/components/ui/device-diagnostics-button') as typeof import('@/components/ui/device-diagnostics-button')).DeviceDiagnosticsButton : undefined;
 
 type SpotifyLoginModalProps = Pick<ComponentProps<typeof SpotifyLoginWebView>, 'onMessage'> & {
   visible: boolean;
+  diagnosticStep?: number;
   onClose: () => void;
 };
 
-export function SpotifyLoginModal({ visible, onClose, onMessage }: SpotifyLoginModalProps) {
+export function SpotifyLoginModal({ visible, onClose, onMessage, diagnosticStep }: SpotifyLoginModalProps) {
   const committing = useSpotifySessionStore(state => state.loginCommitting);
   const requestClose = () => {
     if (cancelSpotifyLogin()) onClose();
@@ -29,7 +30,7 @@ export function SpotifyLoginModal({ visible, onClose, onMessage }: SpotifyLoginM
     <Modal
       animationType="slide"
       visible={visible}
-      onShow={recorder ? () => recorder.beginAuth().record('modal-shown') : undefined}
+      onShow={diagnostics ? () => diagnostics.getDeviceDiagnostics()?.beginAuth().record('modal-shown') : undefined}
       onRequestClose={requestClose}
       supportedOrientations={['portrait', 'landscape-left', 'landscape-right']}
     >
@@ -47,7 +48,7 @@ export function SpotifyLoginModal({ visible, onClose, onMessage }: SpotifyLoginM
               >
                 <Ionicons name="close" size={21} color="#FFFFFF" />
               </MotionPressable>
-              {DiagnosticsButton && <DiagnosticsButton spotifyModalVisible={visible} />}
+              {DiagnosticsButton && <DiagnosticsButton origin="spotify-modal" step={diagnosticStep} spotifyModalVisible={visible} />}
             </View>
             <SpotifyLoginWebView onMessage={onMessage} />
           </SafeAreaView>

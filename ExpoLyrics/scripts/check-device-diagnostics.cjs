@@ -1,3 +1,7 @@
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+const vm = require('node:vm');
+const ts = require('typescript');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createStore } = require('zustand/vanilla');
@@ -45,12 +49,15 @@ function exportHarness(active = true) {
       isAvailableAsync: () => control.available(),
       shareAsync: async uri => { shares.push(files.get(uri)); await control.share(); },
     },
-  }, { process: { env: active ? env : {} } });
-  const { deviceDiagnostics, createDeviceDiagnostics } = load('lib/device-diagnostics.ts').exports;
+  }, { process: { env: active ? env : {} }, globalThis: {} });
+  const diagnostics = load('lib/device-diagnostics.ts').exports;
+  diagnostics.initializeDeviceDiagnostics();
+  const deviceDiagnostics = diagnostics.getDeviceDiagnostics();
+  const { createDeviceDiagnostics } = diagnostics;
   const { DeviceDiagnosticsButton } = load('components/ui/device-diagnostics-button.tsx').exports;
   return {
     deviceDiagnostics, createDeviceDiagnostics, control, writes, shares, deletions, alerts, files,
-    render: () => host.render(DeviceDiagnosticsButton, {}),
+    render: () => host.render(DeviceDiagnosticsButton, { origin: 'root' }),
   };
 }
 
@@ -73,8 +80,8 @@ test('actual share action freezes bounded redacted bytes, serializes taps and cl
   auth.record(secret);
   auth.record('prepare-requested', { url: secret });
   auth.record({ toString() { throw Error(secret); } });
-  assert.equal(JSON.parse(h.deviceDiagnostics.snapshot()).auth.coalesced, 1);
-  for (let i = 0; i < 70; i++) h.deviceDiagnostics.beginAuth().record('retry');
+  assert.equal(JSON.parse(h.deviceDiagnostics.snapshot()).auth.rejected, 3);
+  for (let i = 0; i < 140; i++) h.deviceDiagnostics.beginAuth().record('retry');
   for (let i = 0; i < 40; i++) auth.record(i % 2 ? 'load-start' : 'load-finished');
   const preview = h.deviceDiagnostics.beginPreview();
   preview.record('packet-present', Infinity, 5, 5);
@@ -96,15 +103,16 @@ test('actual share action freezes bounded redacted bytes, serializes taps and cl
   assert(Buffer.byteLength(h.writes[0]) <= 32 * 1024);
   const snapshot = JSON.parse(h.writes[0]);
   assert.equal(snapshot.build, build);
-  assert.equal(snapshot.auth.entries.length, 64);
+  assert.equal(snapshot.auth.entries.length, 128);
   assert(snapshot.auth.dropped > 0);
-  assert(snapshot.auth.coalesced >= 1);
   assert.equal(snapshot.preview.dropped, 0);
   assert.deepEqual(snapshot.preview.entries.map(({ phase, counts }) => [phase, counts]),
     [['packet-present', [5, 5, 5]], ['presented', []]]);
-  assert.deepEqual(h.deletions, ['cache/kinesync-device-diagnostics.json']);
+  assert.match(h.deletions[0], /^cache\/kinesync-diagnostics-[0-9a-f]{16}-\d+\.json$/);
+  assert.equal(h.deletions.length, 1);
   assert.deepEqual([...h.files.keys()], ['cache/existing-user-file']);
-  assert.deepEqual(h.alerts, []);
+  assert.equal(h.alerts.length, 1);
+  assert.equal(h.alerts[0][0], 'Diagnostics are busy');
 });
 
 test('share dismissal, presentation and cleanup failures release the global guard', async () => {
@@ -123,17 +131,21 @@ test('share dismissal, presentation and cleanup failures release the global guar
   h.render().props.onPress();
   await flush();
   assert.equal(h.shares.length, 3);
-  assert.equal(h.files.size, 0);
+  assert.equal(h.files.size, 1, 'Only the specific capture whose cleanup failed remains');
+  assert.equal(h.files.get(h.deletions[1]), h.shares[1]);
+  assert.notEqual(h.deletions[1], h.deletions[2]);
   assert.equal(JSON.stringify(h.alerts).includes(secret), false);
 });
 
-function authHarness(active = true) {
+function authHarness(active = true, { baseline, compiled, platform = 'ios' } = {}) {
   const host = createComponentHost({ effects: true });
   const storage = new Map(), credentials = new Map(), writes = [];
-  const control = { clear: async () => {}, exchange: async () => {} };
-  const load = createLoader({
+  const control = { clear: async () => {}, exchange: async () => {}, document: async () => [1, 3, 1, 1] };
+  const activations = [];
+  const injections = { AbortController, URL, URLSearchParams, process: { env: active ? env : {} }, globalThis: {} };
+  const mocks = {
     react: host.react, 'react/jsx-runtime': jsxRuntime,
-    'react-native': native, 'react-native-webview': { WebView: 'WebView' },
+    'react-native': { ...native, Platform: { OS: platform } }, 'react-native-webview': { WebView: 'WebView' },
     '@/components/ui/native-touchable': { NativeTouchable: 'Retry' },
     'zustand': { create: initializer => {
       const store = createStore(initializer);
@@ -152,6 +164,9 @@ function authHarness(active = true) {
     'expo-modules-core': { requireOptionalNativeModule: () => ({
       spotifyLoginCookie: async () => secret,
       clearSpotifyLoginCookie: () => control.clear(),
+      diagnosticActivateRuntime: async id => { activations.push(['runtime', id]); },
+      diagnosticActivateLogin: async (token, active) => { activations.push([active ? 'login' : 'retire', token]); },
+      diagnosticWebViewDocument: () => control.document(),
     }) },
     'expo/fetch': { fetch: async (url, options) => {
       await control.exchange(options.signal);
@@ -160,15 +175,27 @@ function authHarness(active = true) {
         json: async () => ({ isAnonymous: false, accessToken: secret, accessTokenExpirationTimestampMs: Date.now() + 600_000 }),
       };
     } },
-  }, { AbortController, URL, URLSearchParams, process: { env: active ? env : {} } });
+  };
+  const load = createLoader(mocks, injections);
   const store = load('store/spotify-session-store.ts').exports;
-  const diagnostics = load('lib/device-diagnostics.ts').exports.deviceDiagnostics;
+  const diagnosticsModule = load('lib/device-diagnostics.ts').exports;
+  diagnosticsModule.initializeDeviceDiagnostics();
+  const diagnostics = diagnosticsModule.getDeviceDiagnostics();
+  let previousDiagnostics;
+  if (active && baseline) {
+    const previousModule = evaluateComponent(transpileBaseline('lib/device-diagnostics.ts', baseline), mocks, load, injections);
+    previousDiagnostics = previousModule.deviceDiagnostics;
+    mocks['@/lib/device-diagnostics'] = previousModule;
+  }
   const { SPOTIFY_COOKIE_CHECK_URL } = load('lib/spotify-detector/session.ts').exports;
-  const { SpotifyLoginWebView } = load('components/spotify-login-webview.tsx').exports;
+  const filename = 'components/spotify-login-webview.tsx';
+  const { SpotifyLoginWebView } = baseline || compiled
+    ? evaluateComponent(baseline ? transpileBaseline(filename, baseline) : compiled, mocks, load, injections)
+    : load(filename).exports;
   let completed = 0;
   const render = () => nodes(host.render(SpotifyLoginWebView, { onMessage: () => completed++ }));
   return {
-    control, credentials, writes, store, diagnostics,
+    control, credentials, writes, store, diagnostics, previousDiagnostics, activations, SPOTIFY_COOKIE_CHECK_URL,
     render, webview: () => render().find(n => n.type === 'WebView'),
     unmount: host.unmount, completed: () => completed,
     loadComplete: props => props.onLoad({ nativeEvent: { url: SPOTIFY_COOKIE_CHECK_URL, headers: { secret } } }),
@@ -207,7 +234,8 @@ test('interactive login records delay, cleanup failure and retry while preservin
   assert.deepEqual(h.writes.filter(([key]) => key === durableMarker).map(([, value]) => value), ['true', 'true', 'false']);
   assert([...h.credentials.values()].some(value => value.includes(secret)));
   assert(h.phases().includes('layout-invalid') && h.phases().includes('layout-positive'));
-  assert.deepEqual(h.phases().slice(-9), ['load-start', 'load-finished', 'cookie-check-matched', 'cookie-start',
+  const authPhases = h.phases().filter(phase => phase !== 'web-document' && phase !== 'web-document-requested');
+  assert.deepEqual(authPhases.slice(-10), ['load-start', 'load-finished', 'guard-matched', 'cookie-check-matched', 'cookie-start',
     'cookie-present', 'exchange-start', 'bearer-present', 'commit-start', 'commit-durable']);
   assert.equal(h.diagnostics.snapshot().includes(secret), false);
   h.unmount();
@@ -248,13 +276,16 @@ test('stock interactive path has no diagnostic listeners and preserves login eff
   const { props } = h.webview();
   assert.equal(props.nativeConfig, undefined);
   assert.equal(props.onLoadStart, undefined);
+  assert.deepEqual(h.activations, []);
   h.loadComplete(props);
   await flush();
   assert.equal(h.completed(), 1);
   assert.equal(h.writes.filter(([key]) => key === durableMarker).at(-1)[1], 'false');
 });
 
-test('actual Rust preview accepts only current native status and drops stale anchor completion', async () => {
+for (const enabled of [true, false]) test(enabled
+  ? 'actual Rust preview accepts only current native status and drops stale anchor completion'
+  : 'stock Rust preview mounts without sending a diagnostics prop', async () => {
   const host = createComponentHost({ effects: true });
   const responses = [];
   const nativeView = {
@@ -275,9 +306,11 @@ test('actual Rust preview accepts only current native status and drops stale anc
       requireNativeViewManager: () => 'NativeRust',
     },
     '@/store/playback-store': { usePlaybackStore: { getState: () => ({}), subscribe: () => () => {} } },
-  }, { Intl, process: { env } });
-  const recorder = load('lib/device-diagnostics.ts').exports.deviceDiagnostics;
-  const trace = recorder.beginPreview();
+  }, { Intl, process: { env: enabled ? env : {} }, globalThis: {} });
+  const diagnostics = load('lib/device-diagnostics.ts').exports;
+  diagnostics.initializeDeviceDiagnostics();
+  const recorder = diagnostics.getDeviceDiagnostics();
+  const trace = recorder?.beginPreview();
   const { RustLyricsView } = load('components/lyrics/rust/rust-lyrics-view.tsx').exports;
   const { DEMO_LYRICS } = load('lib/onboarding-demo-lyrics.ts').exports;
   const playback = { anchorPositionMs: 0, anchorMonotonicMs: performance.now(), isPlaying: true };
@@ -285,6 +318,12 @@ test('actual Rust preview accepts only current native status and drops stale anc
     active: true, tapToSeekEnabled: false, demoLyrics: DEMO_LYRICS, demoPlayback: playback, demoStyle, diagnosticPreview: trace,
   })).find(n => n.type === 'NativeRust').props;
   const old = render('spicy');
+  if (!enabled) {
+    assert.equal(Object.hasOwn(old, 'diagnosticScope'), false);
+    host.unmount();
+    return;
+  }
+  assert.match(old.diagnosticScope, /^[0-9a-f]{16}-[1-9][0-9]{0,6}$/);
   old.ref.current = nativeView;
   const oldGeneration = JSON.parse(old.trackJson).generation;
   old.onStatus({ nativeEvent: { state: 'ready', generation: oldGeneration, message: secret } });
@@ -304,4 +343,427 @@ test('actual Rust preview accepts only current native status and drops stale anc
   assert(snapshot().some(event => event.phase === 'packet-present' && event.counts.every(count => count === 5)));
   assert.equal(recorder.snapshot().includes(secret), false);
   host.unmount();
+});
+
+const app = path.resolve(__dirname, '..');
+function transpileBaseline(filename, revision) {
+  const source = execFileSync('git', ['show', `${revision}:ExpoLyrics/${filename}`], { cwd: app, encoding: 'utf8' });
+  return ts.transpileModule(source, {
+    fileName: filename,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+  }).outputText;
+}
+
+function evaluateComponent(code, mocks, load, globals) {
+  const module = { exports: {} };
+  vm.runInNewContext(code, {
+    performance, ...globals, module, exports: module.exports,
+    require(id) {
+      if (Object.hasOwn(mocks, id)) return mocks[id];
+      if (id.startsWith('@/')) {
+        const filename = id.slice(2);
+        for (const suffix of ['.ts', '.tsx', '.js']) {
+          if (require('node:fs').existsSync(path.join(app, filename + suffix))) return load(filename + suffix).exports;
+        }
+      }
+      return require(id);
+    },
+  });
+  return module.exports;
+}
+
+async function loginSequence(h) {
+  h.render();
+  await flush();
+  const { props } = h.webview();
+  const { SPOTIFY_COOKIE_CHECK_URL: endpoint } = h;
+  const exchange = deferred();
+  let exchangeCalls = 0, reads = 0;
+  h.control.exchange = () => { exchangeCalls++; return exchange.promise; };
+  const accessor = { nativeEvent: { get url() { reads++; return endpoint; } } };
+  for (const url of ['https://accounts.spotify.com/login?' + secret, endpoint + '?' + secret, 'malformed', undefined]) {
+    props.onLoad({ nativeEvent: { url } });
+  }
+  props.onLoad(accessor); // The legacy matched path reads once for the guard and once to spread the native event.
+  props.onLoad(accessor); // Pending verification short-circuits and diagnostics must not invoke the getter.
+  await flush();
+  exchange.resolve();
+  await flush();
+  props.onLoad(accessor); // Completed short-circuits before the getter.
+  props.onLoad({ nativeEvent: { url: endpoint, headers: { secret } } });
+  await flush();
+  return {
+    reads, exchangeCalls, completed: h.completed(),
+    durable: h.writes.filter(([key]) => key === durableMarker).map(([, value]) => value),
+  };
+}
+
+test('actual auth callback preserves baseline exchange, durable writes and URL accessor read counts', async () => {
+  const old = authHarness(false, { baseline: '630b3f75146f6dad7f49cd98284f72f1d0cdc0e2' });
+  const previous = authHarness(true, { baseline: 'e570f4db099174f4c15b27d7a27b21227d85c0fd' });
+  // The previous UI binds to its schema 1 recorder. Provide the actual previous recorder through its import.
+  const current = authHarness();
+  const expected = { reads: 2, exchangeCalls: 1, completed: 1, durable: ['true', 'false'] };
+  assert.deepEqual(await loginSequence(old), expected);
+  assert.deepEqual(await loginSequence(previous), expected);
+  const previousEvents = JSON.parse(previous.previousDiagnostics.snapshot()).auth.entries;
+  assert(previousEvents.filter(event => event.phase === 'cookie-check-skipped').length > 1);
+  assert(previousEvents.every(event => !event.phase.startsWith('guard-')));
+  assert.deepEqual(await loginSequence(current), expected);
+  const data = JSON.parse(current.diagnostics.snapshot());
+  const guards = data.auth.entries.filter(event => event.phase.startsWith('guard-'));
+  assert.deepEqual(guards.map(({ phase, counts }) => [phase, counts]), [
+    ['guard-non-exact', [15, 17, 2]], ['guard-non-exact', [15, 17, 3]],
+    ['guard-non-exact', [15, 17, 1]], ['guard-non-exact', [15, 17, 0]],
+    ['guard-matched', [15, 25, 3]], ['guard-verifying', [7, 5, 6]],
+    ['guard-completed', [3, 3, 6]], ['guard-completed', [3, 27, 3]],
+  ]);
+  assert(current.activations.length >= 2);
+  assert.deepEqual(current.activations[0], ['runtime', data.session]);
+  const token = current.activations[1][1];
+  assert.equal(current.activations[1][0], 'login');
+  assert(token.startsWith(data.session + '-'));
+  assert(token.length <= 24 && /^\d+$/.test(token.slice(17)) && Number(token.slice(17)) <= 1_000_000);
+  assert.equal(current.webview().props.nativeConfig.props.testID, 'kinesync-login-' + token);
+  assert.equal(JSON.stringify(data).includes(secret), false);
+});
+
+test('Web browser still skips the native exchange and sends no diagnostic native props', async () => {
+  const h = authHarness(true, { platform: 'web' });
+  h.render();
+  await flush();
+  const { props } = h.webview();
+  let reads = 0;
+  props.onLoad({ get nativeEvent() { reads++; throw Error(secret); } });
+  assert.equal(reads, 0);
+  assert.equal(props.nativeConfig, undefined);
+  assert.deepEqual(h.activations.filter(([phase]) => phase !== 'runtime'), []);
+});
+
+test('document probe results from a retired login attempt never attach to a replacement', async () => {
+  const h = authHarness();
+  const stale = deferred();
+  h.control.document = () => stale.promise;
+  h.render();
+  await flush();
+  const old = h.webview().props;
+  old.onLoad({ nativeEvent: { url: 'https://accounts.spotify.com/login' } });
+  h.render().find(n => n.type === 'Retry').props.onPress();
+  h.render();
+  await flush();
+  h.control.document = async () => [2, 1, 0, 0];
+  const replacement = h.webview().props;
+  replacement.onLoad({ nativeEvent: { url: 'https://accounts.spotify.com/login' } });
+  stale.resolve([1, 3, 1, 1]);
+  await flush();
+  const snapshot = JSON.parse(h.diagnostics.snapshot());
+  const observed = snapshot.auth.entries.filter(event => event.phase === 'web-document');
+  assert.deepEqual(observed.map(event => event.counts), [[1, 2, 1, 0, 0]]);
+  assert.notEqual(old.nativeConfig.props.testID, replacement.nativeConfig.props.testID);
+  assert.deepEqual(h.activations.map(([phase]) => phase), ['runtime', 'login', 'retire', 'retire', 'login']);
+});
+
+function loadDiagnostics(globalThis = {}, values = env) {
+  const activations = [];
+  const load = createLoader({
+    'expo-modules-core': { requireOptionalNativeModule: () => ({
+      diagnosticActivateRuntime: async id => activations.push(id),
+    }) },
+  }, { globalThis, process: { env: values } });
+  return { load, activations, diagnostics: load('lib/device-diagnostics.ts').exports };
+}
+
+test('duplicate module evaluations share early witnesses, one native activation and capture ownership', async () => {
+  const global = {};
+  const first = loadDiagnostics(global);
+  const second = loadDiagnostics(global);
+  const isolated = loadDiagnostics();
+  const early = first.diagnostics.diagnosticWitness('preview');
+  early.entered = true;
+  assert.equal(first.diagnostics.getDeviceDiagnostics(), undefined);
+  second.diagnostics.initializeDeviceDiagnostics();
+  first.diagnostics.initializeDeviceDiagnostics();
+  isolated.diagnostics.initializeDeviceDiagnostics();
+  const recorder = first.diagnostics.getDeviceDiagnostics();
+  assert.equal(recorder, second.diagnostics.getDeviceDiagnostics());
+  assert.deepEqual(first.activations, []);
+  assert.equal(second.activations.length, 1);
+  recorder.beginPreview().record('preview-committed');
+  const root = recorder.freeze('root');
+  assert(root.boot.preview.evaluated && root.boot.preview.entered);
+  assert.equal(root.claims, 2);
+  assert.equal(root.preview.entries[0].owner, root.session);
+  const isolatedCapture = isolated.diagnostics.getDeviceDiagnostics().freeze('root');
+  assert.notEqual(isolatedCapture.session, root.session);
+  const mixed = loadDiagnostics(global, { ...env, EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA: 'b'.repeat(40) });
+  mixed.diagnostics.initializeDeviceDiagnostics();
+  const conflict = mixed.diagnostics.diagnosticsForExport().freeze('settings');
+  assert.equal(conflict.ownership, 'conflict');
+  assert.equal(conflict.build, 'b'.repeat(40));
+  assert.equal(conflict.preview.entries.length, 0);
+  assert.equal(conflict.boot, null);
+  assert.equal(first.diagnostics.diagnosticsForExport().freeze('root').ownership, 'conflict');
+});
+
+test('actual export freezes JS history, bounds malformed native responses and holds busy until late completion', async t => {
+  const { diagnostics } = loadDiagnostics();
+  diagnostics.initializeDeviceDiagnostics();
+  const recorder = diagnostics.getDeviceDiagnostics();
+  const trace = recorder.beginPreview();
+  recorder.setStep(trace, 1);
+  for (let i = 0; i < 256; i++) recorder.beginAuth().fork().record('guard-non-exact', 15, 17, 2);
+  for (let i = 0; i < 128; i++) recorder.beginPreview().fork().record('packet-present', 1000, 1000, 1000);
+  const native = deferred();
+  const captures = [];
+  const boundary = {
+    available: async () => true, write: bytes => captures.push(bytes), share: async () => {}, cleanup: () => {},
+    probe: () => native.promise,
+  };
+  const first = diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary, 1);
+  recorder.setStep(trace, 2);
+  assert.equal(await first, 'finished');
+  assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'scanner', 2, boundary), 'busy');
+  const root = JSON.parse(captures[0]);
+  assert.equal(root.step, 1);
+  assert.equal(root.origin, 'root');
+  assert.equal(root.native.state, 'deadline');
+  assert.equal(root.auth.entries.length, 128);
+  assert.equal(root.preview.entries.length, 64);
+  assert(root.auth.dropped && root.preview.dropped);
+  assert(Buffer.byteLength(captures[0]) <= 32 * 1024);
+  native.resolve({ url: secret });
+  await flush();
+  assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'scanner', 2, boundary), 'finished');
+  assert.equal(JSON.parse(captures[1]).native.state, 'invalid');
+  assert.equal(captures[1].includes(secret), false);
+  assert.equal(JSON.parse(captures[1]).origin, 'scanner');
+  const tuple = Array(33).fill(0);
+  tuple[0] = 2;
+  tuple[1] = 1;
+  tuple[6] = 1;
+  boundary.probe = async () => tuple;
+  assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'spotify-modal', undefined, boundary), 'finished');
+  const observed = JSON.parse(captures[2]);
+  assert.equal(observed.native.values.webAssociation, 'unique-foreground-fallback');
+  assert.equal(observed.native.owner, observed.session);
+  assert.equal(observed.step, null);
+  assert.equal(observed.native.values.rustAssociation, 'unavailable');
+  assert.equal(observed.native.values.rustSubmission, 'not-observed');
+  const size = Buffer.byteLength(captures[2]);
+  assert(size <= 32 * 1024);
+  t.diagnostic(`Full rings and native fields serialized to ${size} UTF-8 bytes`);
+});
+
+function lifecycleHarness({ enabled = true, renderEffects = true } = {}) {
+  const hosts = {
+    root: createComponentHost({ effects: renderEffects }), provider: createComponentHost({ effects: renderEffects }),
+    onboarding: createComponentHost({ effects: renderEffects }), preview: createComponentHost({ effects: renderEffects }),
+    button: createComponentHost({ effects: renderEffects }),
+  };
+  let active = hosts.root;
+  const react = new Proxy({}, { get: (_, key) => active.react[key] });
+  const gate = deferred();
+  const writes = [];
+  const fade = { duration: () => fade, reduceMotion: () => fade, delay: () => fade, springify: () => fade, damping: () => fade, stiffness: () => fade };
+  const assembleStore = state => Object.assign(select => select(state), { getState: () => state, setState() {} });
+  const load = createLoader({
+    react, 'react/jsx-runtime': jsxRuntime,
+    'react-native': {
+      ...native, Modal: 'Modal', StyleSheet: { ...native.StyleSheet, absoluteFill: {} },
+      useWindowDimensions: () => ({ width: 390, height: 844 }), Alert: { alert() {} },
+      AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) },
+      BackHandler: { addEventListener: () => ({ remove() {} }) },
+    },
+    'react-native-gesture-handler': { GestureHandlerRootView: 'GestureRoot', ScrollView: 'GestureScroll' },
+    'react-native-reanimated': {
+      View: 'AnimatedView', createAnimatedComponent: () => 'AnimatedScroll',
+      FadeInUp: fade, FadeInDown: fade, ReduceMotion: { System: 'system' }, Extrapolation: { CLAMP: 'clamp' },
+      useReducedMotion: () => true, useAnimatedScrollHandler: handlers => handlers.onScroll,
+      useAnimatedStyle: () => ({}), useSharedValue: initial => react.useRef({ value: initial }).current,
+    },
+    'react-native-safe-area-context': { SafeAreaProvider: 'SafeArea', useSafeAreaInsets: () => ({ top: 40, right: 8, bottom: 12, left: 0 }) },
+    'expo-router/react-navigation': { DarkTheme: { colors: {} }, ThemeProvider: 'ThemeProvider' },
+    'expo-router': { Stack: Object.assign(() => {}, { Screen: 'Screen' }), router: {}, usePathname: () => '/' },
+    'expo-status-bar': { StatusBar: 'StatusBar' },
+    '@react-native-vector-icons/ionicons': 'Ionicons',
+    'expo-blur': { BlurView: 'BlurView' }, 'expo-image': { Image: 'Image' },
+    'expo-linear-gradient': { LinearGradient: 'LinearGradient' },
+    'expo-constants': { default: {} },
+    'expo-camera': { CameraView: 'Camera', useCameraPermissions: () => [{ granted: true }, async () => {}] },
+    '@react-native-async-storage/async-storage': { getItem: () => gate.promise },
+    'expo-file-system': {
+      Paths: { cache: 'cache' }, File: class {
+        create() { this.exists = true; }
+        write(data) { writes.push(data); }
+        delete() { this.exists = false; }
+      },
+    },
+    'expo-sharing': { isAvailableAsync: async () => true, shareAsync: async () => {} },
+    'expo-modules-core': { requireOptionalNativeModule: () => null },
+    '@/assets/images/R.png': 1,
+    '@/lib/bridge-settings': { saveBridgeSettings: async () => {}, getBridgeSettings: async () => ({ playbackMode: 'mobile' }) },
+    '@/lib/bridge-client': { bridgeClient: { disconnect() {} } },
+    '@/lib/live-activity': { startLiveActivitySync: () => {} },
+    '@/lib/mobile-lyrics-settings': { saveMobileLyricsSettings: async () => {} },
+    '@/store/player-tour-store': { usePlayerTourStore: assembleStore({}) },
+    '@/store/playback-store': {
+      usePlaybackStore: assembleStore({ lyricsStyle: 'amll', serverUrl: '', connectionStatus: 'disconnected' }),
+      initPlaybackStoreDefaults: async () => {}, startPlaybackClock() {}, stopPlaybackClock() {},
+    },
+    '@/store/spotify-session-store': { cancelSpotifyLogin: () => true, useSpotifySessionStore: assembleStore({}) },
+    '@/components/ui/launch-transition': { LaunchTransition: 'LaunchTransition' },
+    '@/components/ui/motion-pressable': { MotionPressable: 'MotionPressable' },
+    '@/components/spotify-login-modal': { SpotifyLoginModal: 'SpotifyLoginModal' },
+    '@/components/lyrics/spotify-browser-fallback': {},
+    '@/components/lyrics/rust/rust-lyrics-view': { RustLyricsView: 'RustLyricsView' },
+    './gradient-word': { GradientWord: 'GradientWord' },
+    './setup-motion': { SetupBackground: 'SetupBackground', LyricReveal: 'LyricReveal' },
+  }, { process: { env: enabled ? env : {} }, globalThis: {}, URL, setTimeout: () => 1, clearTimeout() {} });
+  const Root = load('app/_layout.tsx').exports.default;
+  const { BridgeProvider } = load('providers/bridge-provider.tsx').exports;
+  const { Onboarding } = load('components/onboarding/onboarding-screen.tsx').exports;
+  const { RendererPreview } = load('components/onboarding/renderer-preview.tsx').exports;
+  const render = (name, component, props) => {
+    active = hosts[name];
+    return active.render(component, props);
+  };
+  return {
+    root: () => render('root', Root, {}),
+    provider: () => render('provider', BridgeProvider, { children: 'test stack' }),
+    onboarding: props => render('onboarding', Onboarding, props),
+    preview: props => render('preview', RendererPreview, props),
+    clickRoot: tree => {
+      const child = nodes(tree).find(node => typeof node.type === 'function' && node.type.name === 'RootDiagnostics');
+      if (!child) return;
+      const overlay = render('button', child.type, child.props);
+      assert.equal(overlay.props.pointerEvents, 'box-none');
+      assert.equal(overlay.props.style.top, 92);
+      const button = render('button', overlay.props.children.type, overlay.props.children.props);
+      assert(button.props.style[0].minHeight >= 44 && button.props.style[0].minWidth >= 44);
+      button.props.onPress();
+      return true;
+    },
+    snapshot: () => JSON.parse(load('lib/device-diagnostics.ts').exports.getDeviceDiagnostics().snapshot()),
+    hosts, gate, writes,
+  };
+}
+
+test('root exports before provider setup resolves, then actual provider and preview callers report lifecycle', async () => {
+  const h = lifecycleHarness();
+  const root = h.root();
+  const provider = h.provider();
+  assert.equal(provider.props.ready, false);
+  assert.equal(nodes(provider).some(node => node.type.name === 'OnboardingScreen'), false);
+  assert(h.clickRoot(root));
+  await flush();
+  const early = JSON.parse(h.writes[0]);
+  assert.equal(early.origin, 'root');
+  assert.equal(early.step, null);
+  assert(early.boot.root.entered && early.boot.provider.entered);
+  assert(early.boot.onboarding.evaluated && !early.boot.onboarding.entered);
+  assert(early.preview.entries.some(event => event.phase === 'setup-pending'));
+  h.gate.resolve('false');
+  await flush();
+  const setup = h.provider();
+  assert.equal(setup.props.ready, true);
+  const route = nodes(setup).find(node => node.type.name === 'OnboardingScreen');
+  const welcome = h.onboarding(route.props);
+  const advance = nodes(welcome).find(node => node.props.onMomentumScrollEnd);
+  advance.props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 390 } } });
+  const page = h.onboarding(route.props);
+  assert(nodes(page).some(node => node.props.origin === 'onboarding-footer' && node.props.step === 1));
+  assert(nodes(page).some(node => node.type === 'SpotifyLoginModal' && node.props.diagnosticStep === 1));
+  const previewProps = nodes(page).find(node => node.type.name === 'RendererPreview').props;
+  assert.equal(previewProps.active, true);
+  const preview = h.preview(previewProps);
+  const rust = nodes(preview).find(node => node.type === 'RustLyricsView');
+  assert.equal(rust.props.demoLyrics.length, 5);
+  assert(rust.props.diagnosticPreview);
+  const during = h.snapshot();
+  assert.equal(during.step, 1);
+  assert(during.boot.onboarding.entered && during.boot.preview.entered);
+  for (const expected of ['setup-show', 'onboarding-committed', 'preview-branch', 'preview-committed', 'fixture-lines', 'preview-initialized', 'rust-selected']) {
+    assert(during.preview.entries.some(event => event.phase === expected), expected);
+  }
+  h.hosts.preview.unmount();
+  h.hosts.onboarding.unmount();
+  h.hosts.provider.unmount();
+  const after = h.snapshot();
+  assert.equal(after.step, null);
+  for (const expected of ['preview-ended', 'onboarding-unmounted', 'provider-unmounted']) {
+    assert(after.preview.entries.some(event => event.phase === expected), expected);
+  }
+});
+
+test('entry-only witnesses distinguish an attempted render and disabled root exposes no overlay', () => {
+  const tentative = lifecycleHarness({ renderEffects: false });
+  tentative.root();
+  tentative.provider();
+  const entry = tentative.snapshot();
+  assert(entry.boot.root.entered && entry.boot.provider.entered);
+  assert.equal(entry.preview.entries.length, 0);
+  const stock = lifecycleHarness({ enabled: false });
+  assert.equal(stock.clickRoot(stock.root()), undefined);
+});
+
+const loomCompiler = process.env.KINESYNC_DIAGNOSTICS_LOOM_BABEL ?? (() => {
+  try { return require.resolve('react-native-loom/babel'); } catch { return undefined; }
+})();
+
+test('pinned Loom compiler preserves opted-in recorder behavior and removes disabled probe effects', { skip: !loomCompiler }, async () => {
+  const babel = require('@babel/core');
+  const sources = [
+    'app/_layout.tsx', 'providers/bridge-provider.tsx', 'app/(tabs)/explore.tsx',
+    'components/spotify-login-webview.tsx', 'components/spotify-login-modal.tsx',
+    'components/ui/device-diagnostics-button.tsx', 'components/onboarding/onboarding-screen.tsx',
+    'components/onboarding/renderer-preview.tsx', 'components/lyrics/rust/rust-lyrics-view.tsx',
+    'lib/device-diagnostics-bootstrap.ts', 'lib/device-diagnostics.ts',
+  ];
+  function compile(file, loomOptions = {}) {
+    return babel.transformFileSync(path.join(app, file), {
+      cwd: app, configFile: false, babelrc: false, envName: 'production',
+      caller: { name: 'metro', platform: 'ios', isDev: false, isServer: false },
+      presets: [require.resolve('babel-preset-expo')], plugins: [[loomCompiler, loomOptions]],
+    }).code;
+  }
+  const previousEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  let bootstrapCode, ledgerCode, callbackCode, stockCallbackCode;
+  try {
+    Object.assign(process.env, env);
+    const transformed = sources.map(file => [file, compile(file)]);
+    bootstrapCode = transformed.find(([file]) => file.endsWith('bootstrap.ts'))[1];
+    ledgerCode = transformed.find(([file]) => file.endsWith('device-diagnostics.ts'))[1];
+    // Execute the compiler's plain-host output with the external React Native harness.
+    // The default folding compilation above is separate and is not a native Loom test.
+    callbackCode = compile('components/spotify-login-webview.tsx', { fold: false, listBind: false });
+    for (const key of Object.keys(env)) delete process.env[key];
+    stockCallbackCode = compile('components/spotify-login-webview.tsx', { fold: false, listBind: false });
+  } finally {
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  const globals = { process: { env: {} }, globalThis: {}, URL, setTimeout, clearTimeout };
+  const boot = evaluateComponent(bootstrapCode, {}, null, globals);
+  const ledger = evaluateComponent(ledgerCode, { './device-diagnostics-bootstrap': boot }, null, globals);
+  const witness = ledger.diagnosticWitness('provider');
+  witness.entered = true;
+  ledger.initializeDeviceDiagnostics();
+  const recorder = ledger.getDeviceDiagnostics();
+  ledger.recordCookieGuard(recorder.beginAuth(), { nativeEvent: { url: 'https://accounts.spotify.com/?' + secret } },
+    'https://open.spotify.com/api/server-time', 3, true, false, false, 'https://accounts.spotify.com/?' + secret);
+  const frozen = recorder.freeze('root');
+  assert.equal(frozen.build, build);
+  assert.equal(frozen.boot.provider.entered, true);
+  assert.equal(frozen.auth.entries[0].phase, 'guard-non-exact');
+  assert.equal(JSON.stringify(frozen).includes(secret), false);
+  const enabled = authHarness(true, { compiled: callbackCode });
+  const stock = authHarness(false, { compiled: stockCallbackCode });
+  const expected = { reads: 2, exchangeCalls: 1, completed: 1, durable: ['true', 'false'] };
+  assert.deepEqual(await loginSequence(enabled), expected);
+  assert.deepEqual(await loginSequence(stock), expected);
+  assert.equal(enabled.activations[1][0], 'login');
+  assert.equal(stock.webview().props.nativeConfig, undefined);
+  assert.deepEqual(stock.activations, []);
 });

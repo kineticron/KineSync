@@ -9,6 +9,7 @@ import { createRustLyricsFollow, type FollowCommand } from '@/lib/rust-lyrics-fo
 import type { ScrubPreviewSource } from '@/lib/scrub-preview';
 import type { LyricLine } from '@/types/bridge';
 import type { PreviewPhase, TraceScope } from '@/lib/device-diagnostics';
+
 import type { PreviewPlaybackAnchor } from '@/components/lyrics/use-playback-timeline-clock';
 
 import { prepareRustTrackBody } from '@/lib/rust-lyrics-preparation';
@@ -17,6 +18,9 @@ import { LANDSCAPE_FONT_SCALE } from '@/constants/player-layout';
 import { selectTimedLyricLines, shouldHideTimedRenderer } from '@/lib/lyrics-timing';
 import { getStaticLineText, StaticLyricsView } from './static-lyrics-view';
 import { RustFpsOverlay } from './rust-fps-overlay';
+
+const previewDiagnosticsEnabled = typeof process !== 'undefined' &&
+  process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1';
 
 type NativeApi = {
   abiVersion(): number;
@@ -39,6 +43,7 @@ type NativeRef = {
 };
 type Props = ViewProps & { trackJson: string; active: boolean; ref?: React.Ref<NativeRef>;
   onStatus(event: { nativeEvent: NativeStatus }): void;
+  diagnosticScope?: string | null;
   traceSession?: string;
   tracePanelVisible?: boolean;
   onFrameTrace?(event: { nativeEvent: TraceEvent }): void;
@@ -665,6 +670,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
       </Text> : null}
       {renderNative ? <NativeView key={surfaceEpoch} ref={native}
         style={styles.canvas} trackJson={payload.json} active={active} onStatus={onStatus}
+        {...(Platform.OS === 'ios' && previewDiagnosticsEnabled && isDemo ? { diagnosticScope: previewTrace?.token ?? null } : {})}
         {...(frameTraceSupported ? { traceSession, tracePanelVisible: showRustDebugOverlay, onFrameTrace, onFrameTraceReset } : {})}
         onMetrics={__DEV__ && showRustDebugOverlay && Platform.OS === 'android' ? onMetrics : undefined} /> : null}
     </View>

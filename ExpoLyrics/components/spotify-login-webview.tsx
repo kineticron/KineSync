@@ -11,7 +11,7 @@ import {
 import { fetchSpotifyBearer, SPOTIFY_COOKIE_CHECK_URL } from '@/lib/spotify-detector/session';
 import { finishSpotifyLogin, prepareSpotifyLogin, useSpotifySessionStore } from '@/store/spotify-session-store';
 import { NativeTouchable } from '@/components/ui/native-touchable';
-import type { AuthPhase, TraceScope } from '@/lib/device-diagnostics';
+import type { AuthPhase, GuardDecision, TraceScope } from '@/lib/device-diagnostics';
 
 const native = Platform.OS === 'ios' || Platform.OS === 'android';
 const LOGIN_URL = `https://accounts.spotify.com/login?continue=${encodeURIComponent(native ? SPOTIFY_COOKIE_CHECK_URL : 'https://open.spotify.com/')}`;
@@ -19,7 +19,6 @@ const diagnostics = Platform.OS === 'ios' && typeof process !== 'undefined' &&
   process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1'
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')) : undefined;
-const recorder = diagnostics?.deviceDiagnostics;
 
 export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage'>) {
   const committing = useSpotifySessionStore(state => state.loginCommitting);
@@ -31,9 +30,12 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
   const verification = useRef<AbortController | null>(null);
   const documentUrl = useRef(LOGIN_URL);
   const trace = useRef<TraceScope<AuthPhase> | undefined>(undefined);
+  const documentProbe = useRef({ ordinal: 0, navigation: 0, activated: false, retired: false });
   useEffect(() => {
     let active = true;
-    const scope = recorder?.beginAuth();
+    const scope = diagnostics?.getDeviceDiagnostics()?.beginAuth();
+    const probe = { ordinal: 0, navigation: 0, activated: false, retired: false };
+    documentProbe.current = probe;
     trace.current = scope;
     scope?.record(generation === 0 ? 'prepare-requested' : 'retry');
     const observe = scope && ((phase: AuthPhase) => { if (trace.current === scope) scope.record(phase); });
@@ -48,6 +50,8 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
     });
     return () => {
       active = false;
+      probe.retired = true;
+      if (Platform.OS === 'ios') diagnostics?.activateLoginDiagnostics(scope, false);
       if (useSpotifySessionStore.getState().loginCommitting) return;
       observe?.('attempt-retired');
       if (trace.current === scope) trace.current = undefined;
@@ -57,6 +61,7 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
   }, [generation]);
   const retry = () => {
     if (useSpotifySessionStore.getState().loginCommitting) return;
+    if (Platform.OS === 'ios') diagnostics?.activateLoginDiagnostics(trace.current, false);
     trace.current?.record('attempt-retired');
     trace.current = undefined;
     documentUrl.current = LOGIN_URL;
@@ -71,6 +76,11 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
 
   const scope = trace.current;
   const record = (phase: AuthPhase) => { if (scope && trace.current === scope) scope.record(phase); };
+  const activateProbe = () => {
+    if (Platform.OS !== 'ios' || !scope || trace.current !== scope || documentProbe.current.retired || documentProbe.current.activated) return;
+    documentProbe.current.activated = true;
+    diagnostics?.activateLoginDiagnostics(scope, true);
+  };
 
   return (
     <View style={styles.container}>
@@ -85,12 +95,19 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
         originWhitelist={SPOTIFY_WEBVIEW_ORIGIN_WHITELIST}
         injectedJavaScript={native ? undefined : spotifyAuthProbeScript}
         nativeConfig={scope && diagnostics ? { props: {
+          ...(Platform.OS === 'ios' ? { testID: `kinesync-login-${scope.token}` } : {}),
           onLayout: (event: LayoutChangeEvent) => {
+            activateProbe();
             const layout = event?.nativeEvent?.layout;
             record(diagnostics.layoutPhase(layout?.width, layout?.height));
           },
         } } : undefined}
-        onLoadStart={scope ? () => record('load-start') : undefined}
+        onLoadStart={scope ? () => {
+          if (trace.current !== scope) return;
+          activateProbe();
+          documentProbe.current.navigation = Math.min(documentProbe.current.navigation + 1, 1_000_000);
+          record('load-start');
+        } : undefined}
         onShouldStartLoadWithRequest={({ url, isTopFrame }) => {
           const allowed = isAllowedSpotifyLoginNavigation(url, isTopFrame);
           if (scope) {
@@ -103,7 +120,25 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
         onNavigationStateChange={({ url }) => { documentUrl.current = url; }}
         onLoad={event => {
           record('load-finished');
-          if (!native || completed.current || verification.current || event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) {
+          let comparedUrl: unknown;
+          let reason: GuardDecision = 4;
+          if (!native) reason = 0;
+          else if (completed.current) reason = 1;
+          else if (verification.current) reason = 2;
+          else if ((comparedUrl = event.nativeEvent.url) !== SPOTIFY_COOKIE_CHECK_URL) reason = 3;
+          if (scope && trace.current === scope) {
+            diagnostics?.recordCookieGuard(scope, event, SPOTIFY_COOKIE_CHECK_URL, reason,
+              native, completed.current, verification.current !== null, comparedUrl);
+            if (Platform.OS === 'ios' && !documentProbe.current.retired) {
+              activateProbe();
+              const probe = documentProbe.current;
+              const ordinal = probe.ordinal = Math.min(probe.ordinal + 1, 5);
+              const navigation = probe.navigation;
+              diagnostics?.readLoginDocument(scope, ordinal, () => trace.current === scope &&
+                documentProbe.current === probe && !probe.retired && probe.ordinal === ordinal && probe.navigation === navigation);
+            }
+          }
+          if (reason !== 4) {
             record('cookie-check-skipped');
             return;
           }

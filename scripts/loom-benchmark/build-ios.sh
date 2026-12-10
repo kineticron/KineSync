@@ -122,7 +122,7 @@ grep -Eq '[[:space:]]_kr_abi_version$' "$output/app-nm.txt"
 stage="$RUNNER_TEMP/loom-release-package"
 mkdir -p "$stage/Payload"
 ditto "$app" "$stage/Payload/$(basename "$app")"
-ipa="$output/KineSync-Loom-unsigned-release.ipa"
+ipa="$output/KineSync-Loom-phone-diagnostics-v2-unsigned-release.ipa"
 ditto -c -k --sequesterRsrc --keepParent "$stage/Payload" "$ipa"
 python3 - "$ipa" "$app/main.jsbundle" <<'PY' > "$output/ipa-verification.json"
 import hashlib
@@ -147,4 +147,4 @@ with ZipFile(ipa) as archive:
     print(json.dumps({'configuration': 'Release', 'entry': entries[0], 'bytes': len(data),
                       'sha256': hashlib.sha256(data).hexdigest(), 'hermes_bytecode': True}, indent=2))
 PY
-(cd "$output" && shasum -a 256 "$(basename "$ipa")" > KineSync-Loom-unsigned-release.sha256)
+(cd "$output" && shasum -a 256 "$(basename "$ipa")" > KineSync-Loom-phone-diagnostics-v2-unsigned-release.sha256)

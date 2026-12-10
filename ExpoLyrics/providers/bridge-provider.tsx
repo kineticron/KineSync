@@ -91,11 +91,28 @@ function inferDefaultBridgeUrl() {
   return `ws://${host}:3001`;
 }
 
+const diagnosticsEnabled = typeof process !== 'undefined' && process.env.EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS === '1';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const diagnostics = diagnosticsEnabled ? (require('@/lib/device-diagnostics') as typeof import('@/lib/device-diagnostics')) : undefined;
+const witness = diagnostics?.diagnosticWitness('provider');
+
 export function BridgeProvider({ children }: PropsWithChildren) {
+  if (witness && !witness.entered) witness.entered = true;
+  useEffect(() => {
+    const trace = diagnostics?.getDeviceDiagnostics()?.beginPreview();
+    trace?.record('provider-committed');
+    return () => trace?.record('provider-unmounted');
+  }, []);
   const pathname = usePathname();
   useEffect(startLiveActivitySync, []);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [onboardingChecked, setOnboardingChecked] = useState(false);
+
+  useEffect(() => {
+    diagnostics?.getDeviceDiagnostics()?.beginPreview().record(
+      !onboardingChecked ? 'setup-pending' : showOnboarding ? 'setup-show' : 'setup-skip',
+    );
+  }, [onboardingChecked, showOnboarding]);
 
   // Keep setup portrait-only, including the handoff from onboarding to the tour.
   useEffect(() => {
@@ -135,6 +152,8 @@ export function BridgeProvider({ children }: PropsWithChildren) {
 
   useEffect(() => {
     let active = true;
+    const trace = diagnostics?.getDeviceDiagnostics()?.beginPreview();
+    trace?.record('setup-start');
     void (async () => {
       try {
         await initPlaybackStoreDefaults();
@@ -191,6 +210,7 @@ export function BridgeProvider({ children }: PropsWithChildren) {
         }
       } catch {
         if (!active) return;
+        trace?.record('setup-failed');
         console.warn(`[BridgeProvider] Setup restore failed while ${stage}`);
         setShowOnboarding(true);
       } finally {

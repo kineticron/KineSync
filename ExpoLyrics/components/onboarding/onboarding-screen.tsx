@@ -1,3 +1,4 @@
+import type { PreviewPhase, TraceScope } from '@/lib/device-diagnostics';
 import { ScannerSession } from "@/lib/scanner-session";
 import { RendererPreview } from "./renderer-preview";
 import { GradientWord } from './gradient-word';
@@ -256,7 +257,10 @@ function ChoiceRow({
   );
 }
 
+const onboardingWitness = diagnostics?.diagnosticWitness('onboarding');
+
 function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
+  if (onboardingWitness && !onboardingWitness.entered) onboardingWitness.entered = true;
   const reduceMotion = useReducedMotion();
   const insets = useSafeAreaInsets();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -272,8 +276,25 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const itemWidth = Math.max(1, windowWidth);
   const scrollX = useSharedValue(0);
   const [step, setStep] = useState(0);
-  const [diagnosticSteps] = useState(() => diagnostics?.deviceDiagnostics?.beginPreview());
-  useEffect(() => { diagnosticSteps?.record('step', step); }, [diagnosticSteps, step]);
+  const diagnosticSteps = useRef<TraceScope<PreviewPhase> | undefined>(undefined);
+  useEffect(() => {
+    const recorder = diagnostics?.getDeviceDiagnostics();
+    const trace = recorder?.beginPreview();
+    diagnosticSteps.current = trace;
+    trace?.record('onboarding-committed');
+    return () => {
+      trace?.record('onboarding-unmounted');
+      if (trace) recorder?.setStep(trace, null);
+      diagnosticSteps.current = undefined;
+    };
+  }, []);
+  useEffect(() => {
+    const trace = diagnosticSteps.current;
+    if (!trace) return;
+    diagnostics?.getDeviceDiagnostics()?.setStep(trace, step);
+    trace.record('step', step);
+    if (step === 1) trace.record('preview-branch');
+  }, [step]);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanError, setScanError] = useState("");
   const [scanCompleted, setScanCompleted] = useState(false);
@@ -713,7 +734,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
             locations={_stableLocations4}
             style={StyleSheet.absoluteFill}
           />
-          {DiagnosticsButton && <DiagnosticsButton style={styles.diagnosticsButton} />}
+          {DiagnosticsButton && <DiagnosticsButton origin="onboarding-footer" step={step} style={styles.diagnosticsButton} />}
           <View style={[styles.nextWrap, landscape && styles.nextWrapLandscape]}>
             <Reanimated.View style={[styles.footerSkip, skipAnimatedStyle]} pointerEvents={step === 0 ? 'auto' : 'none'} accessibilityElementsHidden={step !== 0} importantForAccessibility={step === 0 ? 'auto' : 'no-hide-descendants'}>
               <Pressable onPress={handleSkip} style={styles.skipButton}>
@@ -737,6 +758,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
 
         {/* Spotify sign-in — cookies are shared with the background player */}
         <SpotifyLoginModal
+          diagnosticStep={diagnosticsEnabled ? step : undefined}
           visible={loginOpen}
           onClose={closeSpotifyLogin}
           onMessage={({ nativeEvent }) => {
@@ -782,7 +804,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
                   <Text style={styles.scannerErrorText}>{scanError}</Text>
                 </View>
               )}
-              {DiagnosticsButton && <DiagnosticsButton style={styles.scannerDiagnosticsButton} />}
+              {DiagnosticsButton && <DiagnosticsButton origin="scanner" step={step} style={styles.scannerDiagnosticsButton} />}
               <Pressable
                 onPress={closeScanner}
                 style={styles.scannerCloseButton}
