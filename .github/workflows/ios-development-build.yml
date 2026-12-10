@@ -24,6 +24,9 @@ on:
         description: 'Same new alphanumeric/dash/underscore token for the controlled cold/warm pair'
         type: string
         default: routine
+      expected_sha:
+        description: 'Full pushed source SHA, required for loom-spike'
+        type: string
 
 permissions:
   contents: read
@@ -49,7 +52,18 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify requested Loom source SHA
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/loom-spike'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" && "$EXPECTED_SHA" == "$(git rev-parse HEAD)" ]]; then
+            echo '::error::expected_sha must be the full SHA of the dispatched Loom checkout'
+            exit 1
+          fi
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
@@ -58,9 +72,8 @@ jobs:
           node --test scripts/test/ios-dev-ci.test.cjs
 
   ios-development-build:
-    # A spike push only registers/validates the existing workflow. The two
-    # measured macOS builds are explicit coordinator dispatches after review.
-    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/rust-renderer-spike' || github.ref == 'refs/heads/development')
+    # Pushes only validate workflow contracts. macOS builds require a manual dispatch.
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/rust-renderer-spike' || github.ref == 'refs/heads/development' || github.ref == 'refs/heads/loom-spike')
     needs: validate
     runs-on: xcode-27
     timeout-minutes: 120
@@ -68,12 +81,33 @@ jobs:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Configure exact-source Loom development client
+        if: github.ref == 'refs/heads/loom-spike'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" && "$EXPECTED_SHA" == "$(git rev-parse HEAD)" ]]; then
+            echo '::error::expected_sha must be the full SHA of the dispatched Loom checkout'
+            exit 1
+          fi
+          {
+            echo 'KINESYNC_RENDERER=loom'
+            echo 'KINESYNC_ISOLATED_LYRICS_LAB=0'
+            echo 'EXPO_PUBLIC_LYRICS_LAB='
+            echo 'EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS=1'
+            echo "EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA=$EXPECTED_SHA"
+            echo 'EXPO_NO_DOTENV=1'
+            echo 'EXPO_NO_TELEMETRY=1'
+          } >> "$GITHUB_ENV"
 
       - name: Setup Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: 22
+          node-version: ${{ github.ref == 'refs/heads/loom-spike' && '24.21.0' || '22' }}
           # npm has its own epoch-scoped cache below, so cold really skips its restore.
 
       - name: Install compiler cache tool
@@ -103,7 +137,27 @@ jobs:
         run: node scripts/ios-dev-ci/ci.cjs span dependency-cache-restore
 
       - name: Install JS dependencies
-        run: node scripts/ios-dev-ci/ci.cjs time npm-ci npm --prefix ExpoLyrics ci
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/loom-spike ]]; then
+            node scripts/ios-dev-ci/ci.cjs time npm-ci npm --prefix ExpoLyrics ci \
+              --ignore-scripts --legacy-peer-deps=false --strict-peer-deps --no-audit --no-fund
+          else
+            node scripts/ios-dev-ci/ci.cjs time npm-ci npm --prefix ExpoLyrics ci
+          fi
+
+      - name: Verify exact-lock Loom development source
+        if: github.ref == 'refs/heads/loom-spike'
+        working-directory: ExpoLyrics
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          env -u EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS -u EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA \
+            KINESYNC_RENDERER=fabric npm run test:security
+          env -u EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS -u EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA \
+            KINESYNC_RENDERER=fabric npm test
+          node --test scripts/check-device-diagnostics.cjs
+          node scripts/loom-compiler-check.cjs
+          node node_modules/react-native-loom/bin/loom.js validate
 
       - name: Restore source-exact device-only Rust XCFramework
         id: prebuilt
@@ -147,7 +201,19 @@ jobs:
       # No pod install before the lockfile/Pods restore. No simulator or Android generation.
       - name: Generate iOS project only
         working-directory: ExpoLyrics
-        run: node ../scripts/ios-dev-ci/ci.cjs time expo-prebuild npx --no-install expo prebuild --clean --platform ios --no-install
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/loom-spike ]]; then
+            test ! -e ios
+            node ../scripts/ios-dev-ci/ci.cjs time expo-prebuild node node_modules/expo/bin/cli prebuild \
+              --platform ios --no-install --template expo-template-bare-minimum@58.0.35 \
+              --skip-dependency-update expo,react,react-native,expo-status-bar
+            git diff --exit-code HEAD --
+            grep -Fq 'Loom.react_native_path' ios/Podfile
+            node -e 'const p = require("./ios/Podfile.properties.json"); if (p["loom.renderer"] !== "true" || p["loom.compileFromSource"] !== "true") throw Error("Loom source pods are not enabled")'
+          else
+            node ../scripts/ios-dev-ci/ci.cjs time expo-prebuild npx --no-install expo prebuild --clean --platform ios --no-install
+          fi
 
       - name: Resolve generated native identity
         id: native
@@ -200,6 +266,17 @@ jobs:
         id: final
         run: node scripts/ios-dev-ci/ci.cjs keys
 
+      - name: Verify Loom source and development launcher Pods
+        if: github.ref == 'refs/heads/loom-spike'
+        working-directory: ExpoLyrics
+        run: |
+          set -euo pipefail
+          grep -Fq '.loom/react-native' ios/Podfile.lock
+          grep -Eq '^  - expo-dev-launcher \(' ios/Podfile.lock
+          grep -Eq '^  - expo-dev-menu \(' ios/Podfile.lock
+          test -s node_modules/.loom/react-native/.loom-stamp.json
+          cp ios/Podfile.properties.json node_modules/.loom/react-native/.loom-stamp.json "$CI_EVIDENCE_DIR/"
+
       - name: Start compiler cache timing
         run: node scripts/ios-dev-ci/ci.cjs mark compiler-cache-restore
 
@@ -234,12 +311,70 @@ jobs:
             --entry-file node_modules/expo-router/entry.js --platform ios --dev true --minify false \
             --bundle-output "$CI_EVIDENCE_DIR/rust-js-path.jsbundle" \
             --sourcemap-output "$CI_EVIDENCE_DIR/rust-js-path.map" --max-workers 2
+          if [[ "$GITHUB_REF" == refs/heads/loom-spike ]]; then
+            grep -Fq "$EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA" "$CI_EVIDENCE_DIR/rust-js-path.jsbundle"
+            grep -Fq 'Export diagnostics' "$CI_EVIDENCE_DIR/rust-js-path.jsbundle"
+          fi
 
       - name: Build and validate Debug arm64 iPhoneOS client
         run: node scripts/ios-dev-ci/ci.cjs time build-and-validate node scripts/ios-dev-ci/ci.cjs build
 
       - name: Package and verify unsigned IPA contents and modes
         run: node scripts/ios-dev-ci/ci.cjs package
+
+      - name: Verify packaged Loom development client and record source evidence
+        if: github.ref == 'refs/heads/loom-spike'
+        env:
+          IPA_PATH: ${{ steps.plan.outputs.path-ipa }}
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD --
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import plistlib
+          import subprocess
+          from pathlib import Path
+
+          def sha256(path):
+              digest = hashlib.sha256()
+              with open(path, 'rb') as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          evidence = Path(os.environ['CI_EVIDENCE_DIR'])
+          build = json.loads((evidence / 'built-app.json').read_text())
+          app = Path(build['app'])
+          plist = plistlib.loads((app / 'Info.plist').read_bytes())
+          launcher_scheme = 'exp+kinesync'
+          schemes = [scheme for item in plist.get('CFBundleURLTypes', []) for scheme in item.get('CFBundleURLSchemes', [])]
+          assert build['configuration'] == 'Debug' and build['platform'] == 'iphoneos'
+          assert plist.get('Loom', {}).get('jsRenderer') is True, 'Packaged app has no Loom JS renderer'
+          assert launcher_scheme in schemes, 'Packaged app has no development launcher scheme'
+          symbols = subprocess.check_output(['xcrun', 'nm', '-gU', str(app / plist['CFBundleExecutable'])], text=True)
+          assert any(line.endswith(' _OBJC_CLASS_$_EXDevLauncherController') for line in symbols.splitlines()), 'Dev Launcher is missing from the app image'
+
+          event_sha = os.environ['GITHUB_SHA']
+          checkout_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          diagnostics_sha = os.environ['EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA']
+          assert event_sha == checkout_sha == diagnostics_sha
+          vendor = 'vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz'
+          report = {
+              'event_sha': event_sha,
+              'checkout_sha': checkout_sha,
+              'diagnostics_sha': diagnostics_sha,
+              'configuration': build['configuration'],
+              'platform': build['platform'],
+              'renderer': 'loom',
+              'launcher_scheme': launcher_scheme,
+              'package_lock_sha256': sha256('ExpoLyrics/package-lock.json'),
+              'loom_vendor_sha256': sha256(vendor),
+              'ipa_sha256': sha256(os.environ['IPA_PATH']),
+          }
+          (evidence / 'loom-dev-client.json').write_text(json.dumps(report, indent=2) + '\n')
+          PY
 
       - name: Start cache publication timing
         run: node scripts/ios-dev-ci/ci.cjs mark cache-save-and-lookup
