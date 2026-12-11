@@ -101,7 +101,7 @@ const legacyMobileDefault = [
 ];
 const manifest = require('../test-manifest.json');
 
-test('the mobile manifest matches the legacy default command and all its named-script leaves', () => {
+test('the mobile manifest matches legacy named-script leaves plus the ordered onboarding style check', () => {
   const { scripts } = require('../../ExpoLyrics/package.json');
   function expand(command) {
     return command.split(/\s*&&\s*/).flatMap(part => {
@@ -118,6 +118,12 @@ test('the mobile manifest matches the legacy default command and all its named-s
     });
   }
   const commands = legacyMobileDefault.flatMap(expand);
+  const styleCheck = ['scripts/check-onboarding-style-previews.cjs'];
+  assert.equal(commands.some(args => JSON.stringify(args) === JSON.stringify(styleCheck)), false);
+  const trackerIndex = commands.findIndex(args =>
+    args.length === 1 && args[0] === 'scripts/check-tour-tracker.cjs');
+  assert.notEqual(trackerIndex, -1, 'legacy tour tracker must anchor the added style check');
+  commands.splice(trackerIndex, 0, styleCheck);
   const unique = new Map(commands.map(args => [JSON.stringify(args), { args }]));
   assert.deepEqual(manifest.ExpoLyrics, [...unique.values()]);
 });
