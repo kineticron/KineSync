@@ -145,6 +145,7 @@ type PlaybackState = {
   simulatedLatencyMs: number;
   packetDropRate: number;
   playbackCompensationMs: number;
+  spotifyWebPlayerOffsetMs: number;
   showSpotifyStatusBar: boolean;
   showRustDebugOverlay: boolean;
   setShowRustDebugOverlay: (value: boolean) => void;
@@ -250,6 +251,7 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
   simulatedLatencyMs: 0,
   packetDropRate: 0,
   playbackCompensationMs: 0,
+  spotifyWebPlayerOffsetMs: 0,
   showSpotifyStatusBar: false,
   showRustDebugOverlay: __DEV__,
   showTranslatedText: true,
@@ -299,9 +301,14 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
       ? Math.min(prev.clockSkewBaselineMs, observedDelta)
       : observedDelta;
     const latency = Math.min(1_500, Math.max(0, observedDelta - baseline));
+    // Raw packet anchors remain untouched. Advance presentation exactly once.
+    const spotifyWebPlayerOffsetMs =
+      source === 'mobile' && packet.spotifyConnectDeviceType === 'web-player' ? 200 : 0;
+    const compensationMs = prev.playbackCompensationMs + spotifyWebPlayerOffsetMs;
+    const deviceOffsetChanged = spotifyWebPlayerOffsetMs !== prev.spotifyWebPlayerOffsetMs;
     const correctedPosition = Math.max(
       0,
-      packet.positionMs + (packet.isPlaying ? latency : 0) + prev.playbackCompensationMs,
+      packet.positionMs + (packet.isPlaying ? latency : 0) + compensationMs,
     );
     const previousArtwork = prev.currentTrack?.artworkUrl;
 
@@ -327,14 +334,14 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
     const sameSourceAnchor = !trackChanged && prev.isPlaying && sourceKey !== null &&
       proof?.key === sourceKey && proof.anchorPositionMs === prev.anchorPositionMs &&
       proof.anchorMonotonicMs === prev.anchorMonotonicMs &&
-      proof.compensationMs === prev.playbackCompensationMs;
+      proof.compensationMs === compensationMs;
     const seekDetected =
       !trackChanged && !sameSourceAnchor && Math.abs(projected - correctedPosition) >= SEEK_RESET_THRESHOLD_MS;
     const playStateChanged = prev.isPlaying !== packet.isPlaying;
     // Keep a stable render anchor through ordinary source/transport jitter.
     // Restarting every token's UI animation for a few milliseconds of noise
     // produces visible bumps, even when the source is otherwise in sync.
-    const preserveAnchor = !trackChanged && !playStateChanged && packet.isPlaying &&
+    const preserveAnchor = !deviceOffsetChanged && !trackChanged && !playStateChanged && packet.isPlaying &&
       (Math.abs(projected - correctedPosition) <= 80 || (sameSourceAnchor && correctedPosition < projected));
     recordTiming('store', packetTimingAnchor(packet), { positionMs: numericEvidence(correctedPosition),
       projectedBeforeMs: numericEvidence(projected), latencyMs: numericEvidence(latency),
@@ -350,6 +357,7 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
       prev.currentTrack?.spotifyTrackId !== incomingTrack.spotifyTrackId ||
       prev.currentTrack?.isrc !== incomingTrack.isrc;
     const stationaryDuplicate =
+      !deviceOffsetChanged &&
       !metadataChanged &&
       !playStateChanged &&
       !seekDetected &&
@@ -377,6 +385,7 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
       anchorMonotonicMs: preserveAnchor ? prev.anchorMonotonicMs : nowMono,
       playbackPosition: preserveAnchor ? projected : correctedPosition,
       isPlaying: packet.isPlaying,
+      spotifyWebPlayerOffsetMs,
       driftOffset: Math.round(latency),
       bridgeTiming:
         packet.timing && typeof packet.timing === 'object'
@@ -389,7 +398,7 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
         key: sourceKey,
         anchorPositionMs: preserveAnchor ? prev.anchorPositionMs : correctedPosition,
         anchorMonotonicMs: preserveAnchor ? prev.anchorMonotonicMs : nowMono,
-        compensationMs: prev.playbackCompensationMs,
+        compensationMs,
       },
     });
     if (packet.isPlaying) {

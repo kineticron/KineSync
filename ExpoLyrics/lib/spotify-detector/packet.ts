@@ -1,5 +1,5 @@
 import type { PlaybackPacket } from '../../types/bridge';
-import { clusterPositionAge, projectedPosition, type Sample } from './protocol';
+import { clusterPositionAge, projectedPosition, spotifyConnectDeviceType, type Sample } from './protocol';
 import { numericEvidence, recordTiming, tagTimingPacket } from './timing-diagnostics';
 
 /** Normalize the source anchor once, to a local receipt timestamp. Passing an
@@ -15,6 +15,7 @@ export function detectorPacket(sample: Sample, now = Date.now(), nowMonotonic = 
     positionTimestampMs: sample.positionTimestampMs, sourcePositionMs: sample.positionMs,
     trackUri: sample.uri, uri: sample.uri, sourceServerTimestampMs: sample.sourceServerTimestampMs,
     activeDeviceId: sample.activeDeviceId, playbackSessionId: sample.playbackSessionId,
+    spotifyConnectDeviceType: spotifyConnectDeviceType(sample.device),
     sourceClockScope: sample.sourceClockScope,
     timing: { anchorPositionMs: positionMs, projectedPositionMs: positionMs,
       isPlaying: sample.playing, nativeExtrapolationEnabled: true },

@@ -33,6 +33,8 @@ export type PlaybackPacket = {
   uri?: string;
   sourceServerTimestampMs?: number;
   activeDeviceId?: string;
+  /** Classification of the active Spotify Connect device, not the observer. */
+  spotifyConnectDeviceType?: "web-player" | "other";
   playbackSessionId?: string;
   playbackSource?: string;
   /** False marks a projection of the last observation. */

@@ -145,8 +145,15 @@ export function decodeStateBody(bytes: Uint8Array): unknown {
   catch { return decodeCluster(bytes); }
 }
 
+// Spotify labels the active browser device "Web Player (browser name)".
+// Unknown names and native clients must not inherit the observer's device type.
+export function spotifyConnectDeviceType(device: unknown): 'web-player' | 'other' {
+  return typeof device === 'string' && /^web\s+player(?:$|\s*\()/i.test(device.trim())
+    ? 'web-player' : 'other';
+}
+
 export function stateFingerprint(s: Sample): string {
-  return JSON.stringify([s.uri, s.title, s.artist, s.album, s.artworkUrl, s.positionMs, s.durationMs, s.playing, s.activeDeviceId, s.positionTimestampMs]);
+  return JSON.stringify([s.uri, s.title, s.artist, s.album, s.artworkUrl, s.positionMs, s.durationMs, s.playing, s.activeDeviceId, spotifyConnectDeviceType(s.device), s.positionTimestampMs]);
 }
 
 // Describe schemas and sizes, not credential values or raw body contents.

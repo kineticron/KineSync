@@ -43,6 +43,7 @@
     {"args":["scripts/verify-spotify-browser-metadata.js"]},
     {"args":["scripts/check-spotify-connect.cjs"]},
     {"args":["scripts/check-spotify-seek.cjs"]},
+    {"args":["scripts/check-spotify-web-player-offset.cjs"]},
     {"args":["scripts/check-spotify-session.cjs"]},
     {"args":["scripts/check-spotify-detector.mjs"]},
     {"args":["scripts/check-spotify-timing.mjs"]},
