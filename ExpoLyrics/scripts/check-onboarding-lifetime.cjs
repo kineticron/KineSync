@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { nodes } = require('./test-support/behavior/component.cjs');
 const { mountScanner } = require('./test-support/behavior/scanner.cjs');
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 
@@ -19,7 +20,104 @@ const retryUrl = 'ws://192.168.1.3:3001';
 const qr = JSON.stringify({ u: scannedUrl, k: '0123456789abcdef0123456789abcdef' });
 const settle = save => save.resolve({ ...save.data });
 
+// These tests execute real onboarding callbacks at injected native boundaries.
+// They verify RN wrapper selection and JS behavior, not iOS layout or gestures.
+function checkPagerExperiment() {
+  for (const reducedMotion of [false, true]) {
+    const scanner = mountScanner(true, { reducedMotion });
+    const pager = () => scanner.draw().find(node => node.type === 'AnimatedScroll');
+    const targets = [];
+    pager().props.ref.current = { scrollTo: value => targets.push({ ...value }) };
+    assert.equal(pager().props.horizontal, true);
+    assert.equal(pager().props.pagingEnabled, true);
+    assert.equal(pager().props.snapToInterval, 390);
+    assert.equal(pager().props.decelerationRate, 'fast');
+    assert.equal(pager().props.onLayout, undefined, 'No extra layout callbacks outside diagnostics builds');
+    const pages = () => nodes(pager()).filter(node => typeof node.type === 'function' && node.type.name === 'StepPage');
+    assert.equal(pages().length, 3);
+    assert.deepEqual(pages().map(page => page.props.active), [true, false, false]);
+    const bodyText = pages().flatMap(page => nodes(page).map(node => node.props.children)).flat(Infinity);
+    assert.ok(bodyText.includes('Choose how your lyrics look.'));
+    assert.ok(bodyText.includes('Choose a playback source.'));
+    scanner.pressText('Start Setup');
+    assert.deepEqual(targets.at(-1), { x: 390, animated: !reducedMotion });
+    scanner.pressText('Continue');
+    assert.deepEqual(targets.at(-1), { x: 780, animated: !reducedMotion });
+    scanner.page(0);
+    assert.deepEqual(pages().map(page => page.props.active), [true, false, false], 'Backward momentum selects the first page');
+    scanner.page(1);
+    assert.deepEqual(pages().map(page => page.props.active), [false, true, false]);
+    Object.assign(scanner.viewport, { width: 844, height: 390 });
+    scanner.draw();
+    assert.equal(pager().props.snapToInterval, 844);
+    assert.equal(pages()[1].props.landscape, true);
+    assert.deepEqual(targets.at(-1), { x: 844, animated: false }, 'Rotation realigns the current page');
+    pager().props.onScroll({ contentOffset: { x: 422 } });
+    assert.equal(pages()[0].props.scrollX.value, 422, 'The existing animated scroll path remains connected');
+    scanner.host.unmount();
+  }
+
+  for (const landscape of [false, true]) for (const active of [false, true]) {
+    const scanner = mountScanner(true);
+    const { context } = scanner.load('components/onboarding/onboarding-screen.tsx');
+    const StepPage = vm.runInContext('StepPage', context);
+    const child = { type: 'BodySentinel', props: { children: 'unchanged page content' } };
+    const events = [];
+    const tree = scanner.host.render(StepPage, { index: 1, itemWidth: landscape ? 844 : 390,
+      scrollX: { value: 0 }, active, landscape, children: child,
+      onDiagnostic: (...args) => events.push(args) });
+    assert.equal(tree.type, 'ScrollView', 'The inner vertical wrapper is the React Native ScrollView');
+    assert.equal(tree.props.nestedScrollEnabled, true);
+    assert.equal(tree.props.style.width, landscape ? 844 : 390);
+    assert.equal(tree.props['aria-hidden'], !active);
+    assert.equal(tree.props.accessibilityElementsHidden, !active);
+    assert.equal(tree.props.importantForAccessibility, active ? 'auto' : 'no-hide-descendants');
+    assert.ok(nodes(tree).includes(child), 'Inactive pages retain all body content');
+    tree.props.onContentSizeChange(390, 1200);
+    tree.props.onScrollEndDrag({ nativeEvent: { contentOffset: { x: 0, y: 640 } } });
+    assert.deepEqual(events, [['pager-content', 2, 390, 1200], ['pager-scroll', 7, 0, 640]]);
+    scanner.host.unmount();
+  }
+
+  const scanner = mountScanner(true, { diagnostics: true });
+  const tree = scanner.draw();
+  const pager = tree.find(node => node.type === 'AnimatedScroll');
+  const root = tree.find(node => node.type === 'GestureRoot');
+  const page = nodes(pager).find(node => node.type?.name === 'StepPage');
+  assert.ok(tree.some(node => node.type === 'DiagnosticsButton'), 'The onboarding export control remains present');
+  const recorder = scanner.load('lib/device-diagnostics.ts').exports.getDeviceDiagnostics();
+  const snapshot = () => recorder.freeze('root').preview;
+  const layout = { nativeEvent: { layout: { width: 390, height: 844 }, secret: 'must-not-export' } };
+  pager.props.ref.current = { scrollTo() {} };
+  scanner.pressText('Start Setup');
+  root.props.onLayout(layout);
+  pager.props.onLayout(layout);
+  pager.props.onContentSizeChange(1170, 844);
+  pager.props.onScrollBeginDrag({ nativeEvent: { contentOffset: { x: 390, y: 0 }, secret: 'must-not-export' } });
+  page.props.onDiagnostic('pager-layout', 2, 390, 844);
+  let entries = snapshot().entries.filter(entry => entry.phase.startsWith('pager-'));
+  assert.deepEqual(Array.from(entries.find(entry => entry.phase === 'pager-content').counts), [0, 74, 53]);
+  assert.equal(JSON.stringify(entries).includes('must-not-export'), false);
+  assert.deepEqual(Array.from(entries.find(entry => entry.phase === 'pager-target' && entry.counts[0] === 1).counts), [1, 25, 2]);
+  for (let i = 0; i < 100; i++) root.props.onLayout(layout);
+  entries = snapshot().entries.filter(entry => entry.phase.startsWith('pager-'));
+  assert.equal(entries.length, 32, 'At most 32 numeric pager diagnostic events per mount');
+  assert.equal(snapshot().rejected, 0);
+  assert.ok(entries.every(entry => entry.counts.length === 3 && entry.counts.every(Number.isInteger)));
+  scanner.host.unmount();
+  root.props.onLayout(layout);
+  assert.equal(snapshot().entries.filter(entry => entry.phase.startsWith('pager-')).length, 32);
+  const retired = mountScanner(true, { diagnostics: true });
+  const retiredRoot = retired.draw().find(node => node.type === 'GestureRoot');
+  const retiredRecorder = retired.load('lib/device-diagnostics.ts').exports.getDeviceDiagnostics();
+  retired.host.unmount();
+  retiredRoot.props.onLayout(layout);
+  assert.equal(retiredRecorder.freeze('root').preview.entries.filter(entry => entry.phase === 'pager-layout').length, 0, 'Retired layout callbacks cannot attach to a released scope');
+  console.log('Onboarding pager experiment PASS: RN wrappers, callbacks, navigation, rotation, accessibility and bounded numeric diagnostics (native boundaries injected).');
+}
+
 async function main() {
+  checkPagerExperiment();
   for (const outcome of ['success', 'failure', 'superseded']) {
     const { scanner, dismissed } = onboarding('phone');
     scanner.pressText('Skip');

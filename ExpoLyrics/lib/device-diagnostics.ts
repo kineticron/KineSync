@@ -18,6 +18,7 @@ const AUTH_PHASES = {
 } as const;
 
 const PREVIEW_PHASES = {
+  'pager-layout': 3, 'pager-content': 3, 'pager-scroll': 3, 'pager-target': 3,
   step: 1, 'root-committed': 0, 'root-unmounted': 0, 'provider-committed': 0, 'provider-unmounted': 0,
   'setup-start': 0, 'setup-failed': 0, 'setup-show': 0, 'setup-skip': 0, 'setup-pending': 0,
   'onboarding-committed': 0, 'onboarding-unmounted': 0, 'preview-branch': 0, 'preview-committed': 0,
@@ -132,6 +133,12 @@ export function createDeviceDiagnostics(
           host: HOSTS, association: WEB_ASSOCIATIONS,
           document: ['unavailable', 'loading', 'interactive', 'complete', 'other', 'deadline', 'busy', 'unassociated'],
           dimensionPointsPerUnit: 16,
+          pagerLayout: ['root', 'pager', 'page0', 'page1', 'page2', 'body0', 'body1', 'body2'],
+          pagerContent: ['pager', 'page0', 'page1', 'page2'],
+          pagerScroll: ['drag-begin', 'drag-end', 'momentum-end', 'page0-drag-begin', 'page1-drag-begin', 'page2-drag-begin',
+            'page0-drag-end', 'page1-drag-end', 'page2-drag-end', 'page0-momentum-end', 'page1-momentum-end', 'page2-momentum-end'],
+          pagerTarget: ['resize', 'next'],
+          pagerTargetFlags: ['animated', 'ref-present'], // Third count is flags, not a dimension.
           playerBranch: ['fallback', 'static', 'timed', 'nativeAvailable', 'failed', 'active', 'demo'],
           playerGates: ['mounted', 'empty', 'onboarding', 'showRenderer', 'visible', 'occluded', 'fullscreen', 'parked'],
           rustAssociation: ['unavailable', 'preview', 'main-portrait', 'main-landscape', 'ambiguous'],

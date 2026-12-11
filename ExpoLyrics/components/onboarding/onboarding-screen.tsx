@@ -16,11 +16,12 @@ import {
   NativeSyntheticEvent,
   Platform,
   StyleSheet,
+  ScrollView,
   Text,
   View,
   useWindowDimensions,
 } from "react-native";
-import { GestureHandlerRootView, ScrollView as GestureScrollView } from "react-native-gesture-handler";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Reanimated, {
   Extrapolation,
   interpolate,
@@ -56,7 +57,7 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { MotionPressable as Pressable } from "@/components/ui/motion-pressable";
 import { Design } from "@/constants/design";
 
-const AnimatedGestureScrollView = Reanimated.createAnimatedComponent(GestureScrollView);
+const AnimatedScrollView = Reanimated.createAnimatedComponent(ScrollView);
 
 function inferDefaultBridgeUrl() {
   const configuredBridgeUrl =
@@ -155,6 +156,9 @@ function GlassIcon({ icon, active }: { icon: IoniconName; active?: boolean }) {
   );
 }
 
+type PagerDiagnosticPhase = Extract<PreviewPhase, 'pager-layout' | 'pager-content' | 'pager-scroll' | 'pager-target'>;
+type PagerDiagnostic = (phase: PagerDiagnosticPhase, source: number, x: number, y: number) => void;
+
 function StepPage({
   index,
   itemWidth,
@@ -162,6 +166,7 @@ function StepPage({
   active,
   landscape,
   children,
+  onDiagnostic,
 }: {
   index: number;
   itemWidth: number;
@@ -169,6 +174,7 @@ function StepPage({
   active: boolean;
   landscape: boolean;
   children: ReactNode;
+  onDiagnostic?: PagerDiagnostic;
 }) {
   const reduceMotion = useReducedMotion();
   const insets = useSafeAreaInsets();
@@ -198,8 +204,13 @@ function StepPage({
   }, [index, itemWidth]);
 
   return (
-    <GestureScrollView
+    <ScrollView
       style={{ width: itemWidth }}
+      onLayout={onDiagnostic ? ({ nativeEvent: { layout } }) => onDiagnostic('pager-layout', 2 + index, layout.width, layout.height) : undefined}
+      onContentSizeChange={onDiagnostic ? (width, height) => onDiagnostic('pager-content', 1 + index, width, height) : undefined}
+      onScrollBeginDrag={onDiagnostic ? ({ nativeEvent: { contentOffset } }) => onDiagnostic('pager-scroll', 3 + index, contentOffset.x, contentOffset.y) : undefined}
+      onScrollEndDrag={onDiagnostic ? ({ nativeEvent: { contentOffset } }) => onDiagnostic('pager-scroll', 6 + index, contentOffset.x, contentOffset.y) : undefined}
+      onMomentumScrollEnd={onDiagnostic ? ({ nativeEvent: { contentOffset } }) => onDiagnostic('pager-scroll', 9 + index, contentOffset.x, contentOffset.y) : undefined}
       aria-hidden={!active}
       accessibilityElementsHidden={!active}
       importantForAccessibility={active ? "auto" : "no-hide-descendants"}
@@ -215,10 +226,13 @@ function StepPage({
       showsVerticalScrollIndicator={false}
       nestedScrollEnabled
     >
-      <Reanimated.View style={[styles.pageInner, landscape && styles.pageInnerLandscape, animatedStyle]}>
+      <Reanimated.View
+        onLayout={onDiagnostic ? ({ nativeEvent: { layout } }) => onDiagnostic('pager-layout', 5 + index, layout.width, layout.height) : undefined}
+        style={[styles.pageInner, landscape && styles.pageInnerLandscape, animatedStyle]}
+      >
         {children}
       </Reanimated.View>
-    </GestureScrollView>
+    </ScrollView>
   );
 }
 
@@ -277,6 +291,16 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const scrollX = useSharedValue(0);
   const [step, setStep] = useState(0);
   const diagnosticSteps = useRef<TraceScope<PreviewPhase> | undefined>(undefined);
+  const pagerDiagnosticCount = useRef(0);
+  // No frame-by-frame JS work. At most 32 numeric, quantized events per mount,
+  // collected only at layout, drag/momentum boundaries and programmatic targets.
+  const recordPagerDiagnostic = useCallback<PagerDiagnostic>((phase, source, x, y) => {
+    const trace = diagnosticSteps.current;
+    if (!diagnostics || !trace || pagerDiagnosticCount.current >= 32) return;
+    pagerDiagnosticCount.current += 1;
+    trace.record(phase, source, diagnostics.diagnosticDimension(x),
+      phase === 'pager-target' ? y : diagnostics.diagnosticDimension(y));
+  }, []);
   useEffect(() => {
     const recorder = diagnostics?.getDeviceDiagnostics();
     const trace = recorder?.beginPreview();
@@ -313,8 +337,9 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
     // Preserve the selected page on rotation or split-screen resizing.
     const offset = stepRef.current * itemWidth;
     scrollX.value = offset;
+    recordPagerDiagnostic('pager-target', 0, offset, scrollRef.current ? 2 : 0);
     scrollRef.current?.scrollTo({ x: offset, animated: false });
-  }, [itemWidth, scrollX]);
+  }, [itemWidth, scrollX, recordPagerDiagnostic]);
 
   const connectionStatus = usePlaybackStore((s) => s.connectionStatus);
   const setServerUrlStore = usePlaybackStore((s) => s.setServerUrl);
@@ -481,6 +506,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
     const nextStep = Math.min(step + 1, ONBOARDING_STEPS.length - 1);
     setStep(nextStep);
     // Scroll events are the single source of truth for the page animation.
+    recordPagerDiagnostic('pager-target', 1, nextStep * itemWidth, (reduceMotion ? 0 : 1) | (scrollRef.current ? 2 : 0));
     scrollRef.current?.scrollTo({
       x: nextStep * itemWidth,
       animated: !reduceMotion,
@@ -489,6 +515,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
     isLastStep,
     itemWidth,
     persistBridgeSettings,
+    recordPagerDiagnostic,
     reduceMotion,
     step,
   ]);
@@ -499,6 +526,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
 
   const handleMomentumEnd = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      recordPagerDiagnostic('pager-scroll', 2, event.nativeEvent.contentOffset.x, event.nativeEvent.contentOffset.y);
       const nextStep = Math.max(
         0,
         Math.min(
@@ -508,16 +536,23 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
       );
       setStep(nextStep);
     },
-    [itemWidth],
+    [itemWidth, recordPagerDiagnostic],
   );
 
   return (
-    <GestureHandlerRootView style={styles.root}>
+    <GestureHandlerRootView
+      style={styles.root}
+      onLayout={diagnosticsEnabled ? ({ nativeEvent: { layout } }) => recordPagerDiagnostic('pager-layout', 0, layout.width, layout.height) : undefined}
+    >
       <View style={styles.container}>
         <SetupBackground />
 
-        <AnimatedGestureScrollView
+        <AnimatedScrollView
           ref={scrollRef}
+          onLayout={diagnosticsEnabled ? ({ nativeEvent: { layout } }) => recordPagerDiagnostic('pager-layout', 1, layout.width, layout.height) : undefined}
+          onContentSizeChange={diagnosticsEnabled ? (width, height) => recordPagerDiagnostic('pager-content', 0, width, height) : undefined}
+          onScrollBeginDrag={diagnosticsEnabled ? ({ nativeEvent: { contentOffset } }) => recordPagerDiagnostic('pager-scroll', 0, contentOffset.x, contentOffset.y) : undefined}
+          onScrollEndDrag={diagnosticsEnabled ? ({ nativeEvent: { contentOffset } }) => recordPagerDiagnostic('pager-scroll', 1, contentOffset.x, contentOffset.y) : undefined}
           horizontal
           pagingEnabled
           bounces={false}
@@ -542,6 +577,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
               scrollX={scrollX}
               active={index === step}
               landscape={landscape}
+              onDiagnostic={diagnosticsEnabled ? recordPagerDiagnostic : undefined}
             >
               <View style={[index === 0 ? styles.welcomeRow : styles.stepLayout, columnLayout && styles.stepLandscape, index === 1 && threeColumns && styles.appearanceLayoutLandscape]}>
               <View style={[index === 0 ? styles.welcomeArtColumn : styles.stepHeading, columnLayout && styles.headingLandscape, index === 1 && threeColumns && styles.appearanceHeadingLandscape]}>
@@ -725,7 +761,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
               </View>
             </StepPage>
           ))}
-        </AnimatedGestureScrollView>
+        </AnimatedScrollView>
 
         <View style={[styles.footer, { paddingBottom: insets.bottom + (landscape ? 10 : 16), paddingLeft: insets.left + 22, paddingRight: insets.right + 22 }]}>
           <LinearGradient

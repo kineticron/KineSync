@@ -2,8 +2,9 @@ const assert = require('node:assert/strict');
 const { createLoader } = require('./module.cjs');
 const { createComponentHost, jsxRuntime, nodes } = require('./component.cjs');
 
-function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', cameraGranted = false } = {}) {
+function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', cameraGranted = false, diagnostics = false, reducedMotion = true } = {}) {
   const host = createComponentHost({ effects: true });
+  const viewport = { width: 390, height: 844 };
   const timers = new Map();
   const permissions = [], saves = [], coverage = [], activation = [], alerts = [];
   let timerId = 0;
@@ -20,15 +21,15 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
   const load = createLoader({
     react: host.react, 'react/jsx-runtime': jsxRuntime,
     'react-native': {
-      Modal: 'Modal', Text: 'Text', View: 'View', StyleSheet: { create: styles => styles },
-      useWindowDimensions: () => ({ width: 390, height: 844 }),
+      Modal: 'Modal', Text: 'Text', View: 'View', ScrollView: 'ScrollView', StyleSheet: { create: styles => styles },
+      useWindowDimensions: () => viewport,
       Alert: { alert: (...args) => alerts.push(args) }, Platform: { OS: 'ios' },
     },
     'react-native-gesture-handler': { GestureHandlerRootView: 'GestureRoot', ScrollView: 'GestureScroll' },
     'react-native-reanimated': {
-      View: 'AnimatedView', createAnimatedComponent: type => { assert.equal(type, 'GestureScroll'); return 'AnimatedGestureScroll'; },
+      View: 'AnimatedView', createAnimatedComponent: type => { assert.equal(type, 'ScrollView'); return 'AnimatedScroll'; },
       FadeInUp: fade, FadeInDown: fade, ReduceMotion: { System: 'system' }, Extrapolation: { CLAMP: 'clamp' },
-      useReducedMotion: () => true, useAnimatedScrollHandler: handlers => handlers.onScroll,
+      useReducedMotion: () => reducedMotion, useAnimatedScrollHandler: handlers => handlers.onScroll,
       useAnimatedStyle: () => ({}), useSharedValue: initial => host.react.useRef({ value: initial }).current,
     },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) },
@@ -37,6 +38,7 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
     'expo-linear-gradient': { LinearGradient: 'LinearGradient' }, 'expo-router': { router: {} },
     'expo-camera': { CameraView: 'Camera', useCameraPermissions: () => [{ granted: cameraGranted }, deferred(permissions)] },
     '@/assets/images/R.png': 1,
+    '@/components/ui/device-diagnostics-button': { DeviceDiagnosticsButton: 'DiagnosticsButton' },
     '@/lib/bridge-settings': { saveBridgeSettings: deferred(saves) },
     '@/lib/bridge-client': { bridgeClient: { reconnectNow: () => activation.push(['connect']), disconnect: () => activation.push(['disconnect']) } },
     '@/lib/mobile-lyrics-settings': { saveMobileLyricsSettings: async () => {} },
@@ -48,7 +50,10 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
     './renderer-preview': { RendererPreview: 'RendererPreview' },
     './gradient-word': { GradientWord: 'GradientWord' },
     './setup-motion': { SetupBackground: 'SetupBackground', LyricReveal: 'LyricReveal' },
-  }, { setTimeout, clearTimeout, URL });
+  }, { setTimeout, clearTimeout, URL, process: { env: diagnostics ? {
+    EXPO_PUBLIC_KINESYNC_DEVICE_DIAGNOSTICS: '1', EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA: 'a'.repeat(40),
+  } : {} }, globalThis: {} });
+  if (diagnostics) load('lib/device-diagnostics.ts').exports.initializeDeviceDiagnostics();
   const file = onboarding ? 'onboarding/onboarding-screen' : 'lyrics/settings-menu';
   const Component = load('components/' + file + '.tsx').exports[onboarding ? 'Onboarding' : 'SettingsMenu'];
   const props = {
@@ -78,10 +83,10 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
     }
   }
   return {
-    host, load, props, permissions, saves, coverage, activation, alerts, timers, modal, open, tick, draw, pressText, pressLabel,
+    host, load, props, viewport, permissions, saves, coverage, activation, alerts, timers, modal, open, tick, draw, pressText, pressLabel,
     scan: (data = JSON.stringify({ u: 'ws://localhost:3001', k: '0123456789abcdef0123456789abcdef' })) =>
       find(node => node.type === 'Camera').props.onBarcodeScanned({ data }),
-    page: page => find(node => node.type === 'AnimatedGestureScroll').props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: page * 390 } } }),
+    page: page => find(node => node.type === 'AnimatedScroll').props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: page * 390 } } }),
   };
 }
 

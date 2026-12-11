@@ -101,8 +101,9 @@ test('shared press targets delegate timing and update feedback from native event
 
 test('scroll and gesture roots are passed to native hosts', () => {
   const onboarding = mountScanner(true);
-  const scroller = onboarding.draw().find(node => node.type === 'AnimatedGestureScroll');
+  const scroller = onboarding.draw().find(node => node.type === 'AnimatedScroll');
   assert.ok(scroller?.props.pagingEnabled);
+  assert.ok(onboarding.draw().some(node => node.type === 'GestureRoot'));
 
   const settings = mountScanner(false);
   const modals = settings.draw().filter(node => node.type === 'Modal');
