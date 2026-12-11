@@ -1,6 +1,6 @@
 // Static artifact inspection, never runtime registration or presented FPS proof.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const {execFileSync}=require('node:child_process');
+const {execFileSync,spawnSync}=require('node:child_process');
 const need=(ok,message)=>{if(!ok)throw Error(message);};
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
 const read=f=>fs.readFileSync(f,'utf8');
@@ -26,12 +26,12 @@ function validateSwift(final,provider){
 function parseLinkMap(text){
  need(text.includes('# Object files:')&&text.includes('# Symbols:'),'Malformed LinkMap');
  const objects=[...text.split('# Object files:')[1].split('# Sections:')[0].matchAll(/^\[\s*(\d+)\]\s+(.+)$/gm)].map(m=>({id:Number(m[1]),member:m[2]}));
- const symbols=[...text.split('# Symbols:')[1].split('# Dead Stripped Symbols:')[0].matchAll(/^0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+\[\s*(\d+)\]\s+(.+)$/gm)].map(m=>({id:Number(m[1]),name:m[2]}));
+ const symbols=[...text.split('# Symbols:')[1].split('# Dead Stripped Symbols:')[0].matchAll(/^(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+\[\s*(\d+)\]\s+(.+)$/gm)].map(m=>({address:BigInt(m[1]),size:BigInt(m[2]),id:Number(m[3]),name:m[4]}));
  return {live(name,symbol){
   const found=objects.filter(o=>new RegExp('(?:[/(:])'+escape(name)+'\\)?$').test(o.member));
   need(found.length===1,'Missing/ambiguous object '+name);
   need(symbols.some(s=>s.id===found[0].id&&(!symbol||s.name===symbol)),'Object not live '+name);
-  return found[0];
+  return {...found[0],definitions:symbols.filter(s=>s.id===found[0].id&&(!symbol||s.name===symbol))};
  }};
 }
 
@@ -57,12 +57,13 @@ function methodList(lines,key,implementation){
    need(entry&&!(field in entry),'Orphan/duplicate method field');
    if(field==='imp')need('types' in entry,'Implementation before ABI');
    entry[field]=value;
+   if(field==='imp')entry.impAddress=BigInt(/^imp\s+(0x[0-9a-fA-F]+)/.exec(line)[1]).toString(16);
   }
  }
  need(entries.length===count&&entries.every(e=>typeof e.types==='string'&&(implementation?typeof e.imp==='string':!('imp' in e))),'Method count/entry mismatch');
  return entries;
 }
-function validateMetadata(text){
+function validateMetadata(text,finalSymbols){
  const matches=[...text.matchAll(/^[0-9a-fA-F]{8,16}\s+0x[0-9a-fA-F]+\s+_OBJC_CLASS_\$_KineSyncUICadenceCollector\s*$/gm)];
  need(matches.length===1,'Missing/ambiguous collector class');
  const tail=text.slice(matches[0].index+matches[0][0].length);
@@ -84,111 +85,222 @@ function validateMetadata(text){
  const implementation=methodList(parts[1].split('\n').map(l=>l.trim()).filter(Boolean),'baseMethods',true)
   .filter(e=>e.name==='uiCadenceSnapshot');
  need(implementation.length===1&&implementation[0].types==='@16@0:8'&&implementation[0].imp==='+[KineSyncUICadenceCollector uiCadenceSnapshot]','Missing/ambiguous typed class implementation');
+ const imp=implementation[0];
+ need(typeof finalSymbols==='string','Missing final-image symbol evidence');
+ const definitions=[...finalSymbols.matchAll(/^([0-9a-fA-F]{16})\s+[tT]\s+(.+)$/gm)].filter(m=>m[2]===imp.imp);
+ need(definitions.length===1&&BigInt('0x'+definitions[0][1]).toString(16)===imp.impAddress,'Final implementation address mismatch');
+
 }
 
-// Deliberately NOT an ARM decoder or CFG reconstructor. Apple tools decode bytes.
-// This checker accepts only the bounded straight-line subset below, with exact
-// operand semantics, and fails closed for unsupported control flow/encodings.
-// MOVZ semantics: Arm armasm Reference Guide 100076/0100, MOVZ.
-function register(s){
- const m=/^([wx])([0-9]|[12][0-9]|30)$/.exec(s||'');
- return m?{id:Number(m[2]),width:m[1]==='w'?32:64}:null;
+// Apple decodes Mach-O and ARM64. This module only joins decoded records and
+// recognizes the explicit adjacent reference-load / MOV / direct-call sequence.
+function register(s){const m=/^([wx])([0-9]|[12][0-9]|30)$/.exec(s||'');return m?{id:Number(m[2]),width:m[1]==='w'?32:64}:null;}
+function immediate(s){return /^#?(?:0x[0-9a-f]+|[0-9]+)$/i.test(s||'')?BigInt(s.replace(/^#/,'')):undefined;}
+function validateToolHelp(help){
+ need(typeof help==='string'&&help.length>0,'Missing decoder help');
+ for(const option of ['--macho','--reloc','--full-contents'])
+  need(help.split(/\s+/).some(token=>token===option||token===option+','),'Unsupported Apple tool option '+option);
 }
-function immediate(s){
- if(!/^#?(?:0x[0-9a-f]+|[0-9]+)$/i.test(s||''))return undefined;
- return BigInt(s.replace(/^#/,''));
+function checkedOutput(record,input){
+ need(record&&record.inputSha256===hash(input),'Tool/input hash mismatch');
+ need(/^[a-f0-9]{64}$/.test(record.toolSha256||'')&&record.toolPath?.startsWith('/')&&typeof record.version==='string'&&record.version.length>0,'Missing tool identity');
+ need(record.status===0&&record.stderr===''&&typeof record.stdout==='string'&&record.stdoutSha256===hash(record.stdout),'Failed/ambiguous tool output');
+ return record.stdout;
 }
-function moveValue(op,a,regs){
- const dest=register(a[0]);need(dest,'Unsupported move destination');
- const mask=(1n<<BigInt(dest.width))-1n;
- if(op==='movz'){
-  need(a.length===2||a.length===3,'Unsupported MOVZ operands');
-  const imm=immediate(a[1]);
-  need(imm!==undefined&&imm<=65535n,'Invalid MOVZ immediate');
-  const shift=a.length===2?0:/^lsl #(?:0|16|32|48)$/.test(a[2])?Number(a[2].slice(5)):-1;
-  need(shift>=0&&shift<dest.width,'Invalid MOVZ shift/width');
-  return (imm<<BigInt(shift))&mask;
+function sectionsFrom(text,bytes){
+ const sections=[];const parts=text.split(/^\s*Section\s*$/m);
+ need(parts[0].trim()===''||/^\/[^\n]+:\nLoad command [0-9]+\n/.test(parts[0]),'Unsupported section output header');
+ const chunks=parts.slice(1).map(c=>c.split(/^Load command /m)[0]);
+ need(chunks.length>0,'No decoded sections');
+ for(const chunk of chunks){
+  const field=(key,pattern)=>one([...chunk.matchAll(new RegExp('^\\s*'+key+'\\s+('+pattern+')\\s*$','gm'))].map(m=>m[1]),'section '+key);
+  const name=field('sectname','__[A-Za-z0-9_]+'),segment=field('segname','__[A-Za-z0-9_]+');
+  const address=BigInt(field('addr','0x[0-9a-fA-F]+')),size=BigInt(field('size','0x[0-9a-fA-F]+')),offset=BigInt(field('offset','[0-9]+'));
+  const flags=BigInt(field('flags','0x[0-9a-fA-F]+'));
+  // No guessing the file layout of zero-fill sections. They cannot hold proof.
+  const zeroFill=[1n,12n,18n].includes(flags&255n);
+  need(size<=BigInt(Number.MAX_SAFE_INTEGER)&&address+size<=1n<<64n,'Invalid section bounds');
+  if(!zeroFill)need(offset+size<=BigInt(bytes.length),'Section exceeds retained object');
+  const key=segment+','+name;
+  need(!sections.some(s=>s.key===key),'Duplicate section identity');
+  sections.push({key,name,segment,address,size,offset,zeroFill});
  }
- need(op==='mov'&&a.length===2,'Unsupported MOV operands');
- const source=register(a[1]);
- if(source){
-  need(source.width===dest.width,'Invalid mixed-width MOV');
-  const value=regs.get(source.id);return value===undefined?undefined:value&mask;
- }
- if(a[1]===(dest.width===32?'wzr':'xzr'))return 0n;
- const imm=immediate(a[1]);need(imm!==undefined&&imm<=mask,'Unsupported MOV immediate');
- return imm;
+ return sections;
 }
-function methods(text){
- const records=[];let current;
+function symbolsFrom(text,sections){
+ const symbols=[];
+ for(const line of text.split('\n').filter(Boolean)){
+  let m=/^([0-9a-fA-F]{16}) \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) (?:non-external|external|private external)(?: \[[^\]]+\])? (.+)$/.exec(line);
+  if(m){const section=one(sections.filter(s=>s.key===m[2]+','+m[3]),'symbol section');const address=BigInt('0x'+m[1]);need(address>=section.address&&address<section.address+section.size,'Symbol outside section');symbols.push({name:m[4],section,address});continue;}
+  // Undefined symbols are supporting references, never addresses.
+  if(/^\s*\(undefined\) external .+$/.test(line))continue;
+  throw Error('Unsupported nm -nm record '+line);
+ }
+ need(symbols.length>0,'Missing defined symbols');return symbols;
+}
+function relocationsFrom(text,sections){
+ const result=[];let section,expected=0,count=0;
+ const finish=()=>{if(section)need(count===expected,'Relocation row count mismatch');};
+ for(const raw of text.split('\n')){
+  const line=raw.trim();if(!line)continue;
+  const h=/^Relocation information \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) ([0-9]+) entries$/.exec(line);
+  if(h){finish();section=one(sections.filter(s=>s.key===h[1]+','+h[2]),'relocation section');expected=Number(h[3]);count=0;continue;}
+  if(/^address\s+pcrel\s+length\s+extern\s+type\s+scattered\s+symbolnum\/value$/.test(line))continue;
+  if(/^\/[^\n]+:$/.test(line)&&!section)continue;
+  const m=/^([0-9a-fA-F]{8,16})\s+(True|False)\s+(long|\?\(\s*3\))\s+(True|False)\s+([A-Z0-9_]+)\s+(True|False)\s+(\S+)$/.exec(line);
+  need(m&&section,'Unsupported relocation output '+line);
+  const offset=BigInt('0x'+m[1]),width=m[3]==='long'?4n:8n;
+  need(offset+width<=section.size,'Relocation outside section');
+  need(!result.some(r=>r.section.key===section.key&&r.offset===offset),'Duplicate relocation site');
+  const type={PAGE21:'ARM64_RELOC_PAGE21',PAGOF12:'ARM64_RELOC_PAGEOFF12',UNSIGND:'ARM64_RELOC_UNSIGNED',BR26:'ARM64_RELOC_BRANCH26'}[m[5]]||m[5];
+  result.push({section,offset,type,target:m[7],width,pcrel:m[2]==='True',external:m[4]==='True',scattered:m[6]==='True'});count++;
+ }
+ finish();need(result.length>0,'Missing relocations');return result;
+}
+function methods(text,sections){
+ const records=[];let current,section;
  for(const line of text.split('\n')){
-  if(!line.trim()||/^Contents of /.test(line)||!current&&/^\/[^\n]+:$/.test(line))continue;
-  if(/^\S.*:\s*$/.test(line)&&!/^[0-9a-fA-F]{8,16}\s/.test(line)){
-   need(/^(?:[-+]\[.+\]|_[_A-Za-z0-9.$]+):$/.test(line),'Unsupported/ambiguous code label');
+  if(!line.trim())continue;
+  const h=/^Contents of \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) section$/.exec(line);
+  if(h){section=one(sections.filter(s=>s.key===h[1]+','+h[2]),'disassembly section');current=undefined;continue;}
+  if(/^\/[^\n]+:$/.test(line)&&!current)continue;
+  if(/^[-+]\[.+\]:$/.test(line)||/^_[_A-Za-z0-9.$]+:$/.test(line)){
+   need(section,'Code label without section');
    const name=line.slice(0,-1);need(!records.some(r=>r.name===name),'Duplicate method');
-   current={name,instructions:[]};records.push(current);continue;
+   current={name,section,instructions:[]};records.push(current);continue;
   }
-  const m=line.match(/^\s*([0-9a-fA-F]{8,16})\s+([a-z][a-z0-9.]*)\s*(.*)$/);
+  const m=/^\s*([0-9a-fA-F]{8,16})\s+([a-z][a-z0-9.]*)\s*(.*)$/.exec(line);
   need(m&&current,'Unsupported disassembly record');
   const address=BigInt('0x'+m[1]),previous=current.instructions.at(-1);
-  need(address%4n===0n&&(!previous||address===previous.address+4n),'Noncontiguous/duplicate instruction address');
-  const rest=m[3],code=rest.split(/;|\/\/|##/)[0].trim();
-  current.instructions.push({address,op:m[2],rest,args:code?code.split(/\s*,\s*/):[]});
+  need(address%4n===0n&&address>=section.address&&address+4n<=section.address+section.size&&(!previous||address===previous.address+4n),'Instruction outside section/noncontiguous');
+  // Comments are never identity evidence.
+  const code=m[3].split(/;|\/\/|##/)[0].trim();
+  current.instructions.push({address,op:m[2],code,section});
  }
  need(records.length>0,'No disassembled methods');return records;
 }
-function step(instruction,regs,tags){
- const {op,args:a,rest}=instruction,dest=register(a[0]);
- // No unmodeled data processing is allowed to silently preserve registers.
- need(['mov','movz','adrp','add','sub','ldr','ldur','stp','str','stur','nop','paciasp','pacibsp'].includes(op),'Unsupported straight-line instruction '+op);
- if(op==='nop'||op==='paciasp'||op==='pacibsp'){need(a.length===0,'Unexpected operands');return;}
- if(['ldr','ldur'].includes(op))need(!/!|],/.test(a.join(',')),'Unsupported load writeback');
- if(['stp','str','stur'].includes(op)){
-  need(!/!|],/.test(a.join(',')),'Unsupported memory writeback');return;
+function parseObject(evidence){
+ need(evidence&&Buffer.isBuffer(evidence.bytes),'Exact retained object required');
+ const bytes=evidence.bytes,sha256=hash(bytes);
+ need(evidence.sha256===sha256,'Object hash mismatch');
+ const outputs=evidence.outputs;
+ need(outputs&&Object.keys(outputs).sort().join(',')==='disassembly,relocations,sections,symbols','Incomplete object tool evidence');
+ const raw=Object.fromEntries(Object.entries(outputs).map(([k,v])=>[k,checkedOutput(v,bytes)]));
+ const sections=sectionsFrom(raw.sections,bytes),symbols=symbolsFrom(raw.symbols,sections);
+ const relocations=relocationsFrom(raw.relocations,sections),records=methods(raw.disassembly,sections);
+ for(const r of records){
+  const symbol=one(symbols.filter(s=>s.name===r.name&&s.section.key===r.section.key),'method symbol');
+  need(r.instructions.length>0&&symbol.address===r.instructions[0].address,'Method symbol/address mismatch');
+  const next=symbols.filter(s=>s.section.key===r.section.key&&s.address>symbol.address).sort((a,b)=>a.address<b.address?-1:1)[0];
+  need(!next||r.instructions.at(-1).address<next.address,'Method extends across next symbol');
  }
- need(dest||a[0]==='sp','Unsupported destination');
- if(!dest)return;
- let value,tag;
- if(op==='mov'||op==='movz'){
-  value=moveValue(op,a,regs);
-  if(op==='mov'&&register(a[1])?.width===64&&dest.width===64)tag=tags.get(register(a[1]).id);
+ const relocation=(section,address,type)=>{
+  const r=one(relocations.filter(r=>r.section.key===section.key&&section.address+r.offset===address),'relocation site');
+  need(r.type===type&&r.external&&!r.scattered,'Wrong/unsupported relocation type or reference');
+  need(r.width===(type==='ARM64_RELOC_UNSIGNED'?8n:4n)&&r.pcrel===(type==='ARM64_RELOC_PAGE21'||type==='ARM64_RELOC_BRANCH26'),'Wrong relocation width/PC-relative mode');return r;
+ };
+ const symbol=name=>one(symbols.filter(s=>s.name===name),'reference symbol');
+ const data=(s,address,count)=>{
+  need(!s.zeroFill&&address>=s.address&&address+BigInt(count)<=s.address+s.size,'Reference data outside section');
+  const offset=s.offset+address-s.address;return bytes.subarray(Number(offset),Number(offset)+count);
+ };
+ return {sha256,records,relocation,symbol,data,sections};
+}
+function loadedReference(object,first,second){
+ need(first.op==='adrp'&&second?.op==='ldr'&&second.address===first.address+4n,'Unsupported reference sequence');
+ const a=/^(x(?:[0-9]|[12][0-9]|30)), #?(?:0x0|0)$/.exec(first.code);
+ const b=/^(x(?:[0-9]|[12][0-9]|30)), \[(x(?:[0-9]|[12][0-9]|30))(?:, #(?:0x0|0))?\]$/.exec(second.code);
+ need(a&&b&&a[1]===b[2],'Unsupported reference operands/addend');
+ const page=object.relocation(first.section,first.address,'ARM64_RELOC_PAGE21');
+ const load=object.relocation(second.section,second.address,'ARM64_RELOC_PAGEOFF12');
+ need(page.target===load.target,'Mismatched page/slot relocation');
+ const slot=object.symbol(page.target);
+ need(['__objc_classrefs','__objc_selrefs'].includes(slot.section.name)&&slot.address%8n===0n,'Wrong reference slot section/alignment');
+ need(object.data(slot.section,slot.address,8).every(b=>b===0),'Unsupported pointer addend');
+ const pointer=object.relocation(slot.section,slot.address,'ARM64_RELOC_UNSIGNED');
+ let value;
+ if(slot.section.name==='__objc_classrefs'){
+  need(pointer.target==='_OBJC_CLASS_$_KineSyncUICadenceCollector','Wrong collector pointer relocation');value={kind:'class',value:'collector'};
  }else{
-  // Addresses are not numeric owner values. Loads/arithmetics kill constants.
-  if(/Objc class ref:\s*KineSyncUICadenceCollector\s*$/.test(rest))tag='collector';
-  else if(/Objc selector ref:\s*([A-Za-z:]+)\s*$/.test(rest))tag=rest.match(/Objc selector ref:\s*([A-Za-z:]+)\s*$/)[1];
-  else if(op==='ldr'&&a.length===2&&a[1]==='[x'+dest.id+']')tag=tags.get(dest.id);
+  const str=object.symbol(pointer.target);
+  need(str.section.name==='__objc_methname','Wrong selector string section');
+  const available=Number(str.section.address+str.section.size-str.address),max=Math.min(available,128);
+  const data=object.data(str.section,str.address,max),end=data.indexOf(0);
+  need(end>0&&end<128,'Unsupported/unterminated selector bytes');
+  const selector=data.subarray(0,end).toString('ascii');
+  need(/^[A-Za-z:]+$/.test(selector),'Unsupported selector encoding');value={kind:'selector',value:selector};
  }
- if(dest.width!==64)tag=undefined;
- if(value===undefined)regs.delete(dest.id);else regs.set(dest.id,value);
- if(tag)tags.set(dest.id,tag);else tags.delete(dest.id);
+ return {destination:register(b[1]).id,value:{...value,object:object.sha256,section:slot.section.key,slot:slot.address.toString(16),load:second.address.toString(16)}};
 }
-function exitKind(op){
- if(['ret','retaa','retab','eret','br','braa','brab','b'].includes(op))return 'exit';
- if(/^(?:b\.|bc\.|cbz$|cbnz$|tbz$|tbnz$)/.test(op))return 'unsupported';
- return null;
-}
-function validateOwner(text,id){
- need(id===1||id===2,'Unknown owner');
- const name=id===1?'RCTLoomDisplayLink':'RCTScheduler',label='+['+name+' load]';
- const record=one(methods(text).filter(r=>r.name===label),'owner load');
- const regs=new Map(),tags=new Map();
- for(const instruction of record.instructions){
-  const {op,rest}=instruction;
-  need(!exitKind(op),'Unsupported control flow before registration');
-  if(op==='bl'||op==='blr'){
-   need(op==='bl'&&/_objc_msgSend(?:\$registerOwner:debug:ndebug:optimized:)?(?:\s|$)/.test(rest),'Unsupported registration call');
-   const selector=rest.includes('_objc_msgSend$registerOwner:debug:ndebug:optimized:')?'registerOwner:debug:ndebug:optimized:':tags.get(1);
-   need(tags.get(0)==='collector'&&selector==='registerOwner:debug:ndebug:optimized:','Unproven registration target');
-   const args=[2,3,4,5].map(n=>regs.get(n));
-   need(args[0]===BigInt(id)&&args.slice(1).every(n=>n===0n||n===1n),'Wrong/unknown owner ABI constants');
-   return {owner:id,debug:!!args[1],ndebug:!!args[2],optimized:!!args[3]};
+function canonicalPrefix(object,record){
+ const state=new Map(),calls=[];
+ const instructions=record.instructions;
+ need(instructions.length<=256,'Unsupported method size');
+ for(let i=0;i<Math.min(instructions.length,64);i++){
+  const ins=instructions[i],{op,code}=ins;
+  // These exact frame-only prologue forms cannot write an argument register.
+  if((op==='stp'&&/^x29, x30, \[sp, #-(?:0x10|16)\]!$/.test(code))||
+     (op==='mov'&&code==='x29, sp')||
+     (op==='sub'&&/^sp, sp, #(?:0x[0-9a-f]+|[0-9]+)$/.test(code))||
+     (['nop','paciasp','pacibsp'].includes(op)&&code==='')){need(state.size===0&&calls.length===0&&i<4,'Non-entry prologue');continue;}
+  if(op==='ret'&&code==='')break;
+  if(op==='adrp'){
+   const loaded=loadedReference(object,ins,instructions[i+1]);
+   state.delete(register(code.split(',')[0]).id);
+   state.set(loaded.destination,loaded.value);i++;continue;
   }
-  step(instruction,regs,tags);
+  if(op==='mov'){
+   const a=/^([wx](?:[0-9]|[12][0-9]|30)), (.+)$/.exec(code);
+   need(a,'Unsupported MOV');const dest=register(a[1]),source=register(a[2]);let value;
+   if(source){
+    need(source.width===dest.width,'Unsupported mixed-width move');
+    value=state.get(source.id);
+    need(value&&((value.kind==='constant')||dest.width===64),'Unknown/wrong-width copy');
+   }else{
+    const n=immediate(a[2]);need(n!==undefined&&n<(1n<<BigInt(dest.width)),'Unsupported immediate');
+    value={kind:'constant',value:n};
+   }
+   state.set(dest.id,value);continue;
+  }
+  if(op==='bl'){
+   need(code==='_objc_msgSend','Unsupported exact call operand');
+   const relocation=object.relocation(ins.section,ins.address,'ARM64_RELOC_BRANCH26');
+   need(relocation.target==='_objc_msgSend','Wrong call relocation target');
+   need(state.get(0)?.kind==='class'&&state.get(1)?.kind==='selector','Unproven call arguments');
+   calls.push({selector:state.get(1).value,arguments:new Map(state),method:record.name,
+    address:ins.address.toString(16),section:ins.section.key,object:object.sha256});
+   // No guessed call-clobber propagation or later path after the first call.
+   break;
+  }
+  throw Error('Unsupported canonical-prefix instruction '+op);
  }
- throw Error('No reachable registration');
+ return calls;
 }
-
-module.exports={validateMetadata,validateOwner,validateSwift,parseLinkMap,validateCompilation,validateIdentity};
+function validateOwner(evidence,id){
+ need(id===1||id===2,'Unknown owner');
+ const object=parseObject(evidence),name=id===1?'RCTLoomDisplayLink':'RCTScheduler';
+ const method=one(object.records.filter(r=>r.name==='+['+name+' load]'),'owner load');
+ const call=one(canonicalPrefix(object,method),'registration call');
+ need(call.selector==='registerOwner:debug:ndebug:optimized:','Wrong registration selector');
+ const values=[2,3,4,5].map(n=>call.arguments.get(n));
+ need(values.every(v=>v?.kind==='constant')&&values[0].value===BigInt(id)&&values.slice(1).every(v=>v.value===0n||v.value===1n),'Wrong/unknown owner ABI constants');
+ return {owner:id,debug:!!values[1].value,ndebug:!!values[2].value,optimized:!!values[3].value};
+}
+function validateBindings(evidence,id){
+ need(id===1||id===2,'Unknown binding owner');const object=parseObject(evidence);
+ const found=Object.fromEntries(['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'].map(s=>[s,[]]));
+ for(const record of object.records){
+  // Only exact first canonical calls count. Unsupported methods provide no proof.
+  let calls;try{calls=canonicalPrefix(object,record);}catch{continue;}
+  for(const call of calls)if(Object.hasOwn(found,call.selector)){
+   need(call.arguments.get(2)?.kind==='constant'&&call.arguments.get(2).value===BigInt(id),'Wrong lifecycle owner');
+   const {arguments:unused,...binding}=call;found[call.selector].push(binding);
+  }
+ }
+ for(const [selector,calls] of Object.entries(found))need(calls.length>0,'Missing supported binding '+selector);
+ return found;
+}
+module.exports={validateMetadata,validateOwner,validateBindings,validateSwift,parseLinkMap,validateCompilation,validateIdentity,parseObject,checkedOutput,validateToolHelp};
 
 function walk(dir,predicate){
  const found=[];
@@ -202,18 +314,49 @@ function walk(dir,predicate){
 function one(values,label){need(values.length===1,'Missing/ambiguous '+label);return values[0];}
 function artifact(env=process.env){
  need(process.platform==='darwin','Requires Apple artifact tooling');
+ need(env.UI_CADENCE_STATIC_PROOF_FORMAT==='apple-slot-relocations-v1','Unexpected static proof workflow format');
  const root=env.GITHUB_WORKSPACE,evidence=env.CI_EVIDENCE_DIR;
  need(root&&evidence&&path.isAbsolute(root)&&path.isAbsolute(evidence),'Missing CI roots');
  const out=path.join(evidence,'ui-cadence');
  fs.mkdirSync(out); // Existing proof directories are never replaced.
  const save=(name,data)=>fs.writeFileSync(path.join(out,name),data,{flag:'wx'});
  const run=(cmd,args,options={})=>execFileSync(cmd,args,{encoding:'utf8',maxBuffer:128*1024*1024,...options});
- const tool=(name,args,file,input)=>{
-  save(file+'.command.json',JSON.stringify(['xcrun',name,...args]));
-  const result=run('xcrun',[name,...args],input===undefined?{}:{input});
-  save(file,result);return result;
+ const toolRecords={},toolIdentities={};
+ let xcodeVersion='',decoderVersion='';
+ const tool=(name,args,file,input,inputBytes)=>{
+  const resolved=fs.realpathSync(run('xcrun',['--find',name]).trim());
+  const toolSha256=hash(fs.readFileSync(resolved));
+  const identity={toolPath:resolved,toolSha256,version:xcodeVersion+(name==='llvm-objdump'?decoderVersion:'')};
+  if(toolIdentities[name])need(toolIdentities[name].toolSha256===toolSha256&&toolIdentities[name].toolPath===resolved,'Tool changed during inspection');
+  toolIdentities[name]=identity;
+  const command=[resolved,...args];save(file+'.command.json',JSON.stringify(command));
+  const processResult=spawnSync(resolved,args,{encoding:'utf8',maxBuffer:128*1024*1024,...(input===undefined?{}:{input}),stdio:['pipe','pipe','pipe']});
+  const result=processResult.stdout||'',stderr=processResult.stderr||'',status=processResult.error||processResult.signal?-1:processResult.status;
+  save(file,result);save(file+'.stderr.txt',stderr);
+  const record={...identity,argv:command,status,stderr,stdout:result,stdoutSha256:hash(result),
+   inputSha256:inputBytes===undefined?(input===undefined?null:hash(input)):hash(inputBytes)};
+  toolRecords[file]=record;save(file+'.record.json',JSON.stringify(record,null,2));
+  need(status===0&&stderr==='','Apple inspection failed '+name);
+  need(hash(fs.readFileSync(resolved))===toolSha256,'Tool bytes changed');
+  return result;
  };
  try{
+  const setup=(name,args,file)=>{
+   const resolved=fs.realpathSync(run('xcrun',['--find',name]).trim()),toolSha256=hash(fs.readFileSync(resolved));
+   const r=spawnSync(resolved,args,{encoding:'utf8',maxBuffer:128*1024*1024});
+   const stdout=r.stdout||'',stderr=r.stderr||'',status=r.error||r.signal?-1:r.status;
+   if(toolIdentities[name])need(toolIdentities[name].toolSha256===toolSha256&&toolIdentities[name].toolPath===resolved,'Setup tool identity mismatch');
+   toolIdentities[name]={toolPath:resolved,toolSha256,version:'Raw version/help probes retained'};
+   save(file,stdout);save(file+'.stderr.txt',stderr);
+   save(file+'.record.json',JSON.stringify({argv:[resolved,...args],toolPath:resolved,toolSha256,status,stdoutSha256:hash(stdout),stderrSha256:hash(stderr),inputSha256:null},null,2));
+   need(status===0&&stderr==='','Apple setup command failed '+name);
+   need(hash(fs.readFileSync(resolved))===toolSha256,'Setup tool changed');
+   return stdout;
+  };
+  xcodeVersion=setup('xcodebuild',['-version'],'xcode-version.txt');
+  decoderVersion=setup('llvm-objdump',['--version'],'llvm-objdump-version.txt');
+  const help=setup('llvm-objdump',['--help'],'llvm-objdump-help.txt');validateToolHelp(help);
+  save('sdk-path.txt',run('xcrun',['--show-sdk-path']));
   const state=JSON.parse(read(path.join(evidence,'state.json')));
   const built=JSON.parse(read(path.join(evidence,'built-app.json')));
   need(state.ref==='loom-spike','Loom-only artifact proof');
@@ -222,13 +365,15 @@ function artifact(env=process.env){
   need(app.startsWith(derived+path.sep),'App outside DerivedData');
   const plist=JSON.parse(run('plutil',['-convert','json','-o','-',path.join(app,'Info.plist')]));
   need(typeof plist.CFBundleExecutable==='string'&&!/[\\/]/.test(plist.CFBundleExecutable),'Invalid executable');
-  const binary=path.join(app,plist.CFBundleExecutable),ipa=state.paths.ipa;
-  const arch=tool('lipo',['-archs',binary],'architecture.txt').trim();
-  const uuid=tool('dwarfdump',['--uuid',binary],'uuid.txt');
+  const builtBinary=path.join(app,plist.CFBundleExecutable),ipa=state.paths.ipa;
+  save('built-executable',fs.readFileSync(builtBinary));const binary=path.join(out,'built-executable');
+  const arch=tool('lipo',['-archs',binary],'architecture.txt',undefined,fs.readFileSync(binary)).trim();
+  const uuid=tool('dwarfdump',['--uuid',binary],'uuid.txt',undefined,fs.readFileSync(binary));
   need(/^UUID: [A-Fa-f0-9-]{36} \(arm64\) .+/m.test(uuid),'Missing executable UUID');
   const entries=run('unzip',['-Z1',ipa]).trim().split('\n');
   const entry=one(entries.filter(n=>/^Payload\/[^/]+\.app\/[^/]+$/.test(n)&&n.endsWith('/'+plist.CFBundleExecutable)),'packaged executable');
   const packaged=execFileSync('unzip',['-p',ipa,entry],{maxBuffer:512*1024*1024});
+  save('packaged-executable',packaged);
   const identity={event:env.GITHUB_SHA,checkout:run('git',['rev-parse','HEAD'],{cwd:root}).trim(),
    diagnostics:env.EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA,configuration:built.configuration,platform:built.platform,
    arch,built:hash(fs.readFileSync(binary)),packaged:hash(packaged)};
@@ -247,25 +392,44 @@ function artifact(env=process.env){
     need(hash(execFileSync('ar',['-p',archive,name+'.o'],{maxBuffer:128*1024*1024}))===hash(bytes),'Archive/object mismatch');
    }else need(fs.realpathSync(member.member)===fs.realpathSync(object),'Linked object path mismatch');
    save(name+'.o',bytes);
-   const nm=tool('nm',['-a',object],name+'.nm.txt');
+   const retained=path.join(out,name+'.o');
+   const nm=tool('nm',['-a',retained],name+'.nm.txt',undefined,bytes);
    const demangled=tool('swift-demangle',[],name+'.demangled.txt',nm);
-   objects[name]={object,member,sha256:hash(bytes),demangled};
+   objects[name]={object:retained,member,sha256:hash(bytes),demangled};
   }
   const provider=one(walk(path.join(root,'ExpoLyrics/ios/Pods/Target Support Files'),f=>path.basename(f)==='ExpoModulesProvider.swift'&&/\bKineSyncUICadenceDiagnosticsModule\.self\b/.test(read(f))),'generated provider');
   save('ExpoModulesProvider.swift',read(provider));
-  const final=tool('nm',['-a',binary],'final.nm.txt');
+  const final=tool('nm',['-a',binary],'final.nm.txt',undefined,packaged);
   validateSwift(tool('swift-demangle',[],'final.demangled.txt',final),objects.ExpoModulesProvider.demangled);
-  validateMetadata(tool('otool',['-ov',binary],'final.objc-metadata.txt'));
+  validateMetadata(tool('otool',['-ov',binary],'final.objc-metadata.txt',undefined,packaged),final);
   const owners=[];
   for(const [index,name] of names.slice(0,2).entries()){
-   const dis=tool('otool',['-tvV',objects[name].object],name+'.disassembly.txt');
-   const bindings=validateBindings(dis,index+1);
-   for(const calls of Object.values(bindings))for(const call of calls){
-    map.live(name+'.o',call.method);
-    need(final.split('\n').some(l=>l.endsWith(' '+call.method)), 'Bound caller missing in final image');
+   const retained=objects[name].object,bytes=fs.readFileSync(retained);
+   const commands={
+    sections:['otool',['-l',retained]],
+    symbols:['nm',['-nm',retained]],
+    relocations:['llvm-objdump',['--macho','--reloc',retained]],
+    disassembly:['otool',['-tvV',retained]]
+   };
+   const outputs={};
+   for(const [kind,[decoder,args]] of Object.entries(commands)){
+    const file=name+'.'+kind+'.txt';
+    tool(decoder,args,file,undefined,bytes);outputs[kind]=toolRecords[file];
    }
-   owners.push({...validateOwner(dis,index+1),bindings});
-   need(final.includes('+['+name+' load]'),'Missing final owner load');
+   tool('llvm-objdump',['--full-contents',retained],name+'.section-bytes.txt',undefined,bytes);
+   need(hash(fs.readFileSync(retained))===objects[name].sha256,'Retained object changed during inspection');
+   const evidence={bytes,sha256:objects[name].sha256,outputs};
+   const bindings=validateBindings(evidence,index+1);
+   for(const calls of Object.values(bindings))for(const call of calls){
+    const live=map.live(name+'.o',call.method);
+    const definition=one(live.definitions,'live caller definition');
+    const finalDefinitions=[...final.matchAll(/^([0-9a-fA-F]{16})\s+[tT]\s+(.+)$/gm)].filter(m=>m[2]===call.method);
+    need(finalDefinitions.length===1&&BigInt('0x'+finalDefinitions[0][1])===definition.address,'Bound caller final/LinkMap address mismatch');
+   }
+   owners.push({...validateOwner(evidence,index+1),bindings});
+   const loadName='+['+name+' load]',loadDefinition=one(map.live(name+'.o',loadName).definitions,'owner load LinkMap definition');
+   const loadSymbols=[...final.matchAll(/^([0-9a-fA-F]{16})\s+[tT]\s+(.+)$/gm)].filter(m=>m[2]===loadName);
+   need(loadSymbols.length===1&&BigInt('0x'+loadSymbols[0][1])===loadDefinition.address,'Owner load final/LinkMap address mismatch');
   }
   const vendor=path.join(root,'vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz');
   const source=[];
@@ -282,50 +446,22 @@ function artifact(env=process.env){
   const {sourceMapSources}=require('./link-proof.cjs');
   need(js.includes('KineSyncUICadenceDiagnostics')&&js.includes('uiCadenceSnapshot')&&js.includes(identity.event)&&
    sourceMapSources(JSON.parse(read(path.join(evidence,'rust-js-path.map')))).some(s=>s.endsWith('/lib/device-diagnostics.ts')),'Missing offline export path');
-  for(const o of Object.values(objects))delete o.demangled;
+  need(hash(fs.readFileSync(binary))===identity.built&&hash(fs.readFileSync(path.join(out,'packaged-executable')))===identity.packaged,'Retained executable changed');
+  for(const o of Object.values(objects)){need(hash(fs.readFileSync(o.object))===o.sha256,'Retained object changed');delete o.demangled;}
   const report={status:'STATIC_ARTIFACT_PROOF_PASS',identity,run_id:state.run_id,attempt:state.attempt,
-   ipa_sha256:hash(fs.readFileSync(ipa)),vendor_sha256:hash(fs.readFileSync(vendor)),source,objects,owners,
-   provider_sha256:hash(fs.readFileSync(provider)),swift_sha256:hash(fs.readFileSync(swift)),
+   ipa_sha256:hash(fs.readFileSync(ipa)),vendor_sha256:hash(fs.readFileSync(vendor)),source,objects,owners,proof_format:'apple-slot-relocations-v1',
+   tools:toolIdentities,tool_evidence_files:Object.keys(toolRecords),provider_sha256:hash(fs.readFileSync(provider)),swift_sha256:hash(fs.readFileSync(swift)),
    runtime_module_lookup:'NOT_RUN',runtime_protocol_cast:'NOT_RUN',runtime_export:'NOT_RUN',
    packaged_runtime_js_proven:false,device_artifact_verified:false,
    control_flow_scope:'Validated contiguous method-entry straight-line prefixes only; no CFG reconstruction or runtime reachability claim',
    note:'Bounded static structural evidence only. Unsupported encodings and control flow fail closed. New IPA requires real schema 2 export and both owner identities. Old IPA fallback is not new-artifact acceptance.'};
   save('result.json',JSON.stringify(report,null,2));return report;
  }catch(error){
+  save('tools.json',JSON.stringify(toolIdentities,null,2));
   save('failure.json',JSON.stringify({status:'FAIL',message:String(error.message),runtime:'NOT_RUN',device_artifact_verified:false},null,2));
   throw error;
  }
 }
-
-
-function validateBindings(text,id){
- need(id===1||id===2,'Unknown binding owner');
- const found=new Map(['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'].map(s=>[s,[]]));
- for(const record of methods(text)){
-  const regs=new Map(),tags=new Map();
-  for(const instruction of record.instructions){
-   const {op,rest}=instruction;
-   // Only method entry straight-line prefixes are accepted. No branch targets
-   // are guessed, and no unreachable suffix can become a new entry point.
-   if(exitKind(op))break;
-   need(op!=='blr','Unsupported indirect control flow');
-   if(op==='bl'){
-    const selector=rest.match(/_objc_msgSend\$([A-Za-z:]+)/)?.[1]||tags.get(1);
-    if(found.has(selector)){
-     need(op==='bl'&&/_objc_msgSend(?:\$[A-Za-z:]+)?(?:\s|$)/.test(rest),'Unsupported binding callee');
-     need(tags.get(0)==='collector'&&regs.get(2)===BigInt(id),'Wrong/unknown binding class or owner');
-     found.get(selector).push({method:record.name,address:instruction.address.toString(16)});
-    }
-    // ABI caller-saved state, conservatively forget ALL state across calls.
-    regs.clear();tags.clear();continue;
-   }
-   step(instruction,regs,tags);
-  }
- }
- for(const [selector,calls] of found)need(calls.length>0,'Missing reachable straight-line binding '+selector+' (unsupported control flow is not proof)');
- return Object.fromEntries(found);
-}
-module.exports.validateBindings=validateBindings;
 
 
 module.exports.artifact=artifact;

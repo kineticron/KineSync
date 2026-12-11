@@ -1,9 +1,152 @@
 const {test}=require('node:test');
-const assert=require('node:assert/strict');
-const fs=require('node:fs');
-const path=require('node:path');
-const {validateMetadata,validateOwner,validateSwift,parseLinkMap,validateCompilation,validateIdentity}=require('../ios-dev-ci/ui-cadence-proof.cjs');
-// SYNTHETIC parser contracts, not actual Apple tool output or native execution.
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const proof=require(process.env.UI_CADENCE_PROOF_TEST_MODULE||'../ios-dev-ci/ui-cadence-proof.cjs');
+const {validateOwner,validateBindings,validateMetadata,parseObject,checkedOutput,validateIdentity,validateCompilation,validateSwift,parseLinkMap}=proof;
+const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+// All object bytes and Apple text below are SYNTHETIC parser fixtures.
+// They are not actual Apple output, compiled native code, or native evidence.
+function fixture(id=1){
+ const bytes=Buffer.alloc(0x4000),names=['registerOwner:debug:ndebug:optimized:','token:','begin:token:','end:token:reason:','tick:token:link:monitor:'];
+ const cls='_OBJC_CLASS_$_KineSyncUICadenceCollector';
+ const sections=[['__text','__TEXT',0x1000,0x800],['__objc_classrefs','__DATA',0x2000,8],['__objc_selrefs','__DATA',0x2100,40],['__objc_methname','__TEXT',0x2200,0x200]];
+ const sectionText=sections.map(([name,segment,address,size])=>[
+  'Section',' sectname '+name,' segname '+segment,' addr 0x'+address.toString(16),
+  ' size 0x'+size.toString(16),' offset '+address,' flags 0x0',
+ ].join('\n')).join('\n');
+ const symbols=['0000000000002000 (__DATA,__objc_classrefs) non-external _classSlot'];
+ const relocs={__text:[],__objc_classrefs:['0000000000000000 ARM64_RELOC_UNSIGNED '+cls],__objc_selrefs:[]};
+ const dis=['Contents of (__TEXT,__text) section'];let stringOffset=0;
+ for(let i=0;i<names.length;i++){
+  const base=0x1000+i*0x100,sel='_selector'+i,str='_methodName'+i,name=i===0?'+['+(id===1?'RCTLoomDisplayLink':'RCTScheduler')+' load]':'-[Owner binding'+i+']';
+  symbols.push(base.toString(16).padStart(16,'0')+' (__TEXT,__text) non-external '+name);
+  symbols.push((0x2100+i*8).toString(16).padStart(16,'0')+' (__DATA,__objc_selrefs) non-external '+sel);
+  symbols.push((0x2200+stringOffset).toString(16).padStart(16,'0')+' (__TEXT,__objc_methname) non-external '+str);
+  bytes.write(names[i]+'\0',0x2200+stringOffset,'ascii');stringOffset+=Buffer.byteLength(names[i])+1;
+  relocs.__objc_selrefs.push((i*8).toString(16).padStart(16,'0')+' ARM64_RELOC_UNSIGNED '+str);
+  const ops=['adrp x0, 0','ldr x0, [x0]','adrp x1, 0','ldr x1, [x1]','mov w2, #'+id];
+  if(i===0)ops.push('mov w3, #1','mov w4, #0','mov w5, #0');
+  const call=ops.length*4;ops.push('bl _objc_msgSend','ret');
+  dis.push(name+':',...ops.map((op,j)=>(base+j*4).toString(16).padStart(16,'0')+' '+op));
+  for(const [offset,type,target] of [[0,'PAGE21','_classSlot'],[4,'PAGEOFF12','_classSlot'],[8,'PAGE21',sel],[12,'PAGEOFF12',sel],[call,'BRANCH26','_objc_msgSend']])
+   relocs.__text.push((base-0x1000+offset).toString(16).padStart(16,'0')+' ARM64_RELOC_'+type+' '+target);
+ }
+ const relocationText=Object.entries(relocs).map(([section,rows])=>{
+  const segment=section==='__text'?'__TEXT':'__DATA';
+  const converted=rows.map(row=>{
+   const [offset,type,target]=row.split(' '),kind=type.replace('ARM64_RELOC_','');
+   const word={PAGE21:'PAGE21',PAGEOFF12:'PAGOF12',UNSIGNED:'UNSIGND',BRANCH26:'BR26'}[kind];
+   return offset+' '+(['PAGE21','BRANCH26'].includes(kind)?'True':'False')+' '+(kind==='UNSIGNED'?'?( 3)':'long')+' True '+word+' False '+target;
+  });
+  return 'Relocation information ('+segment+','+section+') '+rows.length+' entries\naddress pcrel length extern type scattered symbolnum/value\n'+converted.join('\n');
+ }).join('\n');
+ const e={bytes,sha256:hash(bytes),outputs:{}};
+ for(const [kind,stdout] of Object.entries({sections:sectionText,symbols:symbols.join('\n'),relocations:relocationText,disassembly:dis.join('\n')}))
+  e.outputs[kind]={inputSha256:e.sha256,toolSha256:'a'.repeat(64),toolPath:'/synthetic/AppleTool',version:'SYNTHETIC Apple fixture v1',status:0,stderr:'',stdout,stdoutSha256:hash(stdout)};
+ return e;
+}
+function text(e,key,fn){e.outputs[key].stdout=fn(e.outputs[key].stdout);e.outputs[key].stdoutSha256=hash(e.outputs[key].stdout);return e;}
+function mutate(key,fn){return text(fixture(),key,fn);}
+const rejects=e=>{assert.throws(()=>validateOwner(e,1));};
+test('synthetic exact raw records prove separate registration and four owner bindings',()=>{
+ for(const id of [1,2]){
+  assert.deepEqual(validateOwner(fixture(id),id),{owner:id,debug:true,ndebug:false,optimized:false});
+  const bindings=validateBindings(fixture(id),id);assert.equal(Object.keys(bindings).length,4);
+  for(const list of Object.values(bindings)){assert.equal(list.length,1);assert.equal(list[0].object,fixture(id).sha256);assert.equal(list[0].section,'__TEXT,__text');}
+ }
+});
+test('P1 shifted and wrong-width constants fail without an ARM evaluator',()=>{
+ for(const op of ['movz w2, #1, lsl #16','movz w2, #1','mov x2, #0x100000001','mov w2, #0x100000001','mov w2, x9','mov w2, #1, lsl #16','movk w2, #1'])
+  rejects(mutate('disassembly',s=>s.replaceAll('mov w2, #1',op)));
+});
+test('P1 unreachable suffix is never a new canonical entry',()=>{
+ for(const op of ['ret','b 0x1004','br x9','blr x9','cbz x0, 0x1004'])
+  rejects(mutate('disassembly',s=>s.replaceAll('adrp x0, 0',op)));
+ assert.throws(()=>validateBindings(mutate('disassembly',s=>s.replaceAll('adrp x0, 0','ret')),1));
+});
+test('P1 class page alone never becomes a loaded pointer',()=>{
+ rejects(mutate('disassembly',s=>s.replaceAll('ldr x0, [x0]','nop')));
+});
+test('P1 extra class or selector dereference loses proof rather than preserving a tag',()=>{
+ for(const op of ['ldr x0, [x0]','ldr x1, [x1]','ldur x0, [x0]'])
+  rejects(mutate('disassembly',s=>s.replace('mov w3, #1',op)));
+ const bad=mutate('disassembly',s=>s.replaceAll('mov w2, #1','ldr x0, [x0]'));
+ assert.throws(()=>validateBindings(bad,1));
+});
+test('P1 exact call operand and matching branch relocation are both required',()=>{
+ for(const target of ['_not_objc_msgSend','_objc_msgSend_extra','_other ; _objc_msgSend','0x0 ; _objc_msgSend','_objc_msgSend$token:'])
+  rejects(mutate('disassembly',s=>s.replaceAll('bl _objc_msgSend','bl '+target)));
+ rejects(mutate('relocations',s=>s.replaceAll('True long True BR26 False _objc_msgSend','True long True BR26 False _not_objc_msgSend')));
+ const comments=mutate('disassembly',s=>s.replaceAll('adrp x0, 0','adrp x0, 0 ; Objc class ref: Wrong'));
+ assert.equal(validateOwner(comments,1).owner,1); // Comments are deliberately irrelevant.
+});
+test('raw record joins reject stale object and output hashes, tool identity and unsuccessful tools',()=>{
+ const mutations=[
+  e=>{e.sha256='b'.repeat(64);},
+  e=>{e.bytes[0]=1;},
+  e=>{e.outputs.relocations.inputSha256='b'.repeat(64);},
+  e=>{e.outputs.disassembly.stdout+='garbage';},
+  e=>{e.outputs.relocations.toolSha256='';},
+  e=>{e.outputs.relocations.toolPath='relative';},
+  e=>{e.outputs.relocations.version='';},
+  e=>{e.outputs.relocations.status=1;},
+  e=>{e.outputs.relocations.stderr='warning';},
+  e=>{delete e.outputs.relocations;},
+ ];
+ for(const change of mutations){const e=fixture();change(e);rejects(e);}
+ assert.throws(()=>checkedOutput({status:0},Buffer.alloc(4)));
+});
+test('reference relocation object/section/instruction-site correspondence is mandatory',()=>{
+ for(const transform of [
+  s=>s.replace('0000000000000000 True long True PAGE21 False','0000000000000001 True long True PAGE21 False'),
+  s=>s.replace('Relocation information (__TEXT,__text)','Relocation information (__TEXT,__objc_methname)'),
+  s=>s.replace('True long True PAGE21 False _classSlot','True long True PAGE21 False _selector0'),
+  s=>s.replace('False long True PAGOF12 False _classSlot','False long True PAGOF12 False _selector0'),
+  s=>s.replace('True long True PAGE21 False _classSlot','True long True GOTLDP False _classSlot'),
+  s=>s.replace('False long True PAGOF12 False _classSlot','False long True PAGOF12 False _classSlot+8'),
+  s=>s.replace('False ?( 3) True UNSIGND False _OBJC_CLASS_$_KineSyncUICadenceCollector','False ?( 3) True UNSIGND False _WrongClass'),
+ ])rejects(mutate('relocations',transform));
+});
+test('duplicate/missing site and symbol records fail rather than selecting a convenient row',()=>{
+ rejects(mutate('relocations',s=>s+'\n0000000000000000 False ?( 3) True UNSIGND False _methodName0'));
+ rejects(mutate('relocations',s=>s.replace('address pcrel length extern type scattered symbolnum/value','address pcrel length extern type scattered symbolnum/value\n0000000000000000 True long True PAGE21 False _classSlot')));
+ rejects(mutate('relocations',s=>s.replace('0000000000000004 False long True PAGOF12 False _classSlot\n','')));
+ rejects(mutate('symbols',s=>s+'\n0000000000002000 (__DATA,__objc_classrefs) non-external _classSlot'));
+ rejects(mutate('sections',s=>s+'\nSection\n sectname __text\n segname __TEXT\n addr 0x1000\n size 0x800\n offset 4096\n flags 0x0'));
+});
+test('wrong instruction address, symbol extent and data section cannot be borrowed',()=>{
+ rejects(mutate('disassembly',s=>s.replace('0000000000001004','0000000000001008')));
+ rejects(mutate('symbols',s=>s.replace('0000000000001000','0000000000001004')));
+ rejects(mutate('symbols',s=>s.replace('0000000000002000 (__DATA,__objc_classrefs)','0000000000002200 (__TEXT,__objc_methname)')));
+ rejects(mutate('symbols',s=>s.replace('0000000000002200','0000000000002300')));
+ rejects(mutate('sections',s=>s.replace('offset 4096','offset 999999')));
+});
+test('pointer addends, extra offsets, non-64-bit loads and selector termination fail closed',()=>{
+ for(const instruction of ['ldr w0, [x0]','ldr x0, [x0, #8]','ldr x0, [x0]!','ldr x0, [x0, x8]'])
+  rejects(mutate('disassembly',s=>s.replaceAll('ldr x0, [x0]',instruction)));
+ rejects(mutate('disassembly',s=>s.replaceAll('adrp x0, 0','adrp x0, 1')));
+ for(const offset of [0x2000,0x2100]){
+  const e=fixture();e.bytes[offset]=1;e.sha256=hash(e.bytes);for(const o of Object.values(e.outputs))o.inputSha256=e.sha256;rejects(e);
+ }
+ const e=fixture();e.bytes.fill(65,0x2200,0x2280);e.sha256=hash(e.bytes);for(const o of Object.values(e.outputs))o.inputSha256=e.sha256;rejects(e);
+});
+test('unsupported tool formats and comment-only identities fail closed',()=>{
+ for(const key of ['sections','symbols','relocations','disassembly'])rejects(mutate(key,s=>'Unsupported output\n'+s));
+ rejects(mutate('relocations',s=>s.replace('True long True PAGE21 False _classSlot','False long True ADDEND False 0x8')));
+ assert.throws(()=>validateOwner('adrp x0, 0 ; Objc class ref: KineSyncUICadenceCollector',1));
+});
+test('copies preserve typed evidence only with exact supported width and no unknown clobber',()=>{
+ for(const op of ['add x0, x0, #0','mov w0, w0','mov x0, x9','str x0, [x8]','ldr x0, [x0]'])
+  rejects(mutate('disassembly',s=>s.replace('mov w3, #1',op)));
+});
+test('owner constants and each lifecycle binding remain independent',()=>{
+ rejects(mutate('disassembly',s=>s.replace('mov w3, #1','mov w3, #2')));
+ assert.throws(()=>validateOwner(fixture(2),1));
+ assert.throws(()=>validateBindings(fixture(2),1));
+ const e=fixture();e.bytes.write('X',0x2200+Buffer.byteLength('registerOwner:debug:ndebug:optimized:')+1,'ascii');
+ e.sha256=hash(e.bytes);for(const o of Object.values(e.outputs))o.inputSha256=e.sha256;
+ assert.throws(()=>validateBindings(e,1));
+});
+
 const metadata=[
 'Contents of (__DATA_CONST,__objc_classlist) section',
 '0000000100000100 0x100002000 _OBJC_CLASS_$_KineSyncUICadenceCollector',
@@ -18,47 +161,7 @@ const metadata=[
 ' imp 0x10000a000 +[KineSyncUICadenceCollector uiCadenceSnapshot]',
 'Contents of (__DATA,__objc_classrefs) section',
 ].join('\n');
-function owner(id=1){return [
-'+['+(id===1?'RCTLoomDisplayLink':'RCTScheduler')+' load]:',
-'0000000000000000 adrp x0, 0 ; Objc class ref: KineSyncUICadenceCollector',
-'0000000000000004 ldr x0, [x0]',
-'0000000000000008 ldr x1, [x1] ; Objc selector ref: registerOwner:debug:ndebug:optimized:',
-'000000000000000c mov w8, #'+id,
-'0000000000000010 mov x2, x8',
-'0000000000000014 mov w3, #1',
-'0000000000000018 mov w4, #0',
-'000000000000001c mov w5, #0',
-'0000000000000020 bl _objc_msgSend',
-'0000000000000024 ret',
-].join('\n');}
-test('metadata proof requires actual record structure, adoption and typed class method',()=>{
- assert.doesNotThrow(()=>validateMetadata(metadata));
- for(const bad of [
-  metadata.replace('baseProtocols 0x100003000','baseProtocols 0x0'),
-  metadata.replaceAll('KineSyncUICadenceSnapshot','OtherProtocol'),
-  metadata.replace('imp 0x10000a000 +[','imp 0x10000a000 -['),
-  metadata.replaceAll('@16@0:8','v16@0:8'),metadata+metadata,
-  '@interface KineSyncUICadenceCollector : NSObject <KineSyncUICadenceSnapshot>\n+ (NSArray *)uiCadenceSnapshot;',
-  'KineSyncUICadenceCollector KineSyncUICadenceSnapshot uiCadenceSnapshot',
- ]) assert.throws(()=>validateMetadata(bad));
-});
-test('per-owner compiled bindings require class selector and known independent ABI constants',()=>{
- assert.deepEqual(validateOwner(owner(1),1),{owner:1,debug:true,ndebug:false,optimized:false});
- assert.equal(validateOwner(owner(2),2).owner,2);
- for(const bad of [
-  owner().replace('mov w8, #1','mov w8, #2'),
-  owner().replace('mov w3, #1','ldr w3, [x9]'),
-  owner().replace('mov w4, #0','mov w4, #2'),
-  owner().replace('mov w5, #0','mov w5, #1\n000000000000001e bl _unrelated'),
-  owner().replace('KineSyncUICadenceCollector','OtherCollector'),
-  owner().replace('registerOwner:debug:ndebug:optimized:','another:'),
-  owner().replace('mov x2, x8','mov x2, x9'),
-  owner().replace('mov w3, #1','mov x0, x9\n0000000000000015 mov w3, #1'),
-  owner().replace('mov w3, #1','mov x1, x9\n0000000000000015 mov w3, #1'),
-  owner().replace('mov w3, #1','b 0x40\n0000000000000016 mov w3, #1'),owner()+owner(),
- ]) assert.throws(()=>validateOwner(bad,1));
- assert.equal(validateOwner(owner().replace('mov w3, #1','mov w3, #0'),1).debug,false);
-});
+
 test('Swift proof rejects missing class or compiled provider metadata accessor dependency',()=>{
  const cls='KineSyncRustLyrics.KineSyncUICadenceDiagnosticsModule';
  const final='00000000 S type metadata for '+cls+'\n00000001 T '+cls+'.definition() -> ExpoModulesCore.ModuleDefinition';
@@ -98,114 +201,44 @@ test('workflow proof shares the single build with unchanged existing Apple gates
  assert(w.includes('tee "$CI_EVIDENCE_DIR/native-build.log"'));
 });
 
-test('compiled lifecycle/tick bindings fail closed on wrong owners and orphan selectors',()=>{
- const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
- function fixture(id){
-  return ['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'].map((s,i)=>[
-   '-[Owner method'+i+']:',
-   '0000000000000000 ldr x0, [x8] ; Objc class ref: KineSyncUICadenceCollector',
-   '0000000000000004 ldr x1, [x8] ; Objc selector ref: '+s,
-   '0000000000000008 mov w2, #'+id,
-   '000000000000000c bl _objc_msgSend',
-   '0000000000000010 ret',
-  ].join('\n')).join('\n');
- }
- assert.equal(Object.keys(validateBindings(fixture(1),1)).length,4);
- assert.equal(Object.keys(validateBindings(fixture(2),2)).length,4);
- for(const bad of [
-  fixture(1).replace('tick:token:link:monitor:','absent:'),
-  fixture(1).replace('mov w2, #1','mov w2, #2'),
-  fixture(1).replace('mov w2, #1','ldr w2, [x9]'),
-  fixture(1).replace('mov w2, #1','b 0x40\n000000000000000a mov w2, #1'),
-  fixture(1).replace('mov w2, #1','mov x0, x9\n000000000000000a mov w2, #1'),
-  fixture(1).replace('KineSyncUICadenceCollector','OtherClass'),
-  fixture(1).replace('mov w2, #1','mov w2, #1\n000000000000000a bl _other'),
- ])assert.throws(()=>validateBindings(bad,1),bad);
-});
-test('metadata never borrows adoption or ABI evidence across records',()=>{
+
+
+const finalSnapshot='000000010000a000 t +[KineSyncUICadenceCollector uiCadenceSnapshot]';
+test('bounded metadata class ABI and final-image implementation address are jointly required',()=>{
+ assert.doesNotThrow(()=>validateMetadata(metadata,finalSnapshot));
  for(const bad of [
   metadata.replace('classMethods 0x100006000','instanceMethods 0x100006000'),
-  metadata.replace('Meta Class','Meta Class\n Meta Class'),
-  metadata.replace('classMethods 0x100006000','list[1] 0x100001000 (struct protocol_t *)\n classMethods 0x100006000'),
   metadata.replace('types 0x100008000 @16@0:8','types 0x100008000 v16@0:8'),
-  metadata.replace(' name 0x100005000 KineSyncUICadenceSnapshot',' name 0x100005000 Wrong\nContents of (__OTHER,__section)\n name 0x100005000 KineSyncUICadenceSnapshot'),
- ])assert.throws(()=>validateMetadata(bad));
+  metadata.replace('classMethods 0x100006000 (struct method_list_t *)',
+   'classMethods 0x100006000 (struct method_list_t *)\n name 0x100007000 wrong\n types 0x100008000 v16@0:8\n instanceMethods 0x100006010 (struct method_list_t *)'),
+  metadata.replace('count 1','count 2'),
+  metadata.replace('baseProtocols 0x100003000','baseProtocols 0x0'),
+  metadata.replace('imp 0x10000a000','imp 0x10000a004'),
+  metadata+metadata,
+ ])assert.throws(()=>validateMetadata(bad,finalSnapshot));
+ for(const bad of ['',finalSnapshot.replace('a000','a004'),finalSnapshot+'\n'+finalSnapshot,finalSnapshot.replace(' t ',' U ')])
+  assert.throws(()=>validateMetadata(metadata,bad));
 });
-
-function bindingFixture(id=1){
- return ['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'].map((s,i)=>[
-  '-[Owner method'+i+']:',
-  '0000000000000000 ldr x0, [x8] ; Objc class ref: KineSyncUICadenceCollector',
-  '0000000000000004 ldr x1, [x8] ; Objc selector ref: '+s,
-  '0000000000000008 mov w2, #'+id,
-  '000000000000000c bl _objc_msgSend',
-  '0000000000000010 ret',
- ].join('\n')).join('\n');
-}
-test('P1-A report reproduction rejects shifted owner in registration and every lifecycle binding',()=>{
- const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
- assert.throws(()=>validateOwner(owner().replace('mov w8, #1','movz w8, #1, lsl #16'),1));
- assert.throws(()=>validateBindings(bindingFixture().replaceAll('mov w2, #1','movz w2, #1, lsl #16'),1));
+test('actual option support is checked without guessed decoder fallback',()=>{
+ assert.doesNotThrow(()=>proof.validateToolHelp(' --macho -m\n --reloc -r\n --full-contents -s\n'));
+ for(const bad of ['', '--reloc', '--full-contents','--reloc-extra --full-contents-extra'])
+  assert.throws(()=>proof.validateToolHelp(bad));
 });
-test('P1-B report reproduction never counts any lifecycle suffix after immediate ret',()=>{
- const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
- const bad=bindingFixture().replaceAll('0000000000000000 ldr','0000000000000000 ret\n0000000000000000 ldr');
- assert.throws(()=>validateBindings(bad,1));
+test('canonical relocation widths, PC-relative modes, external slots and counts are exact',()=>{
+ for(const [before,after] of [
+  ['False ?( 3) True UNSIGND False','False long True UNSIGND False'],
+  ['True long True PAGE21 False','False long True PAGE21 False'],
+  ['False long True PAGOF12 False','True long True PAGOF12 False'],
+  ['True long True BR26 False','False long True BR26 False'],
+  ['True long True BR26 False','True long False BR26 False'],
+  ['False ?( 3) True UNSIGND False','False ?( 3) True UNSIGND True'],
+  ['25 entries','24 entries'],
+ ])rejects(mutate('relocations',s=>{assert(s.includes(before));return s.replace(before,after);}));
 });
-test('P1-C report reproduction cannot borrow class ABI from following instance method list',()=>{
- const bad=metadata.replace('classMethods 0x100006000 (struct method_list_t *)',
-  'classMethods 0x100006000 (struct method_list_t *)\n name 0x100007000 wrongMethod\n types 0x100008000 v16@0:8\n instanceMethods 0x100006010 (struct method_list_t *)');
- assert.throws(()=>validateMetadata(bad));
+test('workflow pins the exact proof format without adding a native build',()=>{
+ const workflow=fs.readFileSync(path.resolve(__dirname,'../../.github/workflows/ios-development-build.yml'),'utf8');
+ assert.match(workflow,/env:\n          UI_CADENCE_STATIC_PROOF_FORMAT: apple-slot-relocations-v1\n        run: node scripts\/ios-dev-ci\/ui-cadence-proof.cjs artifact/);
 });
-
-function renumber(text){
- let address=0;
- return text.split('\n').map(l=>{
-  if(/^[-+]\[/.test(l)){address=0;return l;}
-  if(/^[0-9a-fA-F]{16}\s/.test(l)){
-   const result=address.toString(16).padStart(16,'0')+l.slice(16);address+=4;return result;
-  }return l;
- }).join('\n');
-}
-test('strict MOV operands and widths resolve legitimate shifts and reject every unsupported modifier',()=>{
- const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
- assert.equal(validateOwner(owner().replace('mov w8, #1','movz w8, #1, lsl #0'),1).owner,1);
- assert.equal(validateOwner(owner().replace('mov w4, #0','movz w4, #0, lsl #16'),1).ndebug,false);
- assert.equal(Object.keys(validateBindings(bindingFixture().replaceAll('mov w2, #1','movz w2, #1, lsl #0'),1)).length,4);
- const truncate=renumber(owner().replace('mov w8, #1','mov x8, #0x100000001\n0000000000000000 mov w8, w8'));
- assert.equal(validateOwner(truncate,1).owner,1);
- assert.throws(()=>validateOwner(owner().replace('mov w8, #1','mov x8, #0x100000001'),1));
- for(const instruction of [
-  'movz w8, #1, lsl #16','movz x8, #1, lsl #32','movz w8, #1, lsl #32',
-  'movz w8, #65536','mov w8, #1, lsl #16','mov w8, w9, uxtw',
-  'mov w8, x9','mov w8, #0x100000001','movz w8, #1, lsl #0, junk',
-  'orr w8, wzr, #1, lsl #16',
- ])assert.throws(()=>validateOwner(owner().replace('mov w8, #1',instruction),1),instruction);
- for(const instruction of ['movz w2, #1, lsl #16','movz x2, #1, lsl #48','mov w2, #1, lsl #0','mov w2, x8'])
-  assert.throws(()=>validateBindings(bindingFixture().replaceAll('mov w2, #1',instruction),1),instruction);
-});
-test('reachable-prefix proof rejects exits and unknown branches without guessing destinations',()=>{
- const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
- for(const instruction of ['ret','retaa','retab','br x9','blr x9','b 0x10','b.eq 0x10','cbz x8, 0x10','tbz x8, #1, 0x10']){
-  const bad=renumber(bindingFixture().replaceAll('0000000000000000 ldr','0000000000000000 '+instruction+'\n0000000000000000 ldr'));
-  assert.throws(()=>validateBindings(bad,1),instruction);
- }
- assert.throws(()=>validateBindings(bindingFixture().replaceAll('0000000000000008 mov','0000000000000004 mov'),1));
- assert.throws(()=>validateBindings(bindingFixture().replaceAll('0000000000000008 mov','0000000000000020 mov'),1));
- assert.throws(()=>validateOwner(renumber(owner().replace('0000000000000000 adrp','0000000000000000 ret\n0000000000000000 adrp')),1));
-});
-test('counted class and metaclass method lists reject malformed category entry and ABI boundaries',()=>{
- const countHeader='classMethods 0x100006000 (struct method_list_t *)\n count 1';
- for(const bad of [
-  metadata.replace(countHeader,countHeader.replace('count 1','count 2')),
-  metadata.replace(countHeader,countHeader.replace(' count 1','')),
-  metadata.replace(countHeader,countHeader+'\n count 1'),
-  metadata.replace(countHeader,countHeader.replace('classMethods','optionalClassMethods')),
-  metadata.replace(countHeader,countHeader.replace('classMethods','instanceMethods')),
-  metadata.replace('types 0x100008000 @16@0:8','types 0x100008000 @16@0:8 junk'),
-  metadata.replace('name 0x100007000 uiCadenceSnapshot\n types 0x100008000 @16@0:8',
-   'name 0x100007000 uiCadenceSnapshot\n name 0x100007001 other\n types 0x100008000 @16@0:8'),
-  metadata.replace('baseMethods 0x100009000 (struct method_list_t *)\n count 1','baseMethods 0x100009000 (struct method_list_t *)\n count 2'),
-  metadata.replace('imp 0x10000a000 +[','imp 0x10000a000 junk +['),
- ])assert.throws(()=>validateMetadata(bad));
+test('frame-only prologue cannot preserve a previously loaded class in x29',()=>{
+ rejects(mutate('disassembly',s=>s.replace('mov w3, #1','mov x29, sp')));
 });

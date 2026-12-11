@@ -402,6 +402,8 @@ jobs:
 
       - name: Prove compiled and linked Loom UI cadence artifact
         if: github.ref_name == 'loom-spike'
+        env:
+          UI_CADENCE_STATIC_PROOF_FORMAT: apple-slot-relocations-v1
         run: node scripts/ios-dev-ci/ui-cadence-proof.cjs artifact
 
       - name: Start cache publication timing
