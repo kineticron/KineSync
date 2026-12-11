@@ -24,7 +24,7 @@ public final class KineSyncUICadenceDiagnosticsModule: Module {
       if admitted { Self.outstanding = true }
       Self.requestLock.unlock()
       guard admitted else {
-        promise.resolve([1, 2])
+        promise.resolve([2, 2])
         return
       }
       DispatchQueue.main.async {
@@ -44,17 +44,17 @@ public final class KineSyncUICadenceDiagnosticsModule: Module {
           let collector = candidate as? KineSyncUICadenceSnapshot.Type,
           let method = class_getClassMethod(candidate, NSSelectorFromString("uiCadenceSnapshot")),
           method_getNumberOfArguments(method) == 2,
-          let returnType = method_copyReturnType(method) else { return [1, 3] }
+          let returnType = method_copyReturnType(method) else { return [2, 3] }
     defer { free(returnType) }
-    guard returnType.pointee == 64 else { return [1, 3] } // Objective-C object return, '@'.
+    guard returnType.pointee == 64 else { return [2, 3] } // Objective-C object return, '@'.
     let result = collector.uiCadenceSnapshot()
     // Bound before bridging/iteration. Only finite nonnegative numeric scalars.
-    guard result.count <= 154 else { return [1, 4] }
+    guard result.count <= 164 else { return [2, 4] }
     var out: [NSNumber] = []
     out.reserveCapacity(result.count)
     for item in result {
       guard let number = item as? NSNumber,
-            number.doubleValue.isFinite, number.doubleValue >= 0 else { return [1, 4] }
+            number.doubleValue.isFinite, number.doubleValue >= 0 else { return [2, 4] }
       out.append(number)
     }
     return out as NSArray

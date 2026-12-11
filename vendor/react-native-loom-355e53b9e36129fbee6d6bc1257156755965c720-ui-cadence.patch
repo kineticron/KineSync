@@ -1,11 +1,12 @@
 --- a/src/React/Fabric/RCTLoomDisplayLink.mm
 +++ b/src/React/Fabric/RCTLoomDisplayLink.mm
-@@ -24,0 +25,237 @@
+@@ -24,0 +25,297 @@
 +
 +// KINESYNC_UI_CADENCE_HOST_BEGIN
 +// Fixed storage, main-queue only in the Objective-C facade. No clock, allocation or owner retention.
 +// A real active interval gets at most one window. First valid callback consumes quota.
 +// Foreground does not reopen a background-closed window. Only real pause/resume may do so.
++#include <atomic>
 +#include <cmath>
 +#include <cstdint>
 +#include <initializer_list>
@@ -27,7 +28,7 @@
 +#endif
 +constexpr unsigned maxGeneration = 1000000;
 +struct Metadata {
-+  double low = 0, high = 0, preferred = 0, screen = 0;
++  double low = 0, high = 0, preferred = 0, screen = 0, legacy = 0;
 +  unsigned monitor = 0;
 +};
 +struct Window {
@@ -42,7 +43,7 @@
 +struct Owner {
 +  bool registered = false, debug = false, nd = false, opt = false, conflict = false;
 +  unsigned nextToken = 0, claim = 0, generation = 0, used = 0;
-+  bool active = false, stopped = false;
++  bool active = false, stopped = false, threadViolation = false;
 +  Window windows[4];
 +};
 +struct Aggregate {
@@ -60,7 +61,7 @@
 +  unsigned token(unsigned id) {
 +    if (id < 1 || id > 2) return 0;
 +    auto &o = owners[id - 1];
-+    if (!o.registered || !o.debug || o.conflict || o.nextToken == maxGeneration) return 0;
++    if (!o.registered || !o.debug || o.conflict || o.threadViolation || o.nextToken == maxGeneration) return 0;
 +    return ++o.nextToken;
 +  }
 +  static void close(Owner &o, unsigned state, unsigned reason) {
@@ -73,10 +74,19 @@
 +  static void conflict(Owner &o) {
 +    close(o, 4, 6); o.conflict = true;
 +  }
++  void invalidate(unsigned id) {
++    auto &o = owners[id - 1];
++    o.threadViolation = true; o.active = false; o.claim = 0; o.stopped = true;
++    // Suppress ALL retained samples, not only the current anchor.
++    for (unsigned i = 0; i < o.used; ++i) {
++      o.windows[i].state = 3; o.windows[i].reason = 8;
++      o.windows[i].first = o.windows[i].previous = 0;
++    }
++  }
 +  void begin(unsigned id, unsigned token) {
 +    if (id < 1 || id > 2 || !token) return;
 +    auto &o = owners[id - 1];
-+    if (!o.debug || o.conflict || token > o.nextToken) return;
++    if (!o.debug || o.conflict || o.threadViolation || token > o.nextToken) return;
 +    if (o.active) {
 +      if (o.claim != token) conflict(o);
 +      return;
@@ -97,20 +107,20 @@
 +  }
 +  static bool validMetadata(const Metadata &m) {
 +    return std::isfinite(m.low) && std::isfinite(m.high) &&
-+        std::isfinite(m.preferred) && std::isfinite(m.screen) &&
++        std::isfinite(m.preferred) && std::isfinite(m.legacy) && std::isfinite(m.screen) &&
 +        m.low >= 0 && m.low <= 1000 && m.high >= 0 && m.high <= 1000 &&
-+        m.preferred >= 0 && m.preferred <= 1000 && m.screen >= 0 && m.screen <= 1000 &&
++        m.legacy >= 0 && m.legacy <= 1000 && m.preferred >= 0 && m.preferred <= 1000 && m.screen >= 0 && m.screen <= 1000 &&
 +        m.monitor <= 2;
 +  }
 +  static bool same(const Metadata &a, const Metadata &b) {
 +    return a.low == b.low && a.high == b.high && a.preferred == b.preferred &&
-+        a.screen == b.screen && a.monitor == b.monitor;
++        a.screen == b.screen && a.monitor == b.monitor && a.legacy == b.legacy;
 +  }
 +  // Read-only numeric projection, shared verbatim with the portable host harness.
 +  // 0 screen means unknown; 0 requested rates preserve raw system defaults.
-+  void snapshot(double (&out)[154]) const {
++  void snapshot(double (&out)[164]) const {
 +    unsigned at = 0;
-+    out[at++] = 1; out[at++] = 0;
++    out[at++] = 2; out[at++] = 0;
 +    for (unsigned i = 0; i < 2; ++i) {
 +      const auto &o = owners[i];
 +      for (double n : {double(i + 1), double(o.registered), double(o.debug), double(o.nd), double(o.opt),
@@ -119,14 +129,15 @@
 +        for (double n : {double(w.state), double(w.reason), double(w.generation), double(w.callbacks),
 +            double(w.intervals), w.span, w.sum, w.minimum, w.maximum, w.nominalSum,
 +            double(w.nominalCount), w.metadata.low, w.metadata.high, w.metadata.preferred,
-+            w.metadata.screen, double(w.metadata.monitor), double(w.mixed)}) out[at++] = n;
++            w.metadata.screen, double(w.metadata.monitor), double(w.mixed), w.metadata.legacy}) out[at++] = n;
 +      }
++      out[at++] = double(o.threadViolation);
 +    }
 +  }
 +  void tick(unsigned id, unsigned token, double timestamp, double nominal, Metadata metadata) {
 +    if (id < 1 || id > 2 || !token) return;
 +    auto &o = owners[id - 1];
-+    if (!o.debug || o.conflict || !o.active || !foreground || o.stopped) return;
++    if (!o.debug || o.conflict || o.threadViolation || !o.active || !foreground || o.stopped) return;
 +    if (o.claim != token) { conflict(o); return; }
 +    // Invalid first callbacks freeze this active interval but do not consume quota.
 +    if (!std::isfinite(timestamp) || timestamp < 0 || !validMetadata(metadata)) {
@@ -160,6 +171,61 @@
 +    else if (span == 2) close(o, 2, 2);
 +  }
 +};
++
++// Only these lock-free sticky bits may be touched off-main. Never clear them,
++// queue work or mutate/read the main-owned aggregate from a background thread.
++static_assert(std::atomic<unsigned>::is_always_lock_free, "bounded lock-free invalidation required");
++struct Access {
++  Aggregate aggregate;
++  std::atomic<unsigned> invalid{0};
++  void sync() {
++    const unsigned mask = invalid.load(std::memory_order_acquire);
++    for (unsigned id = 1; id <= 2; ++id)
++      if (mask & (1u << (id - 1))) aggregate.invalidate(id);
++  }
++  bool admit(unsigned id, bool main) {
++    if (id > 2) return false;
++    if (!main) {
++      invalid.fetch_or(id ? 1u << (id - 1) : 3u, std::memory_order_release);
++      return false;
++    }
++    sync(); // Consume invalidation BEFORE any callback/resume can count time.
++    return !id || !aggregate.owners[id - 1].threadViolation;
++  }
++  void identity(unsigned id, bool debug, bool nd, bool opt, bool main = true) {
++    if (id < 1 || id > 2) return;
++    if (!main) { admit(id, false); return; }
++    sync(); aggregate.identity(id, debug, nd, opt);
++  }
++  unsigned token(unsigned id, bool main = true) {
++    return id && admit(id, main) ? aggregate.token(id) : 0;
++  }
++  void begin(unsigned id, unsigned token, bool main = true) {
++    if (id && admit(id, main)) aggregate.begin(id, token);
++  }
++  void end(unsigned id, unsigned token, unsigned reason, bool main = true) {
++    if (id && admit(id, main)) aggregate.end(id, token, reason);
++  }
++  void tick(unsigned id, unsigned token, double stamp, double nominal, Metadata metadata) {
++    if (id && admit(id, true)) aggregate.tick(id, token, stamp, nominal, metadata);
++    sync(); // Also suppress retained output if invalidation raced this callback.
++  }
++  void background(bool main = true) {
++    if (admit(0, main)) aggregate.background();
++  }
++  void foreground(bool main = true) {
++    if (admit(0, main)) aggregate.foreground = true;
++  }
++  void snapshot(double (&out)[164]) {
++    // At most two sticky bits can transition. Three bounded passes suffice.
++    for (unsigned attempt = 0; attempt < 3; ++attempt) {
++      const unsigned before = invalid.load(std::memory_order_acquire);
++      sync(); aggregate.snapshot(out);
++      if (before == invalid.load(std::memory_order_acquire)) return;
++    }
++    sync(); aggregate.snapshot(out);
++  }
++};
 +} // namespace KineSyncUICadence
 +// KINESYNC_UI_CADENCE_HOST_END
 +
@@ -179,35 +245,31 @@
 ++ (void)foreground;
 +@end
 +
-+static KineSyncUICadence::Aggregate KineSyncUICadenceStorage;
++static KineSyncUICadence::Access KineSyncUICadenceStorage;
 +
 +@implementation KineSyncUICadenceCollector
 ++ (void)registerOwner:(NSUInteger)owner debug:(BOOL)debug ndebug:(BOOL)nd optimized:(BOOL)opt
 +{
-+  if (![NSThread isMainThread]) return;
-+  KineSyncUICadenceStorage.identity((unsigned)owner, debug, nd, opt);
++  KineSyncUICadenceStorage.identity((unsigned)owner, debug, nd, opt, [NSThread isMainThread]);
 +}
 ++ (NSUInteger)token:(NSUInteger)owner
 +{
-+  if (![NSThread isMainThread]) return 0;
-+  return KineSyncUICadenceStorage.token((unsigned)owner);
++  return KineSyncUICadenceStorage.token((unsigned)owner, [NSThread isMainThread]);
 +}
 ++ (void)begin:(NSUInteger)owner token:(NSUInteger)token
 +{
-+  if (![NSThread isMainThread]) return;
-+  KineSyncUICadenceStorage.begin((unsigned)owner, (unsigned)token);
++  KineSyncUICadenceStorage.begin((unsigned)owner, (unsigned)token, [NSThread isMainThread]);
 +}
 ++ (void)end:(NSUInteger)owner token:(NSUInteger)token reason:(NSUInteger)reason
 +{
-+  if (![NSThread isMainThread]) return;
-+  KineSyncUICadenceStorage.end((unsigned)owner, (unsigned)token, (unsigned)reason);
++  KineSyncUICadenceStorage.end((unsigned)owner, (unsigned)token, (unsigned)reason, [NSThread isMainThread]);
 +}
 ++ (void)tick:(NSUInteger)owner token:(NSUInteger)token link:(CADisplayLink *)link monitor:(NSUInteger)monitor
 +{
-+  if (![NSThread isMainThread] || !token) return;
++  if (!KineSyncUICadenceStorage.admit((unsigned)owner, [NSThread isMainThread]) || !token) return;
 +  KineSyncUICadence::Metadata metadata;
 +  // CADisplayLink has no public associated-screen accessor. Never substitute mainScreen.
-+  metadata.preferred = link.preferredFramesPerSecond;
++  metadata.legacy = link.preferredFramesPerSecond;
 +  if (@available(iOS 15.0, *)) {
 +    const CAFrameRateRange range = link.preferredFrameRateRange;
 +    metadata.low = range.minimum; metadata.high = range.maximum;
@@ -219,28 +281,26 @@
 +}
 ++ (void)background
 +{
-+  if (![NSThread isMainThread]) return;
-+  KineSyncUICadenceStorage.background();
++  KineSyncUICadenceStorage.background([NSThread isMainThread]);
 +}
 ++ (void)foreground
 +{
-+  if (![NSThread isMainThread]) return;
-+  KineSyncUICadenceStorage.foreground = true;
++  KineSyncUICadenceStorage.foreground([NSThread isMainThread]);
 +}
 ++ (NSArray<NSNumber *> *)uiCadenceSnapshot
 +{
-+  if (![NSThread isMainThread]) return @[@1, @1];
-+  double scalars[154];
++  if (!KineSyncUICadenceStorage.admit(0, [NSThread isMainThread])) return @[@2, @1];
++  double scalars[164];
 +  KineSyncUICadenceStorage.snapshot(scalars);
-+  NSMutableArray<NSNumber *> *out = [NSMutableArray arrayWithCapacity:154];
++  NSMutableArray<NSNumber *> *out = [NSMutableArray arrayWithCapacity:164];
 +  for (double scalar : scalars) [out addObject:@(scalar)];
 +  return out;
 +}
 +@end
 +
-@@ -146,0 +384 @@
+@@ -146,0 +444 @@
 +  NSUInteger _cadenceToken;
-@@ -167,0 +406,10 @@
+@@ -167,0 +466,10 @@
 +  [KineSyncUICadenceCollector registerOwner:1 debug:KineSyncUICadence::collecting
 +      ndebug:KineSyncUICadence::ndebug optimized:KineSyncUICadence::optimized];
 +  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillResignActiveNotification
@@ -251,13 +311,13 @@
 +      object:nil queue:nil usingBlock:^(NSNotification *) {
 +        [KineSyncUICadenceCollector foreground];
 +      }];
-@@ -186,0 +435,5 @@
+@@ -186,0 +495,5 @@
 +#if defined(DEBUG) && DEBUG
 +  if (!_cadenceToken) _cadenceToken = [KineSyncUICadenceCollector token:1];
 +  if (run) [KineSyncUICadenceCollector begin:1 token:_cadenceToken];
 +  else [KineSyncUICadenceCollector end:1 token:_cadenceToken reason:1];
 +#endif
-@@ -198,0 +452,5 @@
+@@ -198,0 +512,5 @@
 +#if defined(DEBUG) && DEBUG
 +  // Passive presence only. This does not establish transition-only attribution.
 +  [KineSyncUICadenceCollector tick:1 token:_cadenceToken link:link

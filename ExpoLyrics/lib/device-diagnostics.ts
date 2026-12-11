@@ -357,15 +357,15 @@ function decodeViewSnapshot(value: unknown, ownerId: string | null): ProbeResult
 }
 
 // Optional bounded callback diagnostics. This is neither renderer nor visible UI FPS.
-// Native payload is exactly 154 finite numeric scalars, below an 8 KiB native cap.
+// Native payload is exactly 164 finite numeric scalars, below an 8 KiB native cap.
 function decodeUICadence(value: unknown) {
   const invalid = { state: 'invalid' };
   if (value === undefined || value === null) return { state: 'unavailable' };
-  if (!Array.isArray(value) || value.length > 154 || value[0] !== 1) return invalid;
+  if (!Array.isArray(value) || value.length > 164 || value[0] !== 2) return invalid;
   if (value.length === 2 && Number.isInteger(value[1]) && value[1] >= 1 && value[1] <= 4) {
     return { state: 'unavailable' };
   }
-  if (value.length !== 154 || value[1] !== 0) return invalid;
+  if (value.length !== 164 || value[1] !== 0) return invalid;
   // Indexed validation rejects sparse arrays too, Array.every skips holes.
   for (let i = 0; i < value.length; i++) {
     const n = value[i];
@@ -375,22 +375,24 @@ function decodeUICadence(value: unknown) {
   const integer = (n: number, max: number) => Number.isInteger(n) && n <= max;
   const owners = [];
   for (let owner = 0; owner < 2; owner++) {
-    const offset = 2 + owner * 76;
+    const offset = 2 + owner * 81;
     const [id, registered, debug, ndebug, optimized, conflict, used, active] = data.slice(offset, offset + 8);
     if (id !== owner + 1 || ![registered, debug, ndebug, optimized, conflict, active].every(n => integer(n, 1)) ||
         !integer(used, 4) || (!registered && (debug || ndebug || optimized || used || active || conflict)) ||
         (!debug && (used || active) && !conflict)) return invalid;
+    const threadViolation = data[offset + 80];
+    if (!integer(threadViolation, 1) || (threadViolation && active)) return invalid;
     const windows = [];
     let previousGeneration = 0;
     for (let i = 0; i < 4; i++) {
-      const row = data.slice(offset + 8 + i * 17, offset + 8 + (i + 1) * 17);
+      const row = data.slice(offset + 8 + i * 18, offset + 8 + (i + 1) * 18);
       const [state, reason, generation, callbacks, intervals, span, sum, minimum, maximum,
-        nominalSum, nominalCount, low, high, preferred, screen, monitor, mixed] = row;
+        nominalSum, nominalCount, low, high, preferred, screen, monitor, mixed, legacy] = row;
       if (i >= used) {
         if (row.some(n => n !== 0)) return invalid;
         continue;
       }
-      if (!integer(state, 4) || !state || !integer(reason, 7) ||
+      if (!integer(state, 4) || !state || !integer(reason, 8) ||
           !integer(generation, MAX_COUNTER) || generation <= previousGeneration ||
           !integer(callbacks, 257) || callbacks < 1 || !integer(intervals, 256) || intervals !== callbacks - 1 ||
           span > 2 || sum > 2 + 1e-9 || Math.abs(span - sum) > 1e-8 ||
@@ -399,36 +401,41 @@ function decodeUICadence(value: unknown) {
             (minimum <= 0 || sum + 1e-9 < minimum * intervals || sum - 1e-9 > maximum * intervals)) ||
           !integer(nominalCount, callbacks) || nominalSum > nominalCount * 0.25 ||
           (nominalCount === 0 ? nominalSum !== 0 : nominalSum <= 0) ||
-          ![low, high, preferred, screen].every(n => n <= 1000) || !integer(monitor, 2) || !integer(mixed, 1) ||
+          ![low, high, preferred, screen, legacy].every(n => n <= 1000) || !integer(monitor, 2) || !integer(mixed, 1) ||
           (state === 1 && (reason !== 0 || !active || i !== used - 1 || conflict)) ||
           (state === 2 && ![1, 2, 3, 4, 7].includes(reason)) ||
-          (state === 3 && reason !== 5) || (state === 4 && (reason !== 6 || !conflict))) return invalid;
+          (state === 3 && ((reason !== 5 && reason !== 8) || (reason === 8) !== !!threadViolation)) || (state === 4 && (reason !== 6 || !conflict))) return invalid;
+      if (threadViolation && (state !== 3 || reason !== 8)) return invalid;
       previousGeneration = generation;
-      const usable = !conflict && state !== 3 && state !== 4;
+      const usable = !threadViolation && !conflict && state !== 3 && state !== 4;
       windows.push({
         state: ['unused', 'collecting', 'closed', 'invalid', 'conflict'][state],
-        closeReason: ['ongoing', 'pause', 'duration-cap', 'interval-cap', 'background', 'timestamp-or-metadata-anomaly', 'owner-conflict', 'destroy'][reason],
+        closeReason: ['ongoing', 'pause', 'duration-cap', 'interval-cap', 'background', 'timestamp-or-metadata-anomaly', 'owner-conflict', 'destroy', 'off-main-access'][reason],
         generation, callbackCount: callbacks, intervalCount: intervals, activeDurationSeconds: span,
         meanIntervalSeconds: usable && intervals ? sum / intervals : null,
         minimumIntervalSeconds: usable && intervals ? minimum : null, maximumIntervalSeconds: usable && intervals ? maximum : null,
         nominalIntervalCount: nominalCount, meanNominalIntervalSeconds: usable && nominalCount ? nominalSum / nominalCount : null,
+        sampleStatus: !usable ? 'unavailable' : intervals ? 'sampled' : 'insufficient-samples',
+        rawPreferredFramesPerSecondHz: legacy, // Raw zero remains the legacy system default independently.
         requestedRangeHz: { minimum: low, maximum: high, preferred }, // Zero means system default, not zero Hz.
         associatedScreenMaximumHz: screen || null,
         monitorPresence: ['unknown', 'absent', 'present'][monitor], mixedMetadata: !!mixed,
-        cadenceUsable: !conflict && state !== 3 && state !== 4 && intervals > 0,
+        cadenceUsable: !threadViolation && !conflict && state !== 3 && state !== 4 && intervals > 0,
       });
     }
     owners.push({
       id, role: owner === 0 ? 'shared Loom callback' : 'RN shared animation choreographer callback',
-      attribution: 'unknown', state: !registered ? 'not-registered' : !debug ? 'disabled' : conflict ? 'conflict' : used ? 'observed' : 'not-observed',
+      attribution: 'unknown', state: !registered ? 'not-registered' : threadViolation ? 'thread-invalidated' : !debug ? 'disabled' : conflict ? 'conflict' : used ? 'observed' : 'not-observed',
       identity: { registered: !!registered, debug: !!debug, ndebug: !!ndebug, optimized: !!optimized },
+      threadViolation: !!threadViolation,
+      sampleStatus: threadViolation || conflict || !debug ? 'unavailable' : windows.some(w => w.cadenceUsable) ? 'sampled' : windows.some(w => w.sampleStatus === 'insufficient-samples') ? 'insufficient-samples' : used ? 'unavailable' : 'no-callbacks',
       lifetimeWindowsUsed: used, active: !!active, conflict: !!conflict, windows,
     });
   }
   return {
     state: owners.every(o => !o.identity.registered) ? 'unavailable' :
       owners.every(o => !o.identity.registered || !o.identity.debug) ? 'disabled' : 'observed',
-    version: 1, metric: 'callback intervals, not presented frames', owners,
+    version: 2, metric: 'callback intervals, not presented frames', owners,
   };
 }
 

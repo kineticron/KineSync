@@ -48,10 +48,10 @@ int main() {
   assert(std::abs(w.sum-.01)<1e-10);
   a.begin(1,t); a.tick(1,t,100,0,meta()); assert(a.owners[0].used==2);
   assert(a.owners[0].windows[1].intervals==0);
-  Aggregate copy=a; double snapshot[154], again[154];
+  Aggregate copy=a; double snapshot[164], again[164];
   a.snapshot(snapshot); a.snapshot(again);
   assert(std::memcmp(snapshot,again,sizeof(snapshot))==0 && std::memcmp(&copy,&a,sizeof(a))==0);
-  assert(snapshot[0]==1 && snapshot[1]==0 && snapshot[2]==1 && snapshot[78]==2);
+  assert(snapshot[0]==2 && snapshot[1]==0 && snapshot[2]==1 && snapshot[83]==2);
   for (double n:snapshot) assert(std::isfinite(n) && n>=0);
   a.end(1,t,1); a.end(1,t,1); assert(a.owners[0].used==2);
   for (unsigned i=0;i<10;++i) { a.begin(1,t); a.tick(1,t,200+i,0,meta()); a.end(1,t,7); }
@@ -103,6 +103,15 @@ int main() {
   mixed.tick(2,x,1,0,meta()); assert(mixed.owners[1].used==1 && mixed.owners[0].used==0);
   auto h=fresh(); h.owners[0].nextToken=maxGeneration; assert(h.token(1)==0);
   h.identity(1,false,false,false); assert(h.owners[0].conflict && !h.owners[0].debug);
+  auto raw=fresh(); x=raw.token(1); raw.begin(1,x);
+  auto rawMeta=meta();rawMeta.legacy=60;rawMeta.preferred=0;raw.tick(1,x,1,0,rawMeta);
+  double rawOut[164];raw.snapshot(rawOut);assert(rawOut[27]==60 && rawOut[23]==0);
+  rawMeta.legacy=0;rawMeta.preferred=120;raw.tick(1,x,1.01,0,rawMeta);
+  assert(raw.owners[0].windows[0].mixed);
+  raw.end(1,x,1);raw.begin(1,x);raw.tick(1,x,2,0,rawMeta);raw.snapshot(rawOut);
+  assert(rawOut[45]==0 && rawOut[41]==120);
+  auto badRaw=fresh();x=badRaw.token(1);badRaw.begin(1,x);rawMeta.legacy=INFINITY;
+  badRaw.tick(1,x,1,0,rawMeta);assert(!badRaw.owners[0].used);
   auto disabled=fresh(); disabled.owners[1].debug=false;
   assert(disabled.token(2)==0); disabled.begin(2,1); assert(!disabled.owners[1].active);
 }
@@ -164,11 +173,12 @@ function harness(module, platform='ios') {
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};}
 function payload(){
-  const out=[1,0];
+  const out=[2,0];
   for(let id=1;id<=2;id++){
     out.push(id,1,1,0,0,0,1,1);
-    out.push(1,0,1,2,1,.01,.01,.01,.01,1/60,2,0,0,0,0,0,0);
-    for(let i=1;i<4;i++)out.push(...Array(17).fill(0));
+    out.push(1,0,1,2,1,.01,.01,.01,.01,1/60,2,0,120,0,0,0,0,60);
+    for(let i=1;i<4;i++)out.push(...Array(18).fill(0));
+    out.push(0);
   }
   return out;
 }
@@ -180,19 +190,24 @@ test('production decoder accepts bounded numeric data and never invents visible 
   assert.equal(r.owners[0].windows[0].callbackCount,2);
   assert.equal(r.owners[0].windows[0].meanIntervalSeconds,.01);
   assert.equal(r.owners[0].attribution,'unknown');
+  assert.equal(r.version,2);
+  assert.equal(r.owners[0].windows[0].rawPreferredFramesPerSecondHz,60);
+  assert.equal(r.owners[0].windows[0].requestedRangeHz.preferred,0);
+  assert.equal(r.owners[0].windows[0].requestedRangeHz.maximum,120);
+  assert.equal(r.owners[0].windows[0].sampleStatus,'sampled');
   assert.equal(JSON.stringify(r).includes('FPS'),false);
 });
 test('optional module fallback, disabled, malformed, oversized and rejection stay bounded',async()=>{
   for(const [mod,platform,expected] of [
     [null,'ios','unavailable'],[{},'ios','unavailable'],
-    [{uiCadenceSnapshot:async()=>[1,1]},'ios','unavailable'],
-    [{uiCadenceSnapshot:async()=>[2,0]},'ios','invalid'],
+    [{uiCadenceSnapshot:async()=>[2,1]},'ios','unavailable'],
+    [{uiCadenceSnapshot:async()=>[1,0]},'ios','invalid'],
     [{uiCadenceSnapshot:async()=>Array(10000).fill(1)},'ios','invalid'],
     [{uiCadenceSnapshot:async()=>['private-token']},'ios','invalid'],
     [{uiCadenceSnapshot:async()=>{throw Error('private-token');}},'ios','unavailable'],
     [{uiCadenceSnapshot:async()=>payload()},'android','unavailable'],
     [{uiCadenceSnapshot:async()=>{const p=payload();p[10]=NaN;return p;}},'ios','invalid'],
-    [{uiCadenceSnapshot:async()=>{const p=payload();for(const offset of [2,78]){p[offset+2]=0;p[offset+6]=0;p[offset+7]=0;p.fill(0,offset+8,offset+76);}return p;}},'ios','disabled'],
+    [{uiCadenceSnapshot:async()=>{const p=payload();for(const offset of [2,83]){p[offset+2]=0;p[offset+6]=0;p[offset+7]=0;p.fill(0,offset+8,offset+80);}return p;}},'ios','disabled'],
   ]){
     const h=harness(mod,platform);
     assert.equal(await h.api.exportDeviceDiagnostics(h.recorder,'root',undefined,h.boundary),'finished');
@@ -251,7 +266,7 @@ test('field-specific limits, sparse input, nullability and conflict suppression 
     p=>{p[8]=5;},p=>{p[12]=1000001;},p=>{p[13]=258;},p=>{p[14]=257;},
     p=>{p[15]=2.01;},p=>{p[16]=0;},p=>{p[17]=.02;},p=>{p[18]=.001;},
     p=>{p[19]=1;},p=>{p[20]=3;},p=>{p[21]=1001;},p=>{p[25]=3;},
-    p=>{p[26]=2;},p=>{p[27]=1;},p=>{p[10]=1.5;},p=>{p[10]=-1;},
+    p=>{p[26]=2;},p=>{p[28]=1;},p=>{p[27]=1001;},p=>{p[82]=2;},p=>{p[10]=1.5;},p=>{p[10]=-1;},
     p=>{p[14]=Infinity;},p=>{p[10]={private:'token'};},p=>{p.push(0);},
   ];
   for(const mutate of mutations){
@@ -260,10 +275,13 @@ test('field-specific limits, sparse input, nullability and conflict suppression 
     await h.api.exportDeviceDiagnostics(h.recorder,'root',undefined,h.boundary);
     assert.equal(h.text().uiCadence.state,'invalid',String(mutate));
   }
-  const single=payload();single.splice(10,17,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0);
+  const single=payload();single.splice(10,18,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
   const h=harness({uiCadenceSnapshot:async()=>single});
   await h.api.exportDeviceDiagnostics(h.recorder,'root',undefined,h.boundary);
   const window=h.text().uiCadence.owners[0].windows[0];
+  assert.equal(window.sampleStatus,'insufficient-samples');
+  assert.equal(window.rawPreferredFramesPerSecondHz,0);
+  assert.equal(window.requestedRangeHz.preferred,0);
   assert.equal(window.meanIntervalSeconds,null);
   assert.equal(window.minimumIntervalSeconds,null);
   assert.equal(window.meanNominalIntervalSeconds,null);
@@ -273,8 +291,60 @@ test('field-specific limits, sparse input, nullability and conflict suppression 
   await c.api.exportDeviceDiagnostics(c.recorder,'root',undefined,c.boundary);
   const cw=c.text().uiCadence.owners[0].windows[0];
   assert.equal(cw.state,'conflict');assert.equal(cw.cadenceUsable,false);assert.equal(cw.meanIntervalSeconds,null);
-  const partial=payload();partial[78+1]=0;partial.fill(0,78+2);
+  const partial=payload();partial[83+1]=0;partial.fill(0,83+2);
   const m=harness({uiCadenceSnapshot:async()=>partial});
   await m.api.exportDeviceDiagnostics(m.recorder,'root',undefined,m.boundary);
   assert.equal(m.text().uiCadence.owners[1].state,'not-registered');
+});
+test('actual production off-main end cannot bridge a short paused gap on same-token resume',()=>{
+  const d=source(members[0]);
+  const core=d.match(/\/\/ KINESYNC_UI_CADENCE_HOST_BEGIN([\s\S]*?)\/\/ KINESYNC_UI_CADENCE_HOST_END/)[1];
+  const start=d.indexOf('+ (void)end:(NSUInteger)owner token:(NSUInteger)token reason:(NSUInteger)reason\n{');
+  assert(start>=0); const open=d.indexOf('{',start);let depth=1,end=open+1;
+  for(;depth;end++){if(d[end]==='{')depth++;if(d[end]==='}')depth--;}
+  const body=d.slice(open+1,end-1).replaceAll('[NSThread isMainThread]','onMain');
+  const decl=d.match(/static KineSyncUICadence::(?:Aggregate|Access) KineSyncUICadenceStorage;/)[0];
+  const count=Number(d.match(/double scalars\[(\d+)\]/)[1]);
+  const dir=scratch('ui-cadence-offmain-redgreen-');
+  const code=core+'\n#undef NDEBUG\n#include <cassert>\n#include <thread>\n'+decl+'\nstatic void actualEnd(bool onMain,unsigned owner,unsigned token,unsigned reason) {'+body+'\n}\n'+
+    'int main(){auto &a=KineSyncUICadenceStorage; a.identity(1,true,false,false);a.identity(2,true,false,false);auto t=a.token(1);a.begin(1,t);KineSyncUICadence::Metadata m;a.tick(1,t,1,0,m);std::thread pause([&]{actualEnd(false,1,t,1);});pause.join();a.begin(1,t);a.tick(1,t,1.1,0,m);double out['+count+'];a.snapshot(out);assert(out[14]==0 && "short pause must never become a counted interval");}';
+  const actualBegin=d.slice(d.indexOf('+ (void)begin:(NSUInteger)owner token:(NSUInteger)token\n{')).match(/\{([^}]+)\}/)[1].replaceAll('[NSThread isMainThread]','onMain');
+  const extra='\nstatic void actualBegin(bool onMain,unsigned owner,unsigned token){'+actualBegin+'\n}\n'+
+    'static void additional(){ using namespace KineSyncUICadence; auto &a=KineSyncUICadenceStorage; Metadata m; auto z=a.token(2); a.begin(2,z);a.tick(2,z,1,0,m);a.tick(2,z,1.01,0,m); a.end(2,z,1);a.begin(2,z);a.tick(2,z,2,0,m);std::thread missed([&]{actualBegin(false,2,z);});missed.join(); a.begin(2,z);a.tick(2,z,2.1,0,m);double out[164];a.snapshot(out);assert(out[163]==1);assert(out[91]==3 && out[92]==8);assert(out[109]==3 && out[110]==8);assert(out[95]==1 && out[113]==0);assert(out[90]==0);assert(a.aggregate.owners[1].registered && a.aggregate.owners[1].debug);assert(a.aggregate.owners[1].windows[1].previous==0);std::thread flood([&]{for(unsigned n=0;n<10000;++n){actualEnd(false,1,z,1);actualBegin(false,2,z);}});for(unsigned n=0;n<10000;++n){a.tick(2,z,2.11,0,m);a.snapshot(out);assert(out[113]==0);}flood.join();}\n';
+  const program=code.slice(0,-1).replace('int main(){',extra+'int main(){')+'additional();}';
+  fs.writeFileSync(path.join(dir,'check.cpp'),program);
+  execFileSync(process.env.CXX||'c++',['-std=c++17','-pthread','-DDEBUG=1','-Wall','-Wextra','-Werror',path.join(dir,'check.cpp'),'-o',path.join(dir,'check')]);
+  execFileSync(path.join(dir,'check'));
+});
+test('actual native collection preserves distinct raw legacy rate and range preferred',()=>{
+  const d=source(members[0]);const assignment=d.match(/metadata\.(\w+) = link\.preferredFramesPerSecond;/);
+  assert(assignment,'raw legacy getter retained');
+  assert.doesNotMatch(d,new RegExp('metadata\\.'+assignment[1]+' = range\\.preferred;'),'range cannot overwrite legacy');
+});
+test('thread invalidation suppresses retained samples and independent raw defaults decode explicitly',async()=>{
+  const p=payload();p[9]=0;p[10]=3;p[11]=8;p[82]=1;
+  const h=harness({uiCadenceSnapshot:async()=>p});
+  await h.api.exportDeviceDiagnostics(h.recorder,'root',undefined,h.boundary);
+  const o=h.text().uiCadence.owners[0], w=o.windows[0];
+  assert.equal(o.state,'thread-invalidated');assert.equal(o.threadViolation,true);
+  assert.equal(w.closeReason,'off-main-access');assert.equal(w.cadenceUsable,false);
+  assert.equal(w.sampleStatus,'unavailable');assert.equal(w.meanIntervalSeconds,null);
+  assert.equal(w.minimumIntervalSeconds,null);assert.equal(w.meanNominalIntervalSeconds,null);
+  const malformed=payload();malformed[82]=1;
+  const m=harness({uiCadenceSnapshot:async()=>malformed});
+  await m.api.exportDeviceDiagnostics(m.recorder,'root',undefined,m.boundary);
+  assert.equal(m.text().uiCadence.state,'invalid');
+  for(const [legacy,preferred] of [[60,0],[0,120],[0,0],[59.94,119.88]]){
+    const p=payload();p[27]=legacy;p[23]=preferred;
+    const c=harness({uiCadenceSnapshot:async()=>p});
+    await c.api.exportDeviceDiagnostics(c.recorder,'root',undefined,c.boundary);
+    const w=c.text().uiCadence.owners[0].windows[0];
+    assert.equal(w.rawPreferredFramesPerSecondHz,legacy);
+    assert.equal(w.requestedRangeHz.preferred,preferred);
+  }
+  const noCallbacks=payload();
+  for(const offset of [2,83]){noCallbacks[offset+6]=0;noCallbacks[offset+7]=0;noCallbacks.fill(0,offset+8,offset+80);}
+  const n=harness({uiCadenceSnapshot:async()=>noCallbacks});
+  await n.api.exportDeviceDiagnostics(n.recorder,'root',undefined,n.boundary);
+  assert.equal(n.text().uiCadence.owners[0].sampleStatus,'no-callbacks');
 });
