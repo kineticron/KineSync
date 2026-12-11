@@ -1198,6 +1198,56 @@ test('Apple proof map metadata is separate and indexed maps fail closed', () => 
   assert.equal(p.classify('main.map', Buffer.from(JSON.stringify(map))), 'sourcemap');
 });
 
+test('Diagnostic capture preserves exact bytes before unchanged marker failure', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  // Retained real filesystem fixtures. Native tools are injected, not Apple execution proof.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-capture-retained-'));
+  const image = path.join(root, 'input-image'), archive = path.join(root, 'input.a');
+  fs.writeFileSync(image, Buffer.from([0, 1, 2, 255]));
+  fs.writeFileSync(archive, 'full archive fixture');
+  const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const identity = { source: 'fixture-only', executable_sha256: hash(image), archive_sha256: hash(archive) };
+  const commands = [];
+  const execute = (command, args, options) => {
+    commands.push([command, args]);
+    fs.writeSync(options.stdio[1], 'injected tool output\n');
+  };
+  const result = p.captureLinkedEvidence(root, image, archive, identity, execute);
+  const out = path.join(root, 'exact-linked-bytes');
+  assert.deepEqual(fs.readFileSync(path.join(out, 'linked-executable')), fs.readFileSync(image));
+  assert.deepEqual(fs.readFileSync(path.join(out, 'development-positive.a')), fs.readFileSync(archive));
+  assert.equal(result.commands.length, 3);
+  assert.ok(result.commands.every(c => c.status === 'success' && c.bytes > 0));
+  assert.deepEqual(commands[0][1].slice(0, 4), ['llvm-objdump', '--arch=arm64', '--disassemble', '--demangle']);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'capture.json'))).identity.source, identity.source);
+  const found = Object.fromEntries([...p.normalMarkers, ...p.tuningMarkers].map(m => [m, true]));
+  found['kinesync-rust-lyrics-12-parameters'] = false;
+  const nm = ['kr_render', 'kr_dev_tuning_available', 'kr_apply_dev_tuning',
+    'kr_dev_live_tuning_build_marker', 'kr_frame_trace_build_marker'].map(s => '000 T _' + s).join('\n');
+  assert.throws(() => p.checkMarkers(nm, found, {kind: 'development',
+    features: ['dev-live-tuning', 'dev-frame-trace']}), /Tuning content mismatch/);
+  assert.ok(fs.existsSync(path.join(out, 'capture.json')));
+  assert.throws(() => p.captureLinkedEvidence(root, image, archive, identity, execute), /EEXIST/);
+  const wrong = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-capture-wrong-retained-'));
+  assert.throws(() => p.captureLinkedEvidence(wrong, image, archive,
+    {...identity, executable_sha256: 'wrong'}, execute), /identity mismatch/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(wrong, 'exact-linked-bytes/capture.json'))).files.length, 1);
+  const failed = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-capture-failed-retained-'));
+  assert.throws(() => p.captureLinkedEvidence(failed, image, archive, identity,
+    (_command, _args, options) => {
+      fs.writeSync(options.stdio[2], 'injected unavailable tool');
+      throw Object.assign(new Error('injected tool failure'), {status: 9});
+    }), /tool capture failed/);
+  const failedManifest = JSON.parse(fs.readFileSync(path.join(failed, 'exact-linked-bytes/capture.json')));
+  assert.equal(failedManifest.files.length, 2);
+  assert.equal(failedManifest.commands.length, 3);
+  assert.ok(failedManifest.commands.every(c => c.status === 'failure' && c.exit === 9));
+  const source = fs.readFileSync(path.join(repo, 'scripts/ios-dev-ci/apple-tuning-proof.cjs'), 'utf8');
+  const body = source.slice(source.indexOf('function packageInventory()'));
+  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('checkMarkers('));
+  assert.match(workflow, /if: always\(\) && steps.plan.outcome == 'success'[\s\S]*name: ios-development-ci-evidence[\s\S]*path: \$\{\{ steps.plan.outputs.path-evidence \}\}/);
+});
+
 test('Apple proof workflow gates before build and inventories actual packaged IPA', () => {
   const gate = workflow.indexOf('apple-tuning-proof.cjs archive-gate');
   const build = workflow.indexOf('time build-and-validate');

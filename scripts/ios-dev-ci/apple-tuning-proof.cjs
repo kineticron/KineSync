@@ -399,6 +399,56 @@ function linkedArchive(linkText, expectedHash) {
   if (!input || digest(input) !== expectedHash) throw new Error('Actual linked Rust archive differs from gated positive');
   return { path: input, sha256: expectedHash, symbol: 'kr_apply_dev_tuning', object_index: symbol[1] };
 }
+// Diagnostic bytes only. This does not replace any existing proof gate.
+function captureLinkedEvidence(root, executable, library, identity, execute = execFileSync) {
+  const out = owned(path.join(root, 'exact-linked-bytes'));
+  const manifest = { identity, scope: 'Diagnostic capture only, not semantic or device proof', files: [], commands: [] };
+  const save = () => fs.writeFileSync(path.join(out, 'capture.json'), JSON.stringify(manifest, null, 2) + '\n');
+  for (const [source, name, expected] of [
+    [executable, 'linked-executable', identity.executable_sha256],
+    [library, 'development-positive.a', identity.archive_sha256],
+  ]) {
+    const destination = path.join(out, name);
+    fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+    const entry = { source, file: name, bytes: fs.statSync(destination).size, sha256: digest(destination) };
+    manifest.files.push(entry);
+    save();
+    if (entry.sha256 !== expected || digest(source) !== expected) {
+      throw new Error('Diagnostic capture identity mismatch ' + name);
+    }
+  }
+  // Stream full instructions, operands and raw bytes to disk, not the JS output buffer.
+  // Full disassembly retains parser/apply callees as well as exported entry points.
+  const image = path.join(out, 'linked-executable');
+  for (const [name, args] of [
+    ['arm64-disassembly.txt', ['llvm-objdump', '--arch=arm64', '--disassemble', '--demangle', image]],
+    ['load-commands.txt', ['otool', '-arch', 'arm64', '-l', image]],
+    ['all-symbols.txt', ['nm', '-arch', 'arm64', '-an', image]],
+  ]) {
+    const fd = fs.openSync(path.join(out, name), 'wx');
+    const err = fs.openSync(path.join(out, name + '.stderr'), 'wx');
+    const record = { command: 'xcrun', args, file: name, status: 'started' };
+    manifest.commands.push(record);
+    save();
+    try {
+      execute('xcrun', args, { stdio: ['ignore', fd, err] });
+      record.status = 'success';
+    } catch (error) {
+      record.status = 'failure';
+      record.exit = error.status ?? null;
+      record.error = String(error.message);
+    } finally {
+      fs.closeSync(fd);
+      fs.closeSync(err);
+      record.sha256 = digest(path.join(out, name));
+      record.bytes = fs.statSync(path.join(out, name)).size;
+      record.stderr_sha256 = digest(path.join(out, name + '.stderr'));
+      save();
+    }
+  }
+  if (manifest.commands.some(c => c.status !== 'success')) throw new Error('Diagnostic tool capture failed, bytes retained');
+  return manifest;
+}
 function packageInventory() {
   const evidence = process.env.CI_EVIDENCE_DIR;
   const build = json(path.join(evidence, 'built-app.json'));
@@ -411,6 +461,12 @@ function packageInventory() {
   }
   const plist = JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', path.join(build.app, 'Info.plist')]));
   const executable = path.join(build.app, plist.CFBundleExecutable);
+  captureLinkedEvidence(root, executable, current.library, {
+    source: run('git', ['rev-parse', 'HEAD']).trim(),
+    run_id: process.env.GITHUB_RUN_ID, run_attempt: process.env.GITHUB_RUN_ATTEMPT,
+    executable_sha256: json(path.join(evidence, 'rust-link-proof.json')).sha256,
+    archive_sha256: archiveProof.positive.sha256,
+  });
   const nm = run('xcrun', ['nm', '-gU', executable]);
   fs.writeFileSync(path.join(root, 'linked-nm.txt'), nm, { flag: 'wx' });
   checkMarkers(nm, scan(executable, [...normalMarkers, ...tuningMarkers]), {kind: 'development', features: [...config.developmentRustFeatures]});
@@ -439,5 +495,5 @@ if (require.main === module) {
   else if (process.argv[2] === 'package-inventory') packageInventory();
   else throw new Error('Expected archive-gate or package-inventory');
 }
-module.exports = { lanes, checkMarkers, normalMarkers, tuningMarkers, mapMetadata, classify,
+module.exports = { captureLinkedEvidence, lanes, checkMarkers, normalMarkers, tuningMarkers, mapMetadata, classify,
   walkArtifacts, inventoryZip, scan, owned, cargoEvidence, mappingReferences, linkedArchive, verifyPackagedExecutable };
