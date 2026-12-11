@@ -15,6 +15,7 @@ SOURCES = {"baseline": "630b3f75146f6dad7f49cd98284f72f1d0cdc0e2",
 CHILD = "f6d58d65ecf148705421c6ee085bb660ebf041c7"
 APPROVED_PATHS = {
     GPU, "scripts/test/run-tests.test.cjs",
+    "scripts/test/ios-dev-ci.test.cjs",
     "scripts/build-rust-lyrics-android.sh",
     ".github/workflows/loom-benchmark.yml",
     "scripts/loom-benchmark/build.sh",
@@ -188,6 +189,15 @@ def provenance(harness, expected_harness, policy_bytes, patch, child_bytes):
     actual = git(harness, "rev-parse", "HEAD").decode().strip()
     if actual != expected_harness:
         raise ValueError("harness HEAD differs from external invocation H")
+    if parents(harness, actual) != ["3f8557cb90f83f07717eaf802143165164f4f211"]:
+        raise ValueError("harness must be the sole direct child of reviewed H2")
+    reviewed_test = "scripts/test/ios-dev-ci.test.cjs"
+    expected_entry = (
+        "100644 blob b0765af6b6dc40354eeddf1d8f458bd8e37429d5\t"
+        + reviewed_test + "\n"
+    ).encode("ascii")
+    if git(harness, "ls-tree", actual, "--", reviewed_test) != expected_entry:
+        raise ValueError("reviewed H2 test entry changed")
     child = validate_child(harness, child_bytes, policy)
     git(harness, "merge-base", "--is-ancestor", CHILD, actual)
     changed = git(harness, "diff", "--name-only", SOURCES["loom"], actual).decode().splitlines()
