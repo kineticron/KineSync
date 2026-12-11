@@ -1294,6 +1294,22 @@ private enum DeviceViewDiagnostics {
       ]
     }
     result += rustSnapshot()
+    // Optional numeric-only Loom extension. An older/Fabric native runtime has no class.
+    // It does not change the renderer ABI or any mounting/visibility behavior.
+    let roots = rustViews.compactMap { $0.view }.prefix(4)
+    if let type = NSClassFromString("RCTLoomMountTrace") as? NSObject.Type {
+      let trace = type.init()
+      let selector = NSSelectorFromString("snapshotForRoots:")
+      if trace.responds(to: selector),
+         let numbers = trace.perform(selector, with: Array(roots))?.takeUnretainedValue() as? [Int],
+         numbers.count >= 5, numbers.count <= 3205 {
+        let metadata = roots.flatMap { view -> [Int] in
+          guard let fields = view.diagnosticSnapshot() else { return [0, 0] }
+          return [fields[0], fields[15]]
+        }
+        result += Array(numbers.prefix(5)) + [roots.count] + metadata + Array(numbers.dropFirst(5))
+      }
+    }
     return result
   }
 

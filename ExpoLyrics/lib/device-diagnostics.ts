@@ -44,7 +44,7 @@ export type PreviewPhase = keyof typeof PREVIEW_PHASES;
 export type AuthObserver = (phase: AuthPhase) => void;
 export type TraceScope<Phase extends string> = { token: string; record(phase: Phase, ...counts: number[]): void; fork(): TraceScope<Phase> };
 
-const MAX_EXPORT_BYTES = 32 * 1024;
+const MAX_EXPORT_BYTES = 96 * 1024;
 const MAX_COUNTER = 1_000_000;
 const MAX_COUNT = 1_000;
 const SHA = /^[0-9a-f]{40}$/;
@@ -102,7 +102,7 @@ export function createDeviceDiagnostics(
   const nextScope = () => scope < MAX_COUNTER ? ++scope : 0;
   const auth = createLane(AUTH_PHASES, 128, id, next, nextScope);
   const preview = createLane(PREVIEW_PHASES, 64, id, next, nextScope);
-  const player = createLane(PLAYER_PHASES, 24, id, next, nextScope);
+  const player = createLane(PLAYER_PHASES, 64, id, next, nextScope);
   const owner = { exporting: false, nativePending: false, captures: 0 };
   return {
     owner: runtime ?? owner,
@@ -284,6 +284,33 @@ const NATIVE_FIELDS = {
 const NATIVE_NAMES = Object.keys(NATIVE_FIELDS);
 const NATIVE_LIMITS = Object.values(NATIVE_FIELDS);
 
+// Versioned optional numeric extension. Never copy native objects, strings or extra keys.
+// Event and hierarchy columns are documented in the vendored RCTLoomMountTrace source.
+function decodeMountTrace(input: unknown[]) {
+  if (!input.length) return undefined;
+  if (input.length < 6 || !input.every(n => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= MAX_COUNTER)) return null;
+  const data = input as number[];
+  const [version, overwritten, truncated, eventCount, hierarchyCount, rootCount] = data;
+  if (version !== 1 || truncated > 1 || eventCount > 96 || hierarchyCount > 128 || rootCount > 4 ||
+      data.length !== 6 + rootCount * 2 + eventCount * 20 + hierarchyCount * 10) return null;
+  const roots = Array.from({ length: rootCount }, (_, i) => data.slice(6 + i * 2, 8 + i * 2));
+  if (roots.some(([, association]) => association > 3)) return null;
+  const offset = 6 + rootCount * 2;
+  for (let i = 0; i < eventCount; i++) {
+    const row = data.slice(offset + i * 20, offset + (i + 1) * 20);
+    if (row[2] < 1 || row[2] > 20 || row[5] > 6 || row[9] > 1 || row[12] > 15) return null;
+  }
+  for (let i = 0; i < hierarchyCount; i++) {
+    const row = data.slice(offset + eventCount * 20 + i * 10, offset + eventCount * 20 + (i + 1) * 10);
+    if (row[2] > 6 || row[7] > 3 || row[9] > 15) return null;
+  }
+  return {
+    version, overwritten, truncated, roots,
+    events: Array.from({ length: eventCount }, (_, i) => data.slice(offset + i * 20, offset + (i + 1) * 20)),
+    hierarchy: Array.from({ length: hierarchyCount }, (_, i) => data.slice(offset + eventCount * 20 + i * 10, offset + eventCount * 20 + (i + 1) * 10)),
+  };
+}
+
 export function layoutPhase(width: unknown, height: unknown) {
   if (typeof width !== 'number' || typeof height !== 'number' ||
       !Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0) return 'layout-invalid';
@@ -303,11 +330,14 @@ async function nativeSnapshot(owner: Recorder['owner'], probe: NonNullable<Expor
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pending = Promise.resolve().then(probe).then(value => {
     if (value === undefined) return { state: 'unavailable' };
-    const tuple = boundedTuple(value, NATIVE_LIMITS);
+    if (!Array.isArray(value) || value.length > 3256) return { state: 'invalid' };
+    const tuple = boundedTuple(value.slice(0, NATIVE_NAMES.length), NATIVE_LIMITS);
+    const mountTrace = decodeMountTrace(value.slice(NATIVE_NAMES.length));
+    if (mountTrace === null) return { state: 'invalid' };
     if (!tuple) return { state: 'invalid' };
     const fields = Object.fromEntries(NATIVE_NAMES.map((name, index) => [name, tuple[index]]));
     return {
-      state: 'observed', owner: ownerId,
+      state: 'observed', owner: ownerId, ...(mountTrace ? { mountTrace } : {}),
       values: {
         ...fields,
         webAssociation: WEB_ASSOCIATIONS[fields.webAssociation],

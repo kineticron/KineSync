@@ -100,7 +100,7 @@ test('actual share action freezes bounded redacted bytes, serializes taps and cl
   assert.equal(h.writes.length, 1);
   assert.deepEqual(h.shares, h.writes);
   assert.equal(h.writes[0].includes(secret), false);
-  assert(Buffer.byteLength(h.writes[0]) <= 32 * 1024);
+  assert(Buffer.byteLength(h.writes[0]) <= 96 * 1024);
   const snapshot = JSON.parse(h.writes[0]);
   assert.equal(snapshot.build, build);
   assert.equal(snapshot.auth.entries.length, 128);
@@ -725,7 +725,7 @@ test('actual export freezes JS history, bounds malformed native responses and ho
   recorder.setStep(trace, 1);
   for (let i = 0; i < 256; i++) recorder.beginAuth().fork().record('guard-non-exact', 15, 17, 2);
   for (let i = 0; i < 128; i++) recorder.beginPreview().fork().record('packet-present', 1000, 1000, 1000);
-  for (let i = 0; i < 64; i++) recorder.beginPlayer().fork().record('gates', 1, 0, 0, 1, 1, 0, 0, 0);
+  for (let i = 0; i < 128; i++) recorder.beginPlayer().fork().record('gates', 1, 0, 0, 1, 1, 0, 0, 0);
   const native = deferred();
   const captures = [];
   const boundary = {
@@ -743,8 +743,8 @@ test('actual export freezes JS history, bounds malformed native responses and ho
   assert.equal(root.auth.entries.length, 128);
   assert.equal(root.preview.entries.length, 64);
   assert(root.auth.dropped && root.preview.dropped && root.player.dropped);
-  assert.equal(root.player.entries.length, 24);
-  assert(Buffer.byteLength(captures[0]) <= 32 * 1024);
+  assert.equal(root.player.entries.length, 64);
+  assert(Buffer.byteLength(captures[0]) <= 96 * 1024);
   native.resolve({ url: secret });
   await flush();
   assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'scanner', 2, boundary), 'finished');
@@ -773,7 +773,7 @@ test('actual export freezes JS history, bounds malformed native responses and ho
   assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
   assert.equal(JSON.parse(captures.at(-1)).native.state, 'invalid');
   const size = Buffer.byteLength(captures[2]);
-  assert(size <= 32 * 1024);
+  assert(size <= 96 * 1024);
   t.diagnostic(`Full rings and native fields serialized to ${size} UTF-8 bytes`);
 });
 
@@ -1007,4 +1007,71 @@ test('main-player schema rejects free text and invalid counts without contaminat
   assert.equal(JSON.stringify(snapshot).includes(secret), false);
   assert.equal(diagnostics.diagnosticDimension(Infinity), 0);
   assert.equal(diagnostics.diagnosticDimension(9000), 128);
+});
+
+test('actual export preserves bounded native mount order and rejects malformed hierarchy extensions', async t => {
+  const { diagnostics } = loadDiagnostics();
+  diagnostics.initializeDeviceDiagnostics();
+  const recorder = diagnostics.getDeviceDiagnostics();
+  for (let i = 0; i < 256; i++) recorder.beginAuth().fork().record('guard-non-exact', 15, 17, 2);
+  for (let i = 0; i < 128; i++) recorder.beginPreview().fork().record('packet-present', 1000, 1000, 1000);
+  for (let i = 0; i < 128; i++) recorder.beginPlayer().fork().record('gates', 1, 1, 1, 1, 1, 1, 1, 1);
+  const base = Array(42).fill(0);
+  base[18] = 7; base[33] = 2; base[34] = 1;
+  const event = Array(20).fill(1000000);
+  event[2] = 20; event[5] = 3; event[9] = 1; event[12] = 15;
+  const hierarchy = Array(10).fill(1000000);
+  hierarchy[2] = 2; hierarchy[7] = 1; hierarchy[9] = 15;
+  const extension = [1, 1000000, 1, 96, 128, 4, 7, 2, 8, 3, 9, 1, 10, 2,
+    ...Array.from({ length: 96 }, (_, i) => { const row = [...event]; row[0] = i + 1; return row; }).flat(),
+    ...Array.from({ length: 128 }, () => hierarchy).flat()];
+  const captures = [];
+  let response = [...base, ...extension];
+  const boundary = {
+    available: async () => true, write: bytes => captures.push(bytes), share: async () => {}, cleanup: () => {},
+    probe: async () => response,
+  };
+  assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
+  const result = JSON.parse(captures.at(-1));
+  assert.equal(result.native.values.rustAssociation, 'main-portrait');
+  assert.equal(result.native.mountTrace.events.length, 96);
+  assert.equal(result.native.mountTrace.hierarchy.length, 128);
+  assert.deepEqual(result.native.mountTrace.events.map(row => row[0]), Array.from({ length: 96 }, (_, i) => i + 1));
+  assert.deepEqual(result.native.mountTrace.roots, [[7, 2], [8, 3], [9, 1], [10, 2]]);
+  assert.equal(result.native.mountTrace.overwritten, 1000000);
+  assert.equal(result.native.mountTrace.truncated, 1);
+  assert.equal(result.player.entries.length, 64);
+  assert.equal(result.player.dropped, 64);
+  assert(Buffer.byteLength(captures.at(-1)) <= 96 * 1024);
+  t.diagnostic('Full JS rings plus maximum native mount trace bytes ' + Buffer.byteLength(captures.at(-1)));
+  for (const mutate of [
+    value => value.push(secret),
+    value => { value[42] = 2; },
+    value => { value[44] = 2; },
+    value => { value[45] = 97; },
+    value => { value[46] = 129; },
+    value => { value[47] = 5; },
+    value => { value[49] = 4; },
+    value => { value[56 + 2] = 21; },
+    value => { value[56 + 5] = 7; },
+    value => { value[56 + 9] = 2; },
+    value => { value[56 + 12] = 16; },
+    value => { value[56 + 96 * 20 + 2] = 7; },
+    value => { value[56 + 96 * 20 + 7] = 4; },
+    value => { value[56 + 96 * 20 + 9] = 16; },
+    value => { value[56] = NaN; },
+    value => { value[56] = -1; },
+    value => { value[56] = 1.2; },
+    value => { value[56] = { token: secret }; },
+    value => value.pop(),
+  ]) {
+    response = [...base, ...extension]; mutate(response);
+    assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
+    assert.equal(JSON.parse(captures.at(-1)).native.state, 'invalid');
+    assert.equal(captures.at(-1).includes(secret), false);
+  }
+  response = base;
+  assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
+  assert.equal(JSON.parse(captures.at(-1)).native.state, 'observed');
+  assert.equal(JSON.parse(captures.at(-1)).native.mountTrace, undefined);
 });
