@@ -203,7 +203,7 @@ class ResourceHookTests(unittest.TestCase):
         source = (ROOT / "scripts/loom-benchmark/build.sh").read_text()
         block = source.split("# Validate resource hooks", 1)[1].split("# End bounded resource hooks.", 1)[0]
         env = {k: v for k, v in os.environ.items() if not k.startswith("KINESYNC_GRADLE_")
-               and k not in ("KINESYNC_CARGO_BUILD_JOBS", "CARGO_BUILD_JOBS")}
+               and k not in ("KINESYNC_CARGO_BUILD_JOBS", "CARGO_BUILD_JOBS", "KINESYNC_NATIVE_JOB_POOL_SIZE")}
         env.update(values)
         return subprocess.run(["bash", "-c", "set -eu\n# Validate resource hooks" + block +
             '\nprintf "%s|%s|%s|%s|%s|%s" "$gradle_heap" "$gradle_meta" "$gradle_workers" "${CARGO_BUILD_JOBS-unset}" "$kotlin_strategy" "$wrapper_heap"'],
@@ -227,6 +227,111 @@ class ResourceHookTests(unittest.TestCase):
             for value in ("", "0", "-1", "+1", "01", " 1", "1 ", "1.0", "１",
                           "$(touch /tmp/forbidden)", "9"*100, str(low-1), str(high+1)):
                 self.assertNotEqual(self.run_hook({key:value}).returncode, 0, (key,value))
+
+    def test_native_shared_pool_hook(self):
+        self.assertEqual(self.run_hook({}).returncode, 0)
+        self.assertEqual(self.run_hook({"KINESYNC_NATIVE_JOB_POOL_SIZE":"1"}).returncode, 0)
+        for value in ("", "0", "2", "01", "+1", "-1", " 1", "1 ", "1.0", "１", "1;exit 0", "9"*100):
+            self.assertNotEqual(self.run_hook({"KINESYNC_NATIVE_JOB_POOL_SIZE":value}).returncode, 0)
+        source = (ROOT/"scripts/loom-benchmark/build.sh").read_text()
+        for arg in ("-DCMAKE_JOB_POOLS=kinesync_native=1",
+                    "-DCMAKE_JOB_POOL_COMPILE=kinesync_native",
+                    "-DCMAKE_JOB_POOL_LINK=kinesync_native"):
+            self.assertEqual(source.count(arg), 1)
+        self.assertIn("if (nativePool != null)", source)
+        self.assertIn("Conflicting native pool arguments", source)
+        self.assertIn("native_shared_pool=%s", source)
+
+    def test_native_graph_gate(self):
+        source = (ROOT/"scripts/loom-benchmark/build.sh").read_text()
+        code = source.split("<<'NATIVE_POOL_PY'",1)[1].split("\n",1)[1].split("\nNATIVE_POOL_PY\n",1)[0]
+        root = Path(tempfile.mkdtemp(prefix="native-graph-", dir=RETAIN_ROOT))
+        graph = root/"custom-staging/hash/x86_64/build.ninja"
+        graph.parent.mkdir(parents=True)
+        rules = ("pool kinesync_native\n  depth = 1\n"
+                 "rule CXX_COMPILER__app\n  command = cc\n"
+                 "rule CXX_SHARED_LIBRARY_LINKER__app\n  command = ld\n"
+                 "rule CUSTOM_COMMAND\n  command = gen\n")
+        edges = ("build out.o: CXX_COMPILER__app src.cpp\n  pool = kinesync_native\n"
+                 "build out.so: CXX_SHARED_LIBRARY_LINKER__app out.o\n  pool = kinesync_native\n"
+                 "build generate: CUSTOM_COMMAND input\n")
+        original = rules + edges
+        def check(text):
+            graph.write_text(text)
+            return subprocess.run(["python3","-",str(graph),":ReactAndroid:buildCMakeDebug","debug","x86_64"],
+                                  input=code, text=True, capture_output=True)
+        result = check(original)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"pooled_compile_edges": 1', result.stdout)
+        self.assertIn('"pooled_link_edges": 1', result.stdout)
+        self.assertIn('"rule": "CUSTOM_COMMAND"', result.stdout)
+        for text in (original.replace("depth = 1","depth = 2"),
+                     original.replace("depth = 1","depth = 1\n  depth = 2"),
+                     original.replace("depth = 1","depth = 1\n  depth = 1"),
+                     original.replace("pool = kinesync_native","pool = kinesync_native\n  pool = other",1),
+                     original.replace("pool = kinesync_native","pool = kinesync_native\n  pool = kinesync_native",1),
+                     original.replace("pool = kinesync_native","pool = other",1),
+                     original.replace("  pool = kinesync_native\n","",1),
+                     original+"pool kinesync_native\n  depth = 1\n",
+                     rules+edges.split("build out.so:",1)[0],
+                     rules+"build out.so:"+edges.split("build out.so:",1)[1],
+                     "build out: phony input\n",
+                     original+"include missing.ninja\n",
+                     original+"include $dynamic\n",
+                     original+"include ../escape.ninja\n"):
+            self.assertNotEqual(check(text).returncode, 0, text)
+        included = graph.parent/"CMakeFiles/rules.ninja"
+        included.parent.mkdir()
+        included.write_text(rules)
+        # Only reachable includes count, unrelated files must not repair bad graphs.
+        (graph.parent/"unrelated.ninja").write_text(original)
+        self.assertEqual(check("include CMakeFiles/rules.ninja\n"+edges).returncode, 0)
+        self.assertEqual(check("subninja CMakeFiles/rules.ninja\n"+edges).returncode, 0)
+        self.assertNotEqual(check(edges).returncode, 0)
+        included.write_text(rules.replace("depth = 1","depth = 2"))
+        self.assertNotEqual(check("include CMakeFiles/rules.ninja\n"+edges).returncode, 0)
+        self.assertIn("project.tasks.withType(taskType).configureEach", source)
+        self.assertIn("getNinjaBuildFile", source)
+        self.assertNotIn("new File(project.projectDir, '.cxx')", source)
+
+    def test_native_dsl_production_boundary(self):
+        # Execute the actual generated finalizeDsl pool block on injected DSL objects.
+        # This is not a Gradle/native execution or runtime graph proof.
+        groovy_jar = os.environ.get("KINESYNC_TEST_GROOVY_JAR")
+        if not groovy_jar:
+            self.skipTest("set KINESYNC_TEST_GROOVY_JAR for executable production DSL boundary")
+        source = (ROOT/"scripts/loom-benchmark/build.sh").read_text()
+        block = source.split("components.finalizeDsl { android ->",1)[1].split("        if (android.compileSdk",1)[0]
+        root = Path(tempfile.mkdtemp(prefix="native-dsl-", dir=RETAIN_ROOT))
+        script = root/"boundary.groovy"
+        script.write_text("""
+class GradleException extends RuntimeException { GradleException(String s) { super(s) } }
+def makeLayer = { name, arguments -> [name:name, externalNativeBuild:[cmake:[arguments:arguments]]] }
+def runCase = { enabled, hasCmake, conflict ->
+  def nativePool = enabled ? '1' : null
+  def android = [externalNativeBuild:[cmake:[path:hasCmake ? new File('CMakeLists.txt') : null]],
+    defaultConfig:makeLayer('default', []), buildTypes:[makeLayer('debug',[])], productFlavors:[makeLayer('free',[])]]
+  if (conflict >= 0) {
+    [android.defaultConfig, android.buildTypes[0], android.productFlavors[0]][conflict].externalNativeBuild.cmake.arguments.add('-DCMAKE_JOB_POOL_LINK:STRING=other')
+  }
+  def project = [path:':ReactAndroid']
+  def logger = [lifecycle:{ s -> }]
+  boolean rejected = false
+  try {
+""" + block + """
+  } catch (GradleException e) { rejected = true }
+  assert rejected == (enabled && hasCmake && conflict >= 0)
+  if (!rejected) assert android.defaultConfig.externalNativeBuild.cmake.arguments.size() ==
+    ((enabled && hasCmake) ? 3 : (conflict == 0 ? 1 : 0))
+}
+[false,true].each { enabled -> [false,true].each { hasCmake ->
+  [-1,0,1,2].each { conflict -> runCase(enabled,hasCmake,conflict) }
+}}
+println 'production DSL boundary PASS'
+""")
+        result = subprocess.run(["java","-cp",groovy_jar,"groovy.ui.GroovyMain",str(script)],
+                                capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr+result.stdout)
 
     def test_resource_wiring(self):
         source = (ROOT/"scripts/loom-benchmark/build.sh").read_text()

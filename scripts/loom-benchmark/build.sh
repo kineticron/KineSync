@@ -40,6 +40,14 @@ if [[ "$resource_override" == 1 ]]; then
   kotlin_args=(-Pkotlin.compiler.execution.strategy=in-process)
   kotlin_strategy=in-process
 fi
+native_pool=unset
+if [[ ${KINESYNC_NATIVE_JOB_POOL_SIZE+x} ]]; then
+  if [[ "$KINESYNC_NATIVE_JOB_POOL_SIZE" != 1 ]]; then
+    echo 'KINESYNC_NATIVE_JOB_POOL_SIZE must be canonical 1' >&2; exit 2
+  fi
+  native_pool=1
+  export KINESYNC_NATIVE_JOB_POOL_SIZE
+fi
 # End bounded resource hooks.
 task=$1
 variant=$2
@@ -110,6 +118,7 @@ fi
   printf 'peer_policy=%s\ntemplate=expo-template-bare-minimum@%s\nabi=x86_64\n' "${peer_flags[*]}" "$template"
   printf 'gradle_heap=%s\ngradle_metaspace=%s\ngradle_workers=%s\ncargo_build_jobs=%s\nkotlin_strategy=%s\nwrapper_heap=%s\n' \
     "$gradle_heap" "$gradle_meta" "$gradle_workers" "${CARGO_BUILD_JOBS-unset}" "$kotlin_strategy" "$wrapper_heap"
+  printf 'native_shared_pool=%s\n' "$native_pool"
   sha256sum package-lock.json
 } > "$output/build-info.txt"
 python3 - "$output/android-pair-policy.json" <<'PINS' >> "$output/build-info.txt"
@@ -366,9 +375,102 @@ if [[ "$variant" == loom ]]; then
   printf 'loom_source_sha=%s\n' "$loom_commit" >> "$output/build-info.txt"
 fi
 
+# Check generated Ninja scheduling before each affected AGP buildCMake task.
+# This is graph evidence, not a combined-process or linker-thread memory bound.
+if [[ "$native_pool" == 1 ]]; then
+  export KINESYNC_NATIVE_POOL_VERIFIER="$output/verify-native-pools.py"
+  cat > "$KINESYNC_NATIVE_POOL_VERIFIER" <<'NATIVE_POOL_PY'
+from pathlib import Path
+import hashlib
+import json
+import re
+import sys
+graph = Path(sys.argv[1]).resolve(strict=True)
+task, variant, abi = sys.argv[2:]
+root = graph.parent
+seen = set()
+rules, pools, edges = {}, {}, []
+def fail(message):
+    raise SystemExit(message)
+def read(path):
+    path = path.resolve(strict=True)
+    if not path.is_relative_to(root) or path in seen:
+        fail("Escaping, cyclic or duplicate Ninja include: " + str(path))
+    seen.add(path)
+    text = re.sub(r"\$\n[ \t]*", "", path.read_text())
+    current = None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[:1].isspace():
+            if current is not None:
+                match = re.fullmatch(r"[ \t]+([A-Za-z_][A-Za-z_0-9]*)[ \t]*=[ \t]*(.*)", line)
+                if not match:
+                    fail("Unsupported Ninja binding: " + line)
+                key, value = match.groups()
+                if key in current:
+                    fail("Duplicate Ninja binding: " + key)
+                current[key] = value
+            continue
+        current = None
+        match = re.fullmatch(r"(include|subninja) (.+)", line)
+        if match:
+            name = match[2]
+            if "$" in name or not name or Path(name).is_absolute():
+                fail("Unsupported Ninja include: " + line)
+            read(root / name)
+        elif line.startswith("pool "):
+            name = line[5:]
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) or name in pools:
+                fail("Duplicate or unsupported Ninja pool: " + name)
+            pools[name] = current = {}
+        elif line.startswith("rule "):
+            name = line[5:]
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) or name in rules:
+                fail("Duplicate or unsupported Ninja rule: " + name)
+            rules[name] = current = {}
+        elif line.startswith("build "):
+            match = re.search(r"(?<!\$): ([A-Za-z_][A-Za-z_0-9]*)(?: |$)", line)
+            if not match:
+                fail("Unsupported Ninja edge: " + line)
+            current = {}
+            edges.append((match[1], current, line))
+        elif re.match(r"(?:pool|depth)\s*=", line):
+            fail("Unsupported global scheduling assignment: " + line)
+        elif not re.match(r"(?:[A-Za-z_][A-Za-z_0-9]*\s*=|default )", line):
+            fail("Unsupported Ninja statement: " + line)
+read(graph)
+if pools.get("kinesync_native") != {"depth": "1"}:
+    fail("Missing exact shared width-one pool")
+counts = dict(compile=0, link=0)
+unbounded = []
+for rule, binding, line in edges:
+    if rule != "phony" and rule not in rules:
+        fail("Undefined Ninja rule: " + rule)
+    kind = "compile" if "COMPILER" in rule else "link" if "LINKER" in rule else None
+    if kind:
+        if binding.get("pool") != "kinesync_native":
+            fail("Unpooled compile/link edge: " + line)
+        if "pool" in rules[rule] and rules[rule]["pool"] != "kinesync_native":
+            fail("Conflicting rule pool: " + rule)
+        counts[kind] += 1
+    elif rule != "phony":
+        unbounded.append(dict(rule=rule, edge=line))
+if not counts["compile"] or not counts["link"]:
+    fail("Require separate compile and link coverage")
+print(json.dumps(dict(task=task, variant=variant, abi=abi, graph=str(graph),
+    files={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(seen)},
+    pooled_compile_edges=counts["compile"], pooled_link_edges=counts["link"],
+    custom_or_unrecognized_edges_not_bounded=unbounded,
+    scope="shared pool in this Ninja graph only, not nested work or linker-internal threads"),
+    sort_keys=True))
+NATIVE_POOL_PY
+fi
+
 # A Gradle init script also reaches Loom's included ReactAndroid build. Leave
 # any modules declaring a different API alone and verify the actual android.jar.
 cat > android/kinesync-benchmark-sdk.gradle <<'GRADLE'
+def nativePool = System.getenv('KINESYNC_NATIVE_JOB_POOL_SIZE')
 def api = Integer.parseInt(System.getenv('KINESYNC_ANDROID_COMPILE_API'))
 def platform = System.getenv('KINESYNC_ANDROID_COMPILE_TARGET')
 def expectedJar = new File(System.getenv('KINESYNC_ANDROID_COMPILE_JAR')).canonicalFile
@@ -377,7 +479,55 @@ gradle.beforeProject { project ->
   ['com.android.application', 'com.android.library'].each { plugin ->
     project.pluginManager.withPlugin(plugin) {
       def components = project.extensions.getByName('androidComponents')
+      if (nativePool != null) {
+        def loader = project.plugins.getPlugin(plugin).class.classLoader
+        def taskType = loader.loadClass('com.android.build.gradle.tasks.ExternalNativeBuildTask')
+        def abiType = loader.loadClass('com.android.build.gradle.internal.cxx.model.CxxAbiModel')
+        def modelKt = loader.loadClass('com.android.build.gradle.internal.cxx.model.CxxAbiModelKt')
+        project.tasks.withType(taskType).configureEach { nativeTask ->
+          nativeTask.doFirst {
+            def builder = taskType.getMethod('getBuilder$gradle_core').invoke(nativeTask)
+            if (builder.class.name == 'com.android.build.gradle.internal.cxx.build.CxxRepublishBuilder') {
+              logger.lifecycle("Native pool not applicable (republish only): ${nativeTask.path}")
+            } else {
+              if (builder.class.name != 'com.android.build.gradle.internal.cxx.build.CxxRegularBuilder') {
+                throw new GradleException("Unsupported native builder: ${nativeTask.path} ${builder.class.name}")
+              }
+              def abiModel = builder.class.getMethod('getAbi').invoke(builder)
+              if (abiModel.cmake == null) throw new GradleException("Unsupported non-CMake native task ${nativeTask.path}")
+              // AGP resolves staging overrides and build.ninja.txt redirection.
+              def graph = modelKt.getMethod('getNinjaBuildFile', abiType).invoke(null, abiModel).canonicalFile
+              logger.lifecycle("Native pool graph ${nativeTask.path} variant=${abiModel.variant.variantName} abi=${abiModel.info} graph=${graph}")
+              def proof = project.providers.exec {
+                commandLine 'python3', System.getenv('KINESYNC_NATIVE_POOL_VERIFIER'),
+                            graph.absolutePath, nativeTask.path, abiModel.variant.variantName,
+                            abiModel.info.toString()
+              }
+              logger.lifecycle(proof.standardOutput.asText.get())
+              logger.lifecycle(proof.standardError.asText.get())
+              proof.result.get().assertNormalExitValue()
+            }
+          }
+        }
+      }
       components.finalizeDsl { android ->
+        if (nativePool != null) {
+          if (nativePool != '1') throw new GradleException('Invalid native job pool')
+          if (android.externalNativeBuild.cmake.path != null) {
+            def layers = [android.defaultConfig] + android.buildTypes.toList() + android.productFlavors.toList()
+            def scheduling = ['CMAKE_JOB_POOLS', 'CMAKE_JOB_POOL_COMPILE', 'CMAKE_JOB_POOL_LINK']
+            layers.each { layer ->
+              if (layer.externalNativeBuild.cmake.arguments.any { arg ->
+                scheduling.any { key -> arg.toString().contains(key) }
+              }) throw new GradleException("Conflicting native pool arguments in ${project.path} layer ${layer.name}")
+            }
+            android.defaultConfig.externalNativeBuild.cmake.arguments.addAll([
+              '-DCMAKE_JOB_POOLS=kinesync_native=1',
+              '-DCMAKE_JOB_POOL_COMPILE=kinesync_native',
+              '-DCMAKE_JOB_POOL_LINK=kinesync_native'])
+            logger.lifecycle("Native shared pool configured ${project.path}: width=1 compile+link")
+          }
+        }
         if (android.compileSdk == api && (android.compileSdkMinor ?: 0) == 0) {
           android.compileSdkVersion(platform)
           if (plugin == 'com.android.application' || project.name == 'ReactAndroid') {
