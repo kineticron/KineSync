@@ -1362,18 +1362,9 @@ export default function HomeScreen() {
     if (albumWakeID !== null && !showLyricsRenderer) completeAlbumWake(albumWakeID);
   }, [albumWakeID, completeAlbumWake, showLyricsRenderer]);
   const handleShowLyrics = useCallback(() => {
-    if (pendingAlbumWake.current !== null) {
-      cancelAlbumWake();
-      return;
-    }
-    if (!wakeDrawSupported || !albumLyricsParked || !showLyricsRenderer) {
-      revealLyrics();
-      return;
-    }
-    const wakeID = ++nextAlbumWake.current;
-    pendingAlbumWake.current = wakeID;
-    setAlbumWakeID(wakeID);
-  }, [albumLyricsParked, cancelAlbumWake, revealLyrics, showLyricsRenderer, wakeDrawSupported]);
+    cancelAlbumWake();
+    revealLyrics();
+  }, [cancelAlbumWake, revealLyrics]);
 
   const handleAutoFollowChange = useCallback(
     (enabled: boolean) => {
@@ -2045,7 +2036,7 @@ export default function HomeScreen() {
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open local vault" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/vault")}>
                   <Ionicons name="library-outline" size={20} color="#FFFFFF" />
                 </NativeTouchable>
-                <NativeTouchable accessibilityRole="button" accessibilityLabel={albumWakeID === null ? "Show lyrics" : "Cancel lyrics reveal"} accessibilityState={{ busy: albumWakeID !== null }} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, tour.active && tour.step === 'lyrics' && styles.tourHighlight, pressed && styles.fullscreenBottomButtonPressed]} onPress={handleShowLyrics}>
+                <NativeTouchable accessibilityRole="button" accessibilityLabel="Show lyrics" hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, tour.active && tour.step === 'lyrics' && styles.tourHighlight, pressed && styles.fullscreenBottomButtonPressed]} onPress={handleShowLyrics}>
                   <LyricsTypeIcon mode={lyricsTimingMode === "unknown" ? "interpolated" : lyricsTimingMode} size={17} color="#FFFFFF" />
                 </NativeTouchable>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open settings" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/explore")}>

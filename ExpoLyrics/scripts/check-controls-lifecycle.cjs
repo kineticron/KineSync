@@ -244,6 +244,8 @@ queued.unmount();
 {
   let parked = false;
   let wakeID = null;
+  let fullscreen = false;
+  let tourAdvances = 0;
   const context = {
     FULLSCREEN_LYRICS_HIDE_PROGRESS: evaluate(declarations.FULLSCREEN_LYRICS_HIDE_PROGRESS.getText(ast), {}),
     fullscreenAlbumProgress: { value: 0, get() { return this.value; } },
@@ -254,8 +256,8 @@ queued.unmount();
     get albumLyricsParked() { return parked; },
     setAlbumWakeID(value) { wakeID = value; },
     setAlbumLyricsParked(value) { parked = value; },
-    usePlayerTourStore: { getState: () => ({ advance() {} }) },
-    setAlbumArtworkMorphing() {}, setFullscreenAlbumMode() {}, setTopBarMounted() {},
+    usePlayerTourStore: { getState: () => ({ advance() { tourAdvances++; } }) },
+    setAlbumArtworkMorphing() {}, setFullscreenAlbumMode(value) { fullscreen = value; }, setTopBarMounted() {},
     showControls() {}, setScrubPreviewPositionMs() {},
   };
   const callback = name => evaluate(declarations[name].arguments[0].getText(ast), context);
@@ -271,29 +273,38 @@ queued.unmount();
   context.fullscreenAlbumProgress.value = context.FULLSCREEN_LYRICS_HIDE_PROGRESS;
   observeCover();
   assert.equal(parked, true, 'fully concealed lyrics park during the entry animation');
-  call('handleShowLyrics');
-  const firstWake = wakeID;
-  assert.equal(firstWake, 1);
-  assert.equal(context.fullscreenAlbumModeRef.current, true, 'exit intent retains the cover until receipt');
-  call('handleShowLyrics');
-  assert.equal(wakeID, null, 'a second tap cancels the held reveal');
-  call('handleShowLyrics');
-  const secondWake = wakeID;
-  assert.notEqual(secondWake, firstWake);
-  completeWake(firstWake);
-  assert.equal(context.fullscreenAlbumModeRef.current, true, 'a retired wake cannot release the cover');
-  context.controlsForeground.current = false;
-  completeWake(secondWake);
-  assert.equal(context.fullscreenAlbumModeRef.current, true, 'backgrounded completion cannot release the cover');
-  context.controlsForeground.current = true;
-  completeWake(secondWake);
+  // Execute the production callbacks with no injected native receipt. These
+  // checks cover JS exit policy, not native touch delivery or frame visibility.
+  for (const supported of [false, true]) for (const covered of [false, true])
+    for (const renderer of [false, true]) for (const pending of [null, 41])
+      for (const lyrics of [[], [{ text: 'Sample lyric' }]]) for (const isPlaying of [false, true]) {
+        fullscreen = true;
+        parked = covered;
+        wakeID = pending;
+        context.pendingAlbumWake.current = pending;
+        context.fullscreenAlbumModeRef.current = true;
+        Object.assign(context, { wakeDrawSupported: supported, showLyricsRenderer: renderer, lyrics, isPlaying });
+        const beforeTour = tourAdvances;
+        call('handleShowLyrics');
+        assert.equal(fullscreen, false, 'the mic exits without waiting for any native draw');
+        assert.equal(context.fullscreenAlbumModeRef.current, false);
+        assert.equal(parked, false, 'exit unparks the renderer');
+        assert.equal(context.pendingAlbumWake.current, null, 'exit retires any pending wake');
+        assert.equal(wakeID, null, 'exit clears the pending wake state');
+        assert.equal(tourAdvances, beforeTour + 1, 'exit advances the lyrics lesson');
+        completeWake(pending ?? 41);
+        assert.equal(tourAdvances, beforeTour + 1, 'late receipts cannot repeat the exit or tour advance');
+      }
   call('parkAlbumLyricsIfCovered');
-  assert.equal(parked, false, 'receipt starts reveal and rejects an old queued cover notification');
+  assert.equal(parked, false, 'a queued cover notification cannot repark after exit');
   call('handleShowFullscreenAlbum');
-  assert.equal(parked, true, 'reversing while still concealed parks without waiting for another threshold edge');
-  context.wakeDrawSupported = false;
+  assert.equal(parked, true, 'reversing while still concealed parks without another threshold edge');
+  const beforeStaleReceipt = tourAdvances;
+  completeWake(41);
+  assert.equal(fullscreen, true, 'a stale receipt cannot exit newly entered fullscreen');
+  assert.equal(tourAdvances, beforeStaleReceipt, 'a stale receipt cannot advance the new tour step');
   call('handleShowLyrics');
-  assert.equal(wakeID, null, 'older clients use the direct reveal');
+  assert.equal(fullscreen, false, 'another mic tap exits the new fullscreen session');
   context.fullscreenAlbumProgress.value = 0;
   call('handleShowFullscreenAlbum'); call('parkAlbumLyricsIfCovered');
   assert.equal(parked, false, 're-entering after reveal stays active until zero opacity again');
