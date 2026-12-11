@@ -336,7 +336,9 @@ jobs:
           fi
 
       - name: Build and validate Debug arm64 iPhoneOS client
-        run: node scripts/ios-dev-ci/ci.cjs time build-and-validate node scripts/ios-dev-ci/ci.cjs build
+        run: |
+          set -o pipefail
+          node scripts/ios-dev-ci/ci.cjs time build-and-validate node scripts/ios-dev-ci/ci.cjs build 2>&1 | tee "$CI_EVIDENCE_DIR/native-build.log"
 
       - name: Package and verify unsigned IPA contents and modes
         run: node scripts/ios-dev-ci/ci.cjs package
@@ -397,6 +399,10 @@ jobs:
           }
           (evidence / 'loom-dev-client.json').write_text(json.dumps(report, indent=2) + '\n')
           PY
+
+      - name: Prove compiled and linked Loom UI cadence artifact
+        if: github.ref_name == 'loom-spike'
+        run: node scripts/ios-dev-ci/ui-cadence-proof.cjs artifact
 
       - name: Start cache publication timing
         run: node scripts/ios-dev-ci/ci.cjs mark cache-save-and-lookup
