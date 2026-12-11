@@ -5,7 +5,7 @@ const { createComponentHost, jsxRuntime, nodes } = require('./test-support/behav
 // Behavioral JS test with injected native boundaries: card geometry, viewport and AppState are fakes.
 // It proves mounting, pausing (native active prop) and lifecycle decisions made by the component.
 // It does NOT prove native clipping, real layout numbers or GPU cost; those need a device.
-function mount({ active = true, selected = 'spicy', geometry = {}, height = 600, offset = 0 } = {}) {
+function mount({ active = true, selected = 'spicy', geometry = {}, height = 600, offset = 0, defer = false } = {}) {
   const host = createComponentHost({ effects: true });
   let appStateListener;
   const state = { lyricsStyle: selected, setLyricsStyle: () => {} };
@@ -30,7 +30,17 @@ function mount({ active = true, selected = 'spicy', geometry = {}, height = 600,
   viewport.setContent(() => content);
   const geo = { spicy: { top: 0, height: 200 }, amll: { top: 210, height: 200 }, ...geometry };
   let measureCalls = 0;
-  const view = style => ({ measureLayout(target, ok, fail) { measureCalls++; assert.equal(target, content, 'measured in scroll-content coordinates'); geo[style] ? ok(0, geo[style].top, 300, geo[style].height) : fail(); } });
+  const pending = [];
+  const view = style => ({ measureLayout(target, ok, fail) {
+    measureCalls++; assert.equal(target, content, 'measured in scroll-content coordinates');
+    const snap = geo[style] && { ...geo[style] };
+    const run = () => (snap ? ok(0, snap.top, 300, snap.height) : fail());
+    if (defer) pending.push({ style, run }); else run();
+  } });
+  // Instrument subscribe BEFORE the component mounts so leaks are really counted.
+  let subs = 0;
+  const originalSubscribe = viewport.subscribe;
+  viewport.subscribe = listener => { subs++; const off = originalSubscribe(listener); return () => { subs--; off(); }; };
   let tree = host.render(RendererPreview, { active, viewport });
   const attach = () => nodes(tree).filter(n => n.props?.accessibilityRole === undefined && typeof n.props?.ref === 'function' && n.key !== undefined).forEach(n => n.props.ref(view(n.key)));
   attach();
@@ -42,7 +52,7 @@ function mount({ active = true, selected = 'spicy', geometry = {}, height = 600,
     background: () => { appStateListener('background'); return update(); },
     rerender: (a) => { tree = host.render(RendererPreview, { active: a, viewport }); return tree; },
     tree: () => tree, unmount: () => host.unmount(),
-    measureCalls: () => measureCalls,
+    measureCalls: () => measureCalls, pending, subs: () => subs,
   };
 }
 const live = tree => nodes(tree).filter(n => n.type === 'RustLyricsView');
@@ -95,16 +105,50 @@ const byStyle = tree => Object.fromEntries(live(tree).map(v => [v.props.demoStyl
   assert.equal(live(m.rerender(false)).length, 0, 'inactive step unmounts');
   assert.equal(live(mount({ active: false }).tree()).length, 0);
 }
-{ // unmount removes the viewport subscription
+{ // unmount removes the viewport subscription (instrumented before mount)
   const m = mount();
-  let subs = 0;
-  const original = m.viewport.subscribe;
-  assert.equal(typeof original, 'function');
-  m.viewport.subscribe = listener => { subs++; const off = original(listener); return () => { subs--; off(); }; };
-  m.rerender(true);
-  m.viewport.setHeight(10);
+  assert.equal(m.subs(), 1, 'subscribed once on mount');
   m.unmount();
-  assert.equal(subs <= 0, true, 'no leaked viewport subscription after unmount');
+  assert.equal(m.subs(), 0, 'unsubscribed on unmount');
+}
+{ // out-of-order deferred callbacks: newer geometry must win
+  const m = mount({ defer: true });
+  m.viewport.setHeight(600);
+  m.pending.length = 0;
+  m.geo.spicy = { top: 0, height: 200 }; m.viewport.invalidate(); m.update();
+  const older = m.pending.splice(0);
+  m.geo.spicy = { top: 900, height: 200 }; m.viewport.invalidate(); m.update();
+  const newer = m.pending.splice(0);
+  newer.forEach(p => p.run()); m.update(); m.update();
+  older.forEach(p => p.run()); m.update(); m.update();
+  assert.equal(live(m.tree()).filter(v => v.props.demoStyle === 'spicy' && v.props.active).length, 0, 'stale older measurement must not reactivate offscreen card');
+}
+{ // invalidation pauses (not unmounts), same latest layout reactivates, old callbacks after it are ignored
+  const m = mount({ defer: true });
+  m.viewport.setHeight(600); m.update();
+  m.pending.splice(0).forEach(p => p.run()); m.update(); m.update();
+  const before = byStyle(m.tree());
+  assert.equal(before.spicy.active && before.amll.active, true);
+  m.viewport.invalidate(); m.update();
+  const paused = byStyle(m.tree());
+  assert.equal(live(m.tree()).length, 2, 'invalidation keeps renderer instances');
+  assert.equal(paused.spicy.active || paused.amll.active, false, 'invalidation fails closed while remeasuring');
+  assert.equal(paused.spicy.demoPlayback, before.spicy.demoPlayback, 'shared anchor preserved');
+  m.pending.splice(0).forEach(p => p.run()); m.update(); m.update();
+  assert.equal(byStyle(m.tree()).spicy.active, true, 'latest valid layout reactivates');
+}
+{ // callbacks arriving after unmount are ignored
+  const m = mount({ defer: true });
+  m.viewport.setHeight(600); m.update();
+  m.unmount();
+  m.pending.splice(0).forEach(p => p.run());
+  assert.equal(m.subs(), 0);
+}
+{ // non-finite geometry fails closed
+  const m = mount({ defer: true, geometry: { spicy: { top: NaN, height: 200 } } });
+  m.viewport.setHeight(600); m.update();
+  m.pending.splice(0).forEach(p => p.run()); m.update(); m.update();
+  assert.equal(!!byStyle(m.tree()).spicy, false, 'NaN geometry never mounts');
 }
 { // pure intersection math
   const { previewPanelVisible: v } = mount();

@@ -97,39 +97,59 @@ export function RendererPreview({ active, sideBySide = false, viewport }: { acti
       return previous.spicy === next.spicy && previous.amll === next.amll ? previous : next;
     });
   }, [running, visible]);
+  // Layout epoch and per-card request ids reject out-of-order or obsolete measureLayout callbacks.
+  const epoch = useRef(0);
+  const requestIds = useRef<Record<Panel, number>>({ spicy: 0, amll: 0 });
   const measure = useCallback((style: Panel) => {
     const node = panelRefs.current[style];
     const content = viewport?.getContent();
+    const request = ++requestIds.current[style];
+    const generation = epoch.current;
     if (!viewport || !node || !content) {
       geometry.current[style] = null;
       recompute();
       return;
     }
+    const current = () => mounted.current && generation === epoch.current && request === requestIds.current[style] && panelRefs.current[style] === node;
     node.measureLayout(
       content as never,
       (_x, y, _width, height) => {
-        if (!mounted.current) return;
-        geometry.current[style] = { top: y, height };
+        if (!current()) return;
+        geometry.current[style] = Number.isFinite(y) && Number.isFinite(height) ? { top: y, height } : null;
         recompute();
       },
       () => {
-        if (!mounted.current) return;
+        if (!current()) return;
         geometry.current[style] = null;
         recompute();
       },
     );
   }, [viewport, recompute]);
+  // Any layout change fails closed (pauses, never unmounts) until fresh geometry arrives.
+  const relayout = useCallback(() => {
+    epoch.current += 1;
+    geometry.current = { spicy: null, amll: null };
+    recompute();
+    measure("spicy");
+    measure("amll");
+  }, [measure, recompute]);
   useEffect(() => {
     mounted.current = true;
     if (!viewport) return () => { mounted.current = false; };
     const unsubscribe = viewport.subscribe((kind) => {
       if (kind === "scroll") recompute();
-      else { measure("spicy"); measure("amll"); }
+      else relayout();
     });
-    measure("spicy");
-    measure("amll");
-    return () => { mounted.current = false; unsubscribe(); };
-  }, [viewport, measure, recompute]);
+    relayout();
+    return () => {
+      mounted.current = false;
+      epoch.current += 1;
+      unsubscribe();
+    };
+  }, [viewport, relayout, recompute]);
+  useEffect(() => {
+    if (viewport) relayout();
+  }, [width, height, sideBySide, viewport, relayout]);
   useEffect(() => {
     const trace = diagnostics?.getDeviceDiagnostics()?.beginPreview();
     traceRef.current = trace;
