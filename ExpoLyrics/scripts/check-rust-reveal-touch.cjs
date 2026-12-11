@@ -21,11 +21,12 @@ function fixture({ reveal = true, following = true } = {}) {
 const { createLoader } = require('./test-support/behavior/module.cjs');
 const { createComponentHost, jsxRuntime, nodes } = require('./test-support/behavior/component.cjs');
 
-function mountView(os) {
+function mountView(os, abiVersion = 12) {
+  let nativeViewLoads = 0;
   const { react, render } = createComponentHost();
   const line = { lineStartTime: 1000, lineEndTime: 1500, syllables: [{ text: 'Test', startTime: 1000, endTime: 1500 }] };
   const calls = { hit: [], reveal: 0, press: [], follow: [], fling: [], reserve: [] };
-  const { RustLyricsView } = createLoader({
+  const loaded = createLoader({
     react, 'react/jsx-runtime': jsxRuntime,
     'react-native': {
       Platform: { OS: os }, View: 'View', Text: 'Text', StyleSheet: { create: styles => styles },
@@ -33,13 +34,18 @@ function mountView(os) {
       PanResponder: { create: panHandlers => ({ panHandlers }) },
     },
     'expo-modules-core': {
-      requireOptionalNativeModule: () => ({ abiVersion: () => 11 }),
-      requireNativeViewManager: () => 'RustSurface',
+      requireOptionalNativeModule: () => ({ abiVersion: () => abiVersion }),
+      requireNativeViewManager: name => {
+        nativeViewLoads++;
+        assert.equal(name, 'KineSyncRustLyrics');
+        return 'RustSurface';
+      },
     },
     '@/store/playback-store': {},
     './static-lyrics-view': {},
     './rust-fps-overlay': {},
-  })('components/lyrics/rust/rust-lyrics-view.tsx').exports;
+  }, { __DEV__: abiVersion === 11 })('components/lyrics/rust/rust-lyrics-view.tsx').exports;
+  const { RustLyricsView } = loaded;
   const props = {
     active: true, demoInteractive: true, demoLyrics: [line], tapToSeekEnabled: true,
     shouldRevealTap: pageY => pageY >= 600,
@@ -47,7 +53,21 @@ function mountView(os) {
     onLinePress: value => calls.press.push(value),
   };
   const draw = () => nodes(render(RustLyricsView, props));
-  const surface = draw().find(node => node.type === 'RustSurface');
+  const rendered = draw();
+  if (abiVersion === 11) {
+    assert.equal(loaded.rustLyricsAvailable, false, 'ABI11 must remain incompatible');
+    assert.equal(nativeViewLoads, 0, 'ABI11 must not request a native view manager');
+    assert.ok(!rendered.some(node => node.type === 'RustSurface'), 'ABI11 must not render a native surface');
+    assert.ok(!rendered.some(node => node.props.onPanResponderGrant), 'ABI11 must not attach responder handlers');
+    const message = rendered.filter(node => node.type === 'Text')
+      .flatMap(node => [node.props.children].flat(Infinity)).filter(value => typeof value === 'string').join('');
+    assert.ok(message.includes('Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.'),
+      'ABI11 must show the compatible-build error');
+    return;
+  }
+  assert.equal(loaded.rustLyricsAvailable, true, 'ABI12 must be available');
+  assert.equal(nativeViewLoads, 1, 'ABI12 must request the native view manager exactly once');
+  const surface = rendered.find(node => node.type === 'RustSurface');
   assert.ok(surface, 'Timed demo must render the native surface');
   surface.props.ref.current = {
     hitTest: async (...coords) => { calls.hit.push(coords); return 0; },
@@ -108,6 +128,7 @@ module.exports = (async () => {
     assert.deepEqual([h.calls.hit, h.calls.press, h.calls.long, h.calls.footer], [0, 0, 0, 0]);
   }
   for (const os of ['ios', 'android']) {
+    mountView(os, 11);
     const event = { nativeEvent: { locationY: 100, locationX: 20, pageY: 700 } };
     const { handlers, calls } = mountView(os);
     handlers.onPanResponderGrant(event);

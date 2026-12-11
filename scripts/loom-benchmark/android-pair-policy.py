@@ -15,6 +15,7 @@ SOURCES = {"baseline": "630b3f75146f6dad7f49cd98284f72f1d0cdc0e2",
 CHILD = "f6d58d65ecf148705421c6ee085bb660ebf041c7"
 APPROVED_PATHS = {
     GPU, "scripts/test/run-tests.test.cjs",
+    "ExpoLyrics/scripts/check-rust-reveal-touch.cjs",
     "scripts/test/ios-dev-ci.test.cjs",
     "scripts/build-rust-lyrics-android.sh",
     ".github/workflows/loom-benchmark.yml",
@@ -189,8 +190,38 @@ def provenance(harness, expected_harness, policy_bytes, patch, child_bytes):
     actual = git(harness, "rev-parse", "HEAD").decode().strip()
     if actual != expected_harness:
         raise ValueError("harness HEAD differs from external invocation H")
-    if parents(harness, actual) != ["3f8557cb90f83f07717eaf802143165164f4f211"]:
-        raise ValueError("harness must be the sole direct child of reviewed H2")
+    reviewed_h3 = "609ed578bab61aab20bdcdb7891dc9b47d7f6d62"
+    helper_path = "scripts/loom-benchmark/android-pair-policy.py"
+    reveal_path = "ExpoLyrics/scripts/check-rust-reveal-touch.cjs"
+    if parents(harness, actual) != [reviewed_h3]:
+        raise ValueError("harness must be the sole direct child of reviewed H3")
+    if parents(harness, reviewed_h3) != ["3f8557cb90f83f07717eaf802143165164f4f211"]:
+        raise ValueError("reviewed H3 ordered parents changed")
+    expected_helper = ("100644 blob 34b41d4b748bde7e4a793bcfbbcc648d9609c50f\t"
+                       + helper_path + "\n").encode("ascii")
+    if git(harness, "ls-tree", reviewed_h3, "--", helper_path) != expected_helper:
+        raise ValueError("reviewed H3 helper entry changed")
+    expected_reveal = ("100644 blob f887ec9e1ba47e310d6d55a180d4b6171ec76a9b\t"
+                       + reveal_path + "\n").encode("ascii")
+    if git(harness, "ls-tree", actual, "--", reveal_path) != expected_reveal:
+        raise ValueError("reviewed ABI12 reveal fixture entry changed")
+    raw_delta = git(harness, "diff-tree", "--no-commit-id", "--raw", "--no-abbrev",
+                    "--no-renames", "-r", reviewed_h3, actual).decode("ascii").splitlines()
+    entries = {}
+    for line in raw_delta:
+        fields, path = line.split("\t")
+        old_mode, new_mode, old_blob, new_blob, status = fields.split()
+        if (old_mode != ":100644" or new_mode != "100644" or status != "M"
+                or path in entries):
+            raise ValueError("invalid reviewed H4 delta entry")
+        entries[path] = (old_blob, new_blob)
+    if set(entries) != {reveal_path, helper_path}:
+        raise ValueError("H4 must change exactly the reviewed fixture and helper")
+    if entries[reveal_path] != ("51e119dad877ed67180ed3cd6b885ed37bf8b42c",
+                                "f887ec9e1ba47e310d6d55a180d4b6171ec76a9b"):
+        raise ValueError("reviewed reveal fixture delta changed")
+    if entries[helper_path][0] != "34b41d4b748bde7e4a793bcfbbcc648d9609c50f":
+        raise ValueError("reviewed helper base changed")
     reviewed_test = "scripts/test/ios-dev-ci.test.cjs"
     expected_entry = (
         "100644 blob b0765af6b6dc40354eeddf1d8f458bd8e37429d5\t"
