@@ -137,6 +137,32 @@ const byStyle = tree => Object.fromEntries(live(tree).map(v => [v.props.demoStyl
   m.pending.splice(0).forEach(p => p.run()); m.update(); m.update();
   assert.equal(byStyle(m.tree()).spicy.active, true, 'latest valid layout reactivates');
 }
+{ // card onLayout alone (no viewport event) pauses that card immediately, keeps the other, then latest callback reactivates
+  const m = mount({ defer: true });
+  m.viewport.setHeight(600); m.update();
+  m.pending.splice(0).forEach(p => p.run()); m.update(); m.update();
+  const before = byStyle(m.tree());
+  assert.equal(before.spicy.active && before.amll.active, true);
+  const cards = nodes(m.tree()).filter(n => n.key === 'spicy' && typeof n.props?.onLayout === 'function');
+  assert.equal(cards.length, 1, 'spicy card has onLayout');
+  cards[0].props.onLayout(); m.update();
+  const mid = byStyle(m.tree());
+  assert.equal(mid.spicy.active, false, 'laid-out card paused immediately while pending');
+  assert.equal(mid.amll.active, true, 'other valid card not paused');
+  assert.equal(live(m.tree()).length, 2, 'instances kept');
+  const stale = m.pending.splice(0);
+  cards[0].props.onLayout(); m.update();
+  m.geo.spicy = { top: 900, height: 200 };
+  const latest = m.pending.splice(0);
+  stale.forEach(p => p.run()); m.update();
+  assert.equal(byStyle(m.tree()).spicy.active, false, 'old callback cannot restore');
+  m.geo.spicy = { top: 0, height: 200 };
+  cards[0].props.onLayout(); m.update();
+  m.pending.splice(0).forEach(p => p.run()); m.update(); m.update();
+  const after = byStyle(m.tree());
+  assert.equal(after.spicy.active, true);
+  assert.equal(after.spicy.demoPlayback, before.spicy.demoPlayback, 'anchor same');
+}
 { // callbacks arriving after unmount are ignored
   const m = mount({ defer: true });
   m.viewport.setHeight(600); m.update();

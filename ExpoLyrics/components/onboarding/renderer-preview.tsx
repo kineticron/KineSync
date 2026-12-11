@@ -105,11 +105,10 @@ export function RendererPreview({ active, sideBySide = false, viewport }: { acti
     const content = viewport?.getContent();
     const request = ++requestIds.current[style];
     const generation = epoch.current;
-    if (!viewport || !node || !content) {
-      geometry.current[style] = null;
-      recompute();
-      return;
-    }
+    // Drop this card's stale geometry and publish paused before the fresh measurement; the other card is untouched.
+    geometry.current[style] = null;
+    recompute();
+    if (!viewport || !node || !content) return;
     const current = () => mounted.current && generation === epoch.current && request === requestIds.current[style] && panelRefs.current[style] === node;
     node.measureLayout(
       content as never,
