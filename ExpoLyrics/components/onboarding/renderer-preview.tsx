@@ -129,14 +129,14 @@ export function RendererPreview({ active, sideBySide = false }: { active: boolea
                 color={selected === style ? Design.accent : Design.muted}
               />
             </MotionPressable>
-            <View style={styles.lyrics} onLayout={diagnostics && selected === style
+            <View collapsable={false} style={styles.lyrics} onLayout={diagnostics && selected === style
               ? event => {
                 const layout = event?.nativeEvent?.layout;
                 traceRef.current?.record(diagnostics.layoutPhase(layout?.width, layout?.height));
               }
               : undefined}>
-              {running && previewProps && selected === style ? (
-                <RustLyricsView {...previewProps} demoStyle={style} diagnosticPreview={traceRef.current} />
+              {running && previewProps ? (
+                <RustLyricsView {...previewProps} demoStyle={style} diagnosticPreview={selected === style ? traceRef.current : undefined} />
               ) : (
                 <View style={styles.sample}>
                   {DEMO_LYRICS.slice(0, 2).map((line) => (
@@ -179,7 +179,7 @@ const styles = StyleSheet.create({
   title: { color: Design.text, fontSize: 17, fontWeight: "700" },
   labelCopy: { flex: 1, minWidth: 0, paddingRight: 8 },
   hint: { color: Design.muted, fontSize: 11, marginTop: 3 },
-  lyrics: { flex: 1 },
+  lyrics: { flex: 1, minHeight: 0, overflow: "hidden" },
   sample: { flex: 1, justifyContent: "center", paddingHorizontal: 16, gap: 4 },
   sampleLine: { color: Design.muted, fontSize: 17, fontWeight: "700" },
 });
