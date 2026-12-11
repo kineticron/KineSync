@@ -320,7 +320,7 @@ for (const lane of ['preview', 'player', 'live']) for (const orientation of (lan
       useColorScheme: () => 'dark',
     },
     'expo-modules-core': {
-      requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 100 }),
+      requireOptionalNativeModule: () => ({ abiVersion: () => 12, monotonicMs: () => 100 }),
       requireNativeViewManager: () => 'NativeRust',
     },
     '@/store/playback-store': { usePlaybackStore: { getState: () => state, subscribe: () => () => {} } },
@@ -335,10 +335,12 @@ for (const lane of ['preview', 'player', 'live']) for (const orientation of (lan
   state.lyrics = DEMO_LYRICS;
   const render = demoStyle => {
     state.lyricsStyle = demoStyle;
-    return nodes(host.render(RustLyricsView, {
+    const nativeView = nodes(host.render(RustLyricsView, {
     active: true, tapToSeekEnabled: false, demoLyrics: lane === 'live' ? undefined : DEMO_LYRICS, demoPlayback: playback, demoStyle,
     ...(lane !== 'preview' ? { diagnosticPlayer: trace, diagnosticOrientation: orientation } : { diagnosticPreview: trace }),
-  })).find(n => n.type === 'NativeRust').props;
+  })).find(n => n.type === 'NativeRust');
+    assert(nativeView, 'Compatible ABI12 must mount NativeRust');
+    return nativeView.props;
   };
   const old = render('spicy');
   if (!enabled) {
@@ -372,6 +374,39 @@ for (const lane of ['preview', 'player', 'live']) for (const orientation of (lan
   assert(Number.isInteger(snapshot().at(-1).parent));
   assert(snapshot().some(event => event.phase === 'packet-present' && event.counts.every(count => count === 5)));
   assert.equal(recorder.snapshot().includes(secret), false);
+  host.unmount();
+});
+
+for (const platform of ['ios', 'android']) test('ABI11 diagnostics fixture remains unavailable on ' + platform, () => {
+  const host = createComponentHost({ effects: true });
+  let managerRequests = 0;
+  const motion = { addEventListener: () => ({ remove() {} }), isReduceMotionEnabled: async () => false };
+  const state = { currentTrack: null, lyrics: [], lyricsStyle: 'spicy', lyricsSource: 'local-vault', positionMs: 0, positionUpdatedAt: performance.now(), isPlaying: false };
+  const load = createLoader({
+    react: host.react, 'react/jsx-runtime': jsxRuntime,
+    'react-native': {
+      ...native, Platform: { OS: platform }, AppState: motion, AccessibilityInfo: motion,
+      PanResponder: { create: handlers => ({ panHandlers: handlers }) },
+      useWindowDimensions: () => ({ width: 390, height: 844 }),
+      useColorScheme: () => 'dark',
+    },
+    'expo-modules-core': {
+      requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 100 }),
+      requireNativeViewManager: () => { managerRequests++; return 'NativeRust'; },
+    },
+    '@/store/playback-store': { usePlaybackStore: { getState: () => state, subscribe: () => () => {} } },
+  }, { Intl, __DEV__: true, process: { env: {} }, globalThis: {} });
+  const { RustLyricsView, rustLyricsAvailable } = load('components/lyrics/rust/rust-lyrics-view.tsx').exports;
+  const { DEMO_LYRICS } = load('lib/onboarding-demo-lyrics.ts').exports;
+  const tree = nodes(host.render(RustLyricsView, {
+    active: true, tapToSeekEnabled: false, demoLyrics: DEMO_LYRICS,
+    demoPlayback: { anchorPositionMs: 0, anchorMonotonicMs: performance.now(), isPlaying: false }, demoStyle: 'spicy',
+  }));
+  assert.equal(rustLyricsAvailable, false);
+  assert.equal(managerRequests, 0, 'ABI11 must be rejected before requesting a native manager');
+  assert(!tree.some(node => node.type === 'NativeRust'));
+  assert(tree.some(node => node.type === 'Text' && [node.props.children].flat(Infinity).join('').includes(
+    'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.')));
   host.unmount();
 });
 
