@@ -3124,7 +3124,7 @@
  }
 --- /dev/null
 +++ b/packages/react-native-loom/src/React/Fabric/Mounting/ComponentViews/LegacyViewManagerInterop/RCTLegacyViewManagerInteropComponentView.mm
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,411 @@
 +/*
 + * Copyright (c) Meta Platforms, Inc. and affiliates.
 + *
@@ -3294,6 +3294,17 @@
 +  [RCTLoomMountTrace event:kind parent:self child:child index:index paper:_adapter.paperView
 +                  adapter:_adapter != nil mounts:_viewsToBeMounted.count removes:_viewsToBeUnmounted.count mask:mask];
 +}
++// Record coordinator identity before any lazy paperView access.
++// Event 21: index+1 is 1 for the allowlisted masked manager, otherwise 0.
++// Its mask column is coordinator-present (0/1), not an update mask.
++- (void)loom_traceCoordinator:(RCTLegacyViewManagerInteropCoordinator *)coordinator
++{
++  NSString *name = coordinator.componentViewName;
++  BOOL masked = [name isEqualToString:@"RNCMaskedView"] || [name isEqualToString:@"MaskedView"];
++  [RCTLoomMountTrace event:21 parent:self child:nil index:masked ? 0 : -1 paper:nil
++                  adapter:_adapter != nil mounts:_viewsToBeMounted.count removes:_viewsToBeUnmounted.count
++                     mask:coordinator != nil];
++}
 +#endif
 +
 +#pragma mark - RCTComponentViewProtocol
@@ -3393,6 +3404,16 @@
 +- (void)finalizeUpdates:(RNComponentViewUpdateMask)updateMask
 +{
 +  [super finalizeUpdates:updateMask];
++  RCTLegacyViewManagerInteropCoordinator *coordinator = [self _coordinator];
++#if LOOM_RENDERER
++  [self loom_traceCoordinator:coordinator];
++#endif
++  // Loom can finalize Props before compatibility State arrives. Never retain a nil
++  // coordinator in the adapter. _props and both child queues stay pending until
++  // the existing State callback schedules another finalize. Super still runs.
++  if (!_adapter && !coordinator) {
++    return;
++  }
 +#if LOOM_RENDERER
 +  [self loom_trace:14 child:nil index:-1 mask:updateMask];
 +#endif
@@ -3409,7 +3430,7 @@
 +  };
 +
 +  if (!_adapter) {
-+    _adapter = [[RCTLegacyViewManagerInteropCoordinatorAdapter alloc] initWithCoordinator:[self _coordinator]
++    _adapter = [[RCTLegacyViewManagerInteropCoordinatorAdapter alloc] initWithCoordinator:coordinator
 +                                                                                 reactTag:self.tag];
 +    _adapter.eventInterceptor = ^(std::string eventName, folly::dynamic &&event) {
 +      if (weakSelf) {
@@ -3422,7 +3443,9 @@
 +    // In the case where some events are fired in relationship of a change in the frame
 +    // or layout of the view, they will fire as soon as the contentView is set and if the
 +    // event block is nil, the app will crash.
-+    updatePropsIfNeeded(updateMask);
++    // Initial props may have arrived in an earlier, deferred Props finalize.
++    // Apply the latest retained _props even when this finalize is State-only.
++    updatePropsIfNeeded(updateMask | RNComponentViewUpdateMaskProps);
 +    propsUpdated = YES;
 +
 +    self.contentView = _adapter.paperView;
@@ -3537,7 +3560,7 @@
  #include <chrono>
  #import <UIKit/UIKit.h>
  
-@@ -725,6 +727,138 @@
+@@ -725,6 +727,140 @@
  - (void)loom_dropEventEmitter;
  @end
  
@@ -3592,7 +3615,9 @@
 +// Events: 1 create incarnation, 2 defer, 3 drop, 4 finalize begin, 5 finalize end,
 +// 6 structural insert, 7 structural remove, 8 interop insert request, 9 remove request,
 +// 10 queued mount drained, 11 queued removal drained, 12 didUpdate before, 13 after,
-+// 14 interop finalize begin, 15 end, 16 recycle, 17 queued insert, 18 queued remove.
++// 14 interop finalize begin, 15 end, 16 recycle, 17 queued insert, 18 queued remove,
++// 19 immediate removal, 20 immediate insertion, 21 coordinator before lazy paper:
++// index+1 is allowlisted masked manager (0/1), mask is coordinator-present (0/1).
 ++ (void)event:(NSInteger)kind parent:(UIView *)parent child:(UIView *)child index:(NSInteger)index
 +        paper:(UIView *)paper adapter:(BOOL)adapter mounts:(NSUInteger)mounts removes:(NSUInteger)removes
 +         mask:(NSUInteger)mask
@@ -3676,7 +3701,7 @@
  @implementation RCTViewComponentView (LoomDroppedView)
  - (void)loom_dropEventEmitter
  {
-@@ -1523,6 +1657,7 @@
+@@ -1523,6 +1659,7 @@
  
  - (void)directDeferFinalize:(UIView<RCTComponentViewProtocol> *)view mask:(RNComponentViewUpdateMask)mask
  {
@@ -3684,7 +3709,7 @@
    if (!_directFinalizeViews) {
      _directFinalizeViews = [NSMutableArray new];
    }
-@@ -1545,6 +1680,11 @@
+@@ -1545,6 +1682,11 @@
  // A view that is recycled before the commit finalizes it is not finalized.
  - (void)directDropFinalize:(UIView<RCTComponentViewProtocol> *)view
  {
@@ -3696,7 +3721,7 @@
    if (_directFinalizeMasks.erase((__bridge const void *)view) != 0) {
      [_directFinalizeViews removeObjectIdenticalTo:view];
    }
-@@ -1608,11 +1748,32 @@
+@@ -1608,11 +1750,32 @@
    auto masks = std::move(_directFinalizeMasks);
    _directFinalizeViews = [NSMutableArray new];
    _directFinalizeMasks.clear();
@@ -3732,7 +3757,7 @@
    }
  }
  
-@@ -1794,6 +1955,7 @@
+@@ -1794,6 +1957,7 @@
              Props::Shared props = operation.parsedProps != nullptr
                  ? operation.parsedProps
                  : LoomCloneTypedProps(componentDescriptor, context, nullptr, operation.props);
@@ -3740,7 +3765,7 @@
              [viewDescriptor.view updateProps:props oldProps:nullptr];
              EventEmitter::Shared eventEmitter;
              auto instanceHandle = _directInstanceHandles.find(operation.tag);
-@@ -1890,12 +2052,20 @@
+@@ -1890,12 +2054,20 @@
              auto *child = [registry findComponentViewWithTag:operation.tag];
              if (parent && child) {
                [parent unmountChildComponentView:child index:static_cast<NSInteger>(operation.index)];
@@ -3761,7 +3786,7 @@
              } else {
                if (!loom_diagnostics::reportViewProblem(
                        parent ? operation.tag : operation.parentTag,
-@@ -2030,6 +2200,7 @@
+@@ -2030,6 +2202,7 @@
          batch.operations.at(operationIndex));
    };
  

@@ -118,3 +118,35 @@ test('production deferred scheduling deduplicates zero masks and merges real upd
     execFileSync(path.join(dir, 'check'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('interop source contract waits for coordinator without consuming pending props or children', () => {
+  // Packaging/source guard only. Does not execute Objective-C or prove UIKit behavior.
+  const file = 'src/React/Fabric/Mounting/ComponentViews/LegacyViewManagerInterop/RCTLegacyViewManagerInteropComponentView.mm';
+  const legacy = source(file);
+  const finalize = legacy.split('- (void)finalizeUpdates:')[1].split('- (void)_setPropsWithUpdateMask:')[0];
+  const superCall = finalize.indexOf('[super finalizeUpdates:updateMask]');
+  const probe = finalize.indexOf('[self loom_traceCoordinator:coordinator]');
+  const gate = finalize.indexOf('if (!_adapter && !coordinator) {\n    return;\n  }');
+  const adapter = finalize.indexOf('initWithCoordinator:coordinator');
+  const props = finalize.indexOf('updatePropsIfNeeded(updateMask | RNComponentViewUpdateMaskProps)');
+  const content = finalize.indexOf('self.contentView = _adapter.paperView');
+  const mount = finalize.indexOf('for (NSDictionary *mountInstruction in _viewsToBeMounted)');
+  const remove = finalize.indexOf('for (UIView *view in _viewsToBeUnmounted)');
+  assert(superCall >= 0 && probe > superCall && gate > probe);
+  assert(adapter > gate && props > adapter && content > props && mount > content && remove > mount);
+  assert(!finalize.slice(0, gate).includes('_adapter.paperView'));
+  assert(!finalize.slice(0, gate).includes('removeAllObjects'));
+  assert(!finalize.includes('initWithCoordinator:[self _coordinator]'));
+  const trace = legacy.split('- (void)loom_traceCoordinator:')[1].split('#endif')[0];
+  assert.match(trace, /event:21 parent:self child:nil index:masked \? 0 : -1 paper:nil/);
+  assert.match(trace, /mask:coordinator != nil/);
+  assert(!trace.includes('_adapter.paperView'));
+  const beforeArchive = execFileSync('git', ['show', '2851b7a035df997c77612e4493d22bf157c4c31e:vendor/' + name + '.tgz'],
+    { cwd: root, maxBuffer: 8 * 1024 * 1024 });
+  const before = execFileSync('tar', ['xzOf', '-', 'package/' + file], { input: beforeArchive, encoding: 'utf8' });
+  // Preserve actual child-operation ordering, recycle reset, state delivery and prop storage.
+  for (const method of ['prepareForRecycle', 'mountChildComponentView:', 'unmountChildComponentView:', 'updateState:', '_setPropsWithUpdateMask:']) {
+    const body = text => text.split('- (void)' + method)[1].split('\n}')[0];
+    assert.equal(body(legacy), body(before), method);
+  }
+});

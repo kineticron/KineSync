@@ -1052,7 +1052,7 @@ test('actual export preserves bounded native mount order and rejects malformed h
     value => { value[46] = 129; },
     value => { value[47] = 5; },
     value => { value[49] = 4; },
-    value => { value[56 + 2] = 21; },
+    value => { value[56 + 2] = 22; },
     value => { value[56 + 5] = 7; },
     value => { value[56 + 9] = 2; },
     value => { value[56 + 12] = 16; },
@@ -1074,4 +1074,36 @@ test('actual export preserves bounded native mount order and rejects malformed h
   assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
   assert.equal(JSON.parse(captures.at(-1)).native.state, 'observed');
   assert.equal(JSON.parse(captures.at(-1)).native.mountTrace, undefined);
+});
+
+test('coordinator trace preserves only allowlisted manager and presence bits', async () => {
+  const { diagnostics } = loadDiagnostics();
+  diagnostics.initializeDeviceDiagnostics();
+  const recorder = diagnostics.getDeviceDiagnostics();
+  recorder.beginPlayer();
+  const base = Array(42).fill(0);
+  base[18] = 7; base[33] = 2;
+  const row = Array(20).fill(0);
+  row[0] = 1; row[2] = 21; row[4] = 146; row[5] = 3;
+  const captures = [];
+  let response;
+  const boundary = {
+    available: async () => true, write: bytes => captures.push(bytes), share: async () => {}, cleanup: () => {},
+    probe: async () => response,
+  };
+  for (const present of [0, 1]) {
+    for (const masked of [0, 1]) {
+      row[8] = masked; row[12] = present;
+      response = [...base, 1, 0, 0, 1, 0, 0, ...row];
+      assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
+      assert.deepEqual(JSON.parse(captures.at(-1)).native.mountTrace.events[0], row);
+    }
+  }
+  for (const [column, value] of [[8, 2], [12, 2], [8, secret]]) {
+    row[8] = 1; row[12] = 1; row[column] = value;
+    response = [...base, 1, 0, 0, 1, 0, 0, ...row];
+    assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
+    assert.equal(JSON.parse(captures.at(-1)).native.state, 'invalid');
+    assert(!captures.at(-1).includes(secret));
+  }
 });

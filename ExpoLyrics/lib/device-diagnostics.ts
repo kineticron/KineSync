@@ -298,7 +298,9 @@ function decodeMountTrace(input: unknown[]) {
   const offset = 6 + rootCount * 2;
   for (let i = 0; i < eventCount; i++) {
     const row = data.slice(offset + i * 20, offset + (i + 1) * 20);
-    if (row[2] < 1 || row[2] > 20 || row[5] > 6 || row[9] > 1 || row[12] > 15) return null;
+    if (row[2] < 1 || row[2] > 21 || row[5] > 6 || row[9] > 1 || row[12] > 15) return null;
+    // Coordinator probe exports only an allowlisted manager code and a presence bit.
+    if (row[2] === 21 && (row[8] > 1 || row[12] > 1)) return null;
   }
   for (let i = 0; i < hierarchyCount; i++) {
     const row = data.slice(offset + eventCount * 20 + i * 10, offset + eventCount * 20 + (i + 1) * 10);

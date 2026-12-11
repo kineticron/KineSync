@@ -20,7 +20,7 @@ peer_flags=(--legacy-peer-deps=false --strict-peer-deps)
 if [[ "$variant" == loom ]]; then
   export KINESYNC_RENDERER=loom
   template=58.0.35
-  echo "3162b65739fb041acc32b9139f74c1f96d73355b11f5ff012d1b88f55529f8b8  ../vendor/react-native-loom-$loom_commit.tgz" | sha256sum --check
+  echo "e5534969a550cd63b299393852f5b150c860cf147dbb6b026e6ae890d0bd33dc  ../vendor/react-native-loom-$loom_commit.tgz" | sha256sum --check
 elif [[ "${BASELINE_PEER_POLICY:-strict}" == recorded-baseline ]]; then
   # The exact RC baseline has an incompatible prerelease peer range. Honor its
   # checked-in npm policy only for the explicitly configured baseline.
