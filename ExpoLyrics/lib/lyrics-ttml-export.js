@@ -569,7 +569,15 @@ function lyricsToTtml({
 </tt>`;
 }
 
+// iOS sharing stages a new filename using the UTI preferred extension.
+// Keep this identifier aligned with app.json instead of advertising generic XML.
+const TTML_SHARE_OPTIONS = Object.freeze({
+  mimeType: 'application/ttml+xml',
+  UTI: 'dev.kineticron.KineSync.ttml',
+});
+
 module.exports = {
+  TTML_SHARE_OPTIONS,
   buildDefaultTtmlFilename,
   detectLyricsTimingMode,
   escapeXml,

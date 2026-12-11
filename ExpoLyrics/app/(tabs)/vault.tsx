@@ -18,12 +18,12 @@ import { deleteMobileVaultEntry, readVaultCatalog, getMobileVaultEntry, renameMo
 import { fetchLrcRedExportLyricsForTrack } from '@/lib/mobile-lyrics-client';
 import { LyricsDialogAction, LyricsDialogTitle, LyricsGlassDialog, dialogStyles } from '@/components/lyrics/lyrics-glass-dialog';
 import { extractTtmlMetadata, parseTtmlToLyrics } from '@/lib/lyrics-ttml-import';
-import { buildDefaultTtmlFilename, lyricsToTtml } from '@/lib/lyrics-ttml-export';
+import { buildDefaultTtmlFilename, lyricsToTtml, TTML_SHARE_OPTIONS } from '@/lib/lyrics-ttml-export';
 import { assertLyricsExportAllowed, isSpicyLyricsResponse } from '@/lib/lyrics-policy';
 import { usePlaybackStore } from '@/store/playback-store';
 import type { LyricLine, LyricsMetadata } from '@/types/bridge';
 
-type ImportDraft = { lyrics: LyricLine[]; durationMs: number; album?: string; spotifyTrackId?: string; metadata?: LyricsMetadata; shared: boolean };
+type ImportDraft = { lyrics: LyricLine[]; durationMs: number; album?: string; spotifyTrackId?: string; metadata?: LyricsMetadata; shared: boolean; isCurrent: () => boolean };
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
 
 const vaultKey = (entry: MobileVaultSummary) => entry.vaultId;
@@ -43,9 +43,9 @@ export default function VaultScreen() {
   const [restrictedConfirm, setRestrictedConfirm] = useState(false);
   const [lrcRedMessage, setLrcRedMessage] = useState('');
   const [lrcRedBusy, setLrcRedBusy] = useState(false);
-  const handled = useRef('');
+  const handled = useRef<unknown>(null);
   const restrictedRequest = useRef(0);
-  const { resolvedSharedPayloads, clearSharedPayloads, error } = useVaultIncomingShare();
+  const { resolvedSharedPayloads, clearSharedPayloads, error, isCurrentShare } = useVaultIncomingShare();
   const canSaveCurrent = usePlaybackStore(s => Boolean(s.currentTrack && s.lyrics.length));
   const reload = useCallback(async () => {
     try { setEntries(await readVaultCatalog()); }
@@ -53,13 +53,14 @@ export default function VaultScreen() {
   }, []);
   useFocusEffect(useCallback(() => { void reload(); }, [reload]));
 
-  const prepareImport = useCallback(async (uri: string, name: string, shared: boolean) => {
+  const prepareImport = useCallback(async (uri: string, name: string, shared: boolean, isCurrent: () => boolean = () => true) => {
     setMessage('');
     if (name && !/\.ttml$/i.test(name)) throw new Error('Choose a .ttml lyrics file.');
     if (!/^(file|content):\/\//i.test(uri)) throw new Error('Share a local .ttml file.');
     const file = new File(uri);
     if (file.size > MAX_IMPORT_BYTES) throw new Error('This file is too large (maximum 2 MB).');
     const content = await file.text();
+    if (!isCurrent()) return;
     if (content.length > MAX_IMPORT_BYTES || !/<(?:\w+:)?tt[\s>]/i.test(content)) throw new Error('This is not a valid TTML document.');
     const parsed = parseTtmlToLyrics(content);
     if (!parsed.lyrics.length) throw new Error('This file contains no readable lyrics.');
@@ -67,27 +68,39 @@ export default function VaultScreen() {
     setEditing(null);
     if (metadata.title && metadata.artist) {
       await saveMobileVaultLyrics({ track: { id: `import-${Date.now()}`, title: metadata.title, artist: metadata.artist, album: metadata.album, spotifyTrackId: metadata.spotifyTrackId, durationMs: parsed.durationMs }, lyrics: parsed.lyrics, metadata: parsed.metadata, originalSource: 'ttml-import' });
+      if (!isCurrent()) return;
+      setBusy(false);
+      setDraft(null);
       setMessage(`Imported ${metadata.title} into your local vault.`);
       if (shared) clearSharedPayloads();
       await reload();
     } else {
       setTitle(metadata.title || name.replace(/\.ttml$/i, ''));
       setArtist(metadata.artist);
-      setDraft({ lyrics: parsed.lyrics, durationMs: parsed.durationMs, album: metadata.album, spotifyTrackId: metadata.spotifyTrackId, metadata: parsed.metadata, shared });
+      setDraft({ lyrics: parsed.lyrics, durationMs: parsed.durationMs, album: metadata.album, spotifyTrackId: metadata.spotifyTrackId, metadata: parsed.metadata, shared, isCurrent });
     }
   }, [clearSharedPayloads, reload]);
 
   useEffect(() => {
+    setDraft(previous => previous?.shared && !previous.isCurrent() ? null : previous);
     if (error) setMessage(error.message);
     const payload = resolvedSharedPayloads[0];
     if (!payload?.contentUri) { handled.current = ""; return; }
-    if (handled.current === payload.contentUri) return;
-    handled.current = payload.contentUri;
+    if (!isCurrentShare(payload) || handled.current === payload) return;
+    handled.current = payload;
+    setDraft(null);
     setBusy(true);
-    void prepareImport(payload.contentUri, payload.originalName || '', true)
-      .catch(e => setMessage(e instanceof Error ? e.message : String(e)))
-      .finally(() => setBusy(false));
-  }, [resolvedSharedPayloads, prepareImport, error]);
+    const isCurrent = () => isCurrentShare(payload);
+    void prepareImport(payload.contentUri, payload.originalName || '', true, isCurrent)
+      .catch(e => {
+        if (!isCurrent()) return;
+        setMessage(e instanceof Error ? e.message : String(e));
+        setBusy(false);
+        clearSharedPayloads();
+        handled.current = '';
+      })
+      .finally(() => { if (isCurrent() || !handled.current) setBusy(false); });
+  }, [resolvedSharedPayloads, prepareImport, error, isCurrentShare, clearSharedPayloads]);
 
   const run = useCallback(async (operation: () => Promise<void>) => {
     if (busy) return;
@@ -97,7 +110,7 @@ export default function VaultScreen() {
     finally { setBusy(false); }
   }, [busy, reload]);
   const closeEditor = () => {
-    if (draft?.shared) clearSharedPayloads();
+    if (draft?.shared && draft.isCurrent()) clearSharedPayloads();
     setDraft(null); setEditing(null);
   };
 
@@ -129,7 +142,7 @@ export default function VaultScreen() {
             const file = new File(Paths.cache, buildDefaultTtmlFilename(full.track));
             file.create({ overwrite: true });
             file.write(lyricsToTtml({ lyrics: full.lyrics, ...full.track, source: full.originalSource, metadata: full.metadata }));
-            await shareAsync(file.uri, { mimeType: 'application/ttml+xml', UTI: 'public.xml' });
+            await shareAsync(file.uri, TTML_SHARE_OPTIONS);
           })}><Ionicons name="share-outline" size={17} color={Design.text} /><Text style={styles.actionText}>Export</Text></Button>
           <Button accessibilityLabel={`Delete ${entry.track.title}`} disabled={busy} style={[styles.songAction, busy && styles.disabled]} onPress={() => Alert.alert('Delete saved lyrics?', `${entry.track.title} will be removed from this device.`, [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: () => void run(async () => { await deleteMobileVaultEntry(entry.vaultId); }) }])}><Ionicons name="trash-outline" size={17} color="#FF93A4" /><Text style={_stableStyle3}>Delete</Text></Button>
         </View>
@@ -168,7 +181,7 @@ export default function VaultScreen() {
       file.create({ overwrite: true });
       file.write(lyricsToTtml({ lyrics: independent.lyrics, ...bound.full.track, source: independent.source, metadata: independent.metadata }));
       if (requestId !== restrictedRequest.current) return;
-      await shareAsync(file.uri, { mimeType: 'application/ttml+xml', UTI: 'public.xml' });
+      await shareAsync(file.uri, TTML_SHARE_OPTIONS);
       if (requestId === restrictedRequest.current) closeRestrictedExport();
     } catch (error) {
       if (requestId === restrictedRequest.current) setLrcRedMessage(error instanceof Error ? error.message : String(error));
@@ -238,9 +251,11 @@ export default function VaultScreen() {
         </View>
         <View style={styles.actions}>
           <Button disabled={busy} style={[styles.primaryButton, styles.editorButton, busy && styles.disabled]} onPress={() => void run(async () => {
+            if (draft && !draft.isCurrent()) { closeEditor(); return; }
             if (!title.trim() || !artist.trim()) throw new Error('Enter a song name and artist.');
             if (editing) await renameMobileVaultEntry(editing, title, artist);
             else if (draft) await saveMobileVaultLyrics({ track: { id: `import-${Date.now()}`, title: title.trim(), artist: artist.trim(), album: draft.album, spotifyTrackId: draft.spotifyTrackId, durationMs: draft.durationMs }, lyrics: draft.lyrics, metadata: draft.metadata, originalSource: 'ttml-import' });
+            if (draft && !draft.isCurrent()) return;
             closeEditor(); setMessage('Saved to local vault.');
           })}><Ionicons name="checkmark" size={19} color={Design.accentInk} /><Text style={styles.primaryButtonText}>Save</Text></Button>
           <Button disabled={busy} style={[styles.secondaryButton, styles.editorButton, busy && styles.disabled]} onPress={closeEditor}><Text style={styles.buttonText}>Cancel</Text></Button>

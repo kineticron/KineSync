@@ -21,7 +21,33 @@
         },
         "UIBackgroundModes": [
           "audio"
-        ]
+        ],
+        "UTImportedTypeDeclarations": [
+          {
+            "UTTypeIdentifier": "dev.kineticron.KineSync.ttml",
+            "UTTypeDescription": "TTML Lyrics",
+            "UTTypeConformsTo": [
+              "public.xml"
+            ],
+            "UTTypeTagSpecification": {
+              "public.filename-extension": [
+                "ttml"
+              ],
+              "public.mime-type": "application/ttml+xml"
+            }
+          }
+        ],
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "TTML Lyrics",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "dev.kineticron.KineSync.ttml"
+            ]
+          }
+        ],
+        "LSSupportsOpeningDocumentsInPlace": false
       }
     },
     "android": {
