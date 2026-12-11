@@ -64,6 +64,17 @@ jobs:
           test "$(git -C "sources/$VARIANT" rev-parse HEAD)" = "$source_sha"
           mkdir -p "apks/$VARIANT"
           df -h > "apks/$VARIANT/disk-before.txt"
+          python3 -u harness/scripts/loom-benchmark/resources.py "apks/$VARIANT/resources.log" "$GITHUB_WORKSPACE" --once
+          python3 -u harness/scripts/loom-benchmark/resources.py "apks/$VARIANT/resources.log" "$GITHUB_WORKSPACE" &
+          resource_monitor_pid=$!
+          stop_resource_monitor() {
+            status=$?
+            trap - EXIT
+            kill "$resource_monitor_pid" 2>/dev/null || true
+            wait "$resource_monitor_pid" 2>/dev/null || true
+            exit "$status"
+          }
+          trap stop_resource_monitor EXIT
           bash harness/scripts/loom-benchmark/build.sh build "$VARIANT" "sources/$VARIANT" "apks/$VARIANT"
       - name: Upload APK and build evidence
         if: always()
