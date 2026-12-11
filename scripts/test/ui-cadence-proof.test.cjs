@@ -11,9 +11,9 @@ const metadata=[
 ' baseProtocols 0x100003000',' count 1',
 ' list[0] 0x100004000 (struct protocol_t *)',
 ' name 0x100005000 KineSyncUICadenceSnapshot',
-' classMethods 0x100006000 (struct method_list_t *)',
+' classMethods 0x100006000 (struct method_list_t *)',' count 1',
 ' name 0x100007000 uiCadenceSnapshot',' types 0x100008000 @16@0:8',
-' Meta Class',' baseMethods 0x100009000 (struct method_list_t *)',
+' Meta Class',' baseMethods 0x100009000 (struct method_list_t *)',' count 1',
 ' name 0x100007000 uiCadenceSnapshot',' types 0x100008000 @16@0:8',
 ' imp 0x10000a000 +[KineSyncUICadenceCollector uiCadenceSnapshot]',
 'Contents of (__DATA,__objc_classrefs) section',
@@ -129,5 +129,83 @@ test('metadata never borrows adoption or ABI evidence across records',()=>{
   metadata.replace('classMethods 0x100006000','list[1] 0x100001000 (struct protocol_t *)\n classMethods 0x100006000'),
   metadata.replace('types 0x100008000 @16@0:8','types 0x100008000 v16@0:8'),
   metadata.replace(' name 0x100005000 KineSyncUICadenceSnapshot',' name 0x100005000 Wrong\nContents of (__OTHER,__section)\n name 0x100005000 KineSyncUICadenceSnapshot'),
+ ])assert.throws(()=>validateMetadata(bad));
+});
+
+function bindingFixture(id=1){
+ return ['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'].map((s,i)=>[
+  '-[Owner method'+i+']:',
+  '0000000000000000 ldr x0, [x8] ; Objc class ref: KineSyncUICadenceCollector',
+  '0000000000000004 ldr x1, [x8] ; Objc selector ref: '+s,
+  '0000000000000008 mov w2, #'+id,
+  '000000000000000c bl _objc_msgSend',
+  '0000000000000010 ret',
+ ].join('\n')).join('\n');
+}
+test('P1-A report reproduction rejects shifted owner in registration and every lifecycle binding',()=>{
+ const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
+ assert.throws(()=>validateOwner(owner().replace('mov w8, #1','movz w8, #1, lsl #16'),1));
+ assert.throws(()=>validateBindings(bindingFixture().replaceAll('mov w2, #1','movz w2, #1, lsl #16'),1));
+});
+test('P1-B report reproduction never counts any lifecycle suffix after immediate ret',()=>{
+ const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
+ const bad=bindingFixture().replaceAll('0000000000000000 ldr','0000000000000000 ret\n0000000000000000 ldr');
+ assert.throws(()=>validateBindings(bad,1));
+});
+test('P1-C report reproduction cannot borrow class ABI from following instance method list',()=>{
+ const bad=metadata.replace('classMethods 0x100006000 (struct method_list_t *)',
+  'classMethods 0x100006000 (struct method_list_t *)\n name 0x100007000 wrongMethod\n types 0x100008000 v16@0:8\n instanceMethods 0x100006010 (struct method_list_t *)');
+ assert.throws(()=>validateMetadata(bad));
+});
+
+function renumber(text){
+ let address=0;
+ return text.split('\n').map(l=>{
+  if(/^[-+]\[/.test(l)){address=0;return l;}
+  if(/^[0-9a-fA-F]{16}\s/.test(l)){
+   const result=address.toString(16).padStart(16,'0')+l.slice(16);address+=4;return result;
+  }return l;
+ }).join('\n');
+}
+test('strict MOV operands and widths resolve legitimate shifts and reject every unsupported modifier',()=>{
+ const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
+ assert.equal(validateOwner(owner().replace('mov w8, #1','movz w8, #1, lsl #0'),1).owner,1);
+ assert.equal(validateOwner(owner().replace('mov w4, #0','movz w4, #0, lsl #16'),1).ndebug,false);
+ assert.equal(Object.keys(validateBindings(bindingFixture().replaceAll('mov w2, #1','movz w2, #1, lsl #0'),1)).length,4);
+ const truncate=renumber(owner().replace('mov w8, #1','mov x8, #0x100000001\n0000000000000000 mov w8, w8'));
+ assert.equal(validateOwner(truncate,1).owner,1);
+ assert.throws(()=>validateOwner(owner().replace('mov w8, #1','mov x8, #0x100000001'),1));
+ for(const instruction of [
+  'movz w8, #1, lsl #16','movz x8, #1, lsl #32','movz w8, #1, lsl #32',
+  'movz w8, #65536','mov w8, #1, lsl #16','mov w8, w9, uxtw',
+  'mov w8, x9','mov w8, #0x100000001','movz w8, #1, lsl #0, junk',
+  'orr w8, wzr, #1, lsl #16',
+ ])assert.throws(()=>validateOwner(owner().replace('mov w8, #1',instruction),1),instruction);
+ for(const instruction of ['movz w2, #1, lsl #16','movz x2, #1, lsl #48','mov w2, #1, lsl #0','mov w2, x8'])
+  assert.throws(()=>validateBindings(bindingFixture().replaceAll('mov w2, #1',instruction),1),instruction);
+});
+test('reachable-prefix proof rejects exits and unknown branches without guessing destinations',()=>{
+ const {validateBindings}=require('../ios-dev-ci/ui-cadence-proof.cjs');
+ for(const instruction of ['ret','retaa','retab','br x9','blr x9','b 0x10','b.eq 0x10','cbz x8, 0x10','tbz x8, #1, 0x10']){
+  const bad=renumber(bindingFixture().replaceAll('0000000000000000 ldr','0000000000000000 '+instruction+'\n0000000000000000 ldr'));
+  assert.throws(()=>validateBindings(bad,1),instruction);
+ }
+ assert.throws(()=>validateBindings(bindingFixture().replaceAll('0000000000000008 mov','0000000000000004 mov'),1));
+ assert.throws(()=>validateBindings(bindingFixture().replaceAll('0000000000000008 mov','0000000000000020 mov'),1));
+ assert.throws(()=>validateOwner(renumber(owner().replace('0000000000000000 adrp','0000000000000000 ret\n0000000000000000 adrp')),1));
+});
+test('counted class and metaclass method lists reject malformed category entry and ABI boundaries',()=>{
+ const countHeader='classMethods 0x100006000 (struct method_list_t *)\n count 1';
+ for(const bad of [
+  metadata.replace(countHeader,countHeader.replace('count 1','count 2')),
+  metadata.replace(countHeader,countHeader.replace(' count 1','')),
+  metadata.replace(countHeader,countHeader+'\n count 1'),
+  metadata.replace(countHeader,countHeader.replace('classMethods','optionalClassMethods')),
+  metadata.replace(countHeader,countHeader.replace('classMethods','instanceMethods')),
+  metadata.replace('types 0x100008000 @16@0:8','types 0x100008000 @16@0:8 junk'),
+  metadata.replace('name 0x100007000 uiCadenceSnapshot\n types 0x100008000 @16@0:8',
+   'name 0x100007000 uiCadenceSnapshot\n name 0x100007001 other\n types 0x100008000 @16@0:8'),
+  metadata.replace('baseMethods 0x100009000 (struct method_list_t *)\n count 1','baseMethods 0x100009000 (struct method_list_t *)\n count 2'),
+  metadata.replace('imp 0x10000a000 +[','imp 0x10000a000 junk +['),
  ])assert.throws(()=>validateMetadata(bad));
 });

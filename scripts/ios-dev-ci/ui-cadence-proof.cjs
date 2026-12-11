@@ -34,60 +34,160 @@ function parseLinkMap(text){
   return found[0];
  }};
 }
+
+function methodList(lines,key,implementation){
+ const header=new RegExp('^'+key+'\\s+0x0*[1-9a-fA-F][0-9a-fA-F]*\\s+\\(struct method_list_t \\*\\)$');
+ const indices=lines.flatMap((line,i)=>header.test(line)?[i]:[]);
+ need(indices.length===1,'Missing/ambiguous '+key+' method list');
+ const start=indices[0]+1;
+ const boundary=/^(?:(?:optional)?(?:Instance|Class)Methods|instanceMethods|classMethods|baseMethods|baseProtocols|instanceProperties|properties|protocols|extendedMethodTypes|demangledName|flags|weakIvarLayout|ivars|instanceSize|instanceStart|ro_t|Meta Class|list\[\d+\])\b/;
+ const body=[];
+ for(const line of lines.slice(start)){if(boundary.test(line))break;body.push(line);}
+ const counts=body.filter(l=>/^count\b/.test(l));
+ need(counts.length===1&&/^count [1-9][0-9]*$/.test(counts[0]),'Missing/invalid method count');
+ const count=Number(counts[0].slice(6));need(count<=64,'Unsupported method count');
+ const entries=[];let entry;
+ for(const line of body){
+  if(/^(?:entsize|entsizeAndFlags) (?:0x[0-9a-fA-F]+|[0-9]+)$/.test(line)||line===counts[0])continue;
+  const match=/^(name|types|imp)\s+0x[0-9a-fA-F]+(?:\s+\(0x[0-9a-fA-F]+\))?\s+(.+)$/.exec(line);
+  need(match,'Unsupported method-list record '+line);
+  const [,field,value]=match;
+  if(field==='name'){need(body.indexOf(counts[0])<body.indexOf(line),'Method entry before count');entry={name:value};entries.push(entry);}
+  else{
+   need(entry&&!(field in entry),'Orphan/duplicate method field');
+   if(field==='imp')need('types' in entry,'Implementation before ABI');
+   entry[field]=value;
+  }
+ }
+ need(entries.length===count&&entries.every(e=>typeof e.types==='string'&&(implementation?typeof e.imp==='string':!('imp' in e))),'Method count/entry mismatch');
+ return entries;
+}
 function validateMetadata(text){
  const matches=[...text.matchAll(/^[0-9a-fA-F]{8,16}\s+0x[0-9a-fA-F]+\s+_OBJC_CLASS_\$_KineSyncUICadenceCollector\s*$/gm)];
  need(matches.length===1,'Missing/ambiguous collector class');
  const tail=text.slice(matches[0].index+matches[0][0].length);
  const stop=tail.search(/^(?:Contents of |[0-9a-fA-F]{8,16}\s+0x[0-9a-fA-F]+\s+_OBJC_CLASS_)/m);
  const block=tail.slice(0,stop<0?undefined:stop);
- need(/\bbaseProtocols\s+0x0*[1-9a-fA-F][0-9a-fA-F]*\s*$/m.test(block),'No adopted protocol');
- need(block.split('Meta Class').length===2,'Missing/ambiguous metaclass record');
- const instance=block.split('Meta Class')[0],meta=block.split('Meta Class')[1];
- const protocols=instance.slice(instance.indexOf('baseProtocols'));
- need((protocols.match(/list\[\d+\]/g)||[]).length===1,'Unsupported ambiguous protocol list');
- need(/list\[\d+\][^\n]*\(struct protocol_t \*\)[\s\S]*?\bname\s+0x[0-9a-fA-F]+\s+KineSyncUICadenceSnapshot\s*$/m.test(protocols),'Wrong adopted protocol');
- need(/\bclassMethods\s+0x0*[1-9a-fA-F][0-9a-fA-F]*[\s\S]*?\bname\s+0x[0-9a-fA-F]+(?:\s+\(0x[0-9a-fA-F]+\))?\s+uiCadenceSnapshot\s*\n\s*types\s+0x[0-9a-fA-F]+(?:\s+\(0x[0-9a-fA-F]+\))?\s+@16@0:8/m.test(protocols),'Missing protocol class method ABI');
- need(/\bMeta Class\b[\s\S]*?\bname\s+0x[0-9a-fA-F]+(?:\s+\(0x[0-9a-fA-F]+\))?\s+uiCadenceSnapshot\s*\n\s*types\s+0x[0-9a-fA-F]+(?:\s+\(0x[0-9a-fA-F]+\))?\s+@16@0:8\s*\n\s*imp\s+[^\n]*\+\[KineSyncUICadenceCollector uiCadenceSnapshot\]/m.test('Meta Class'+meta),'Missing collector class method implementation');
+ const parts=block.split(/\bMeta Class\b/);need(parts.length===2,'Missing/ambiguous metaclass');
+ const lines=parts[0].split('\n').map(l=>l.trim()).filter(Boolean);
+ const adoption=lines.flatMap((line,i)=>/^baseProtocols 0x0*[1-9a-fA-F][0-9a-fA-F]*$/.test(line)?[i]:[]);
+ need(adoption.length===1,'Missing/ambiguous protocol adoption');
+ const protocol=lines.slice(adoption[0]+1);
+ need(protocol[0]==='count 1'&&/^list\[0\] 0x0*[1-9a-fA-F][0-9a-fA-F]* \(struct protocol_t \*\)$/.test(protocol[1]||''),'Unsupported protocol list/count');
+ need(protocol.filter(l=>/^list\[/.test(l)).length===1,'Ambiguous adopted protocols');
+ const methodStart=protocol.findIndex(l=>/^(?:instanceMethods|classMethods)\b/.test(l));
+ need(methodStart>=0,'Missing protocol methods');
+ const names=protocol.slice(2,methodStart).filter(l=>/^name\b/.test(l));
+ need(names.length===1&&/^name 0x[0-9a-fA-F]+ KineSyncUICadenceSnapshot$/.test(names[0]),'Wrong adopted protocol');
+ const required=methodList(protocol,'classMethods',false).filter(e=>e.name==='uiCadenceSnapshot');
+ need(required.length===1&&required[0].types==='@16@0:8','Missing/ambiguous protocol class ABI');
+ const implementation=methodList(parts[1].split('\n').map(l=>l.trim()).filter(Boolean),'baseMethods',true)
+  .filter(e=>e.name==='uiCadenceSnapshot');
+ need(implementation.length===1&&implementation[0].types==='@16@0:8'&&implementation[0].imp==='+[KineSyncUICadenceCollector uiCadenceSnapshot]','Missing/ambiguous typed class implementation');
+}
+
+// Deliberately NOT an ARM decoder or CFG reconstructor. Apple tools decode bytes.
+// This checker accepts only the bounded straight-line subset below, with exact
+// operand semantics, and fails closed for unsupported control flow/encodings.
+// MOVZ semantics: Arm armasm Reference Guide 100076/0100, MOVZ.
+function register(s){
+ const m=/^([wx])([0-9]|[12][0-9]|30)$/.exec(s||'');
+ return m?{id:Number(m[2]),width:m[1]==='w'?32:64}:null;
+}
+function immediate(s){
+ if(!/^#?(?:0x[0-9a-f]+|[0-9]+)$/i.test(s||''))return undefined;
+ return BigInt(s.replace(/^#/,''));
+}
+function moveValue(op,a,regs){
+ const dest=register(a[0]);need(dest,'Unsupported move destination');
+ const mask=(1n<<BigInt(dest.width))-1n;
+ if(op==='movz'){
+  need(a.length===2||a.length===3,'Unsupported MOVZ operands');
+  const imm=immediate(a[1]);
+  need(imm!==undefined&&imm<=65535n,'Invalid MOVZ immediate');
+  const shift=a.length===2?0:/^lsl #(?:0|16|32|48)$/.test(a[2])?Number(a[2].slice(5)):-1;
+  need(shift>=0&&shift<dest.width,'Invalid MOVZ shift/width');
+  return (imm<<BigInt(shift))&mask;
+ }
+ need(op==='mov'&&a.length===2,'Unsupported MOV operands');
+ const source=register(a[1]);
+ if(source){
+  need(source.width===dest.width,'Invalid mixed-width MOV');
+  const value=regs.get(source.id);return value===undefined?undefined:value&mask;
+ }
+ if(a[1]===(dest.width===32?'wzr':'xzr'))return 0n;
+ const imm=immediate(a[1]);need(imm!==undefined&&imm<=mask,'Unsupported MOV immediate');
+ return imm;
+}
+function methods(text){
+ const records=[];let current;
+ for(const line of text.split('\n')){
+  if(!line.trim()||/^Contents of /.test(line)||!current&&/^\/[^\n]+:$/.test(line))continue;
+  if(/^\S.*:\s*$/.test(line)&&!/^[0-9a-fA-F]{8,16}\s/.test(line)){
+   need(/^(?:[-+]\[.+\]|_[_A-Za-z0-9.$]+):$/.test(line),'Unsupported/ambiguous code label');
+   const name=line.slice(0,-1);need(!records.some(r=>r.name===name),'Duplicate method');
+   current={name,instructions:[]};records.push(current);continue;
+  }
+  const m=line.match(/^\s*([0-9a-fA-F]{8,16})\s+([a-z][a-z0-9.]*)\s*(.*)$/);
+  need(m&&current,'Unsupported disassembly record');
+  const address=BigInt('0x'+m[1]),previous=current.instructions.at(-1);
+  need(address%4n===0n&&(!previous||address===previous.address+4n),'Noncontiguous/duplicate instruction address');
+  const rest=m[3],code=rest.split(/;|\/\/|##/)[0].trim();
+  current.instructions.push({address,op:m[2],rest,args:code?code.split(/\s*,\s*/):[]});
+ }
+ need(records.length>0,'No disassembled methods');return records;
+}
+function step(instruction,regs,tags){
+ const {op,args:a,rest}=instruction,dest=register(a[0]);
+ // No unmodeled data processing is allowed to silently preserve registers.
+ need(['mov','movz','adrp','add','sub','ldr','ldur','stp','str','stur','nop','paciasp','pacibsp'].includes(op),'Unsupported straight-line instruction '+op);
+ if(op==='nop'||op==='paciasp'||op==='pacibsp'){need(a.length===0,'Unexpected operands');return;}
+ if(['ldr','ldur'].includes(op))need(!/!|],/.test(a.join(',')),'Unsupported load writeback');
+ if(['stp','str','stur'].includes(op)){
+  need(!/!|],/.test(a.join(',')),'Unsupported memory writeback');return;
+ }
+ need(dest||a[0]==='sp','Unsupported destination');
+ if(!dest)return;
+ let value,tag;
+ if(op==='mov'||op==='movz'){
+  value=moveValue(op,a,regs);
+  if(op==='mov'&&register(a[1])?.width===64&&dest.width===64)tag=tags.get(register(a[1]).id);
+ }else{
+  // Addresses are not numeric owner values. Loads/arithmetics kill constants.
+  if(/Objc class ref:\s*KineSyncUICadenceCollector\s*$/.test(rest))tag='collector';
+  else if(/Objc selector ref:\s*([A-Za-z:]+)\s*$/.test(rest))tag=rest.match(/Objc selector ref:\s*([A-Za-z:]+)\s*$/)[1];
+  else if(op==='ldr'&&a.length===2&&a[1]==='[x'+dest.id+']')tag=tags.get(dest.id);
+ }
+ if(dest.width!==64)tag=undefined;
+ if(value===undefined)regs.delete(dest.id);else regs.set(dest.id,value);
+ if(tag)tags.set(dest.id,tag);else tags.delete(dest.id);
+}
+function exitKind(op){
+ if(['ret','retaa','retab','eret','br','braa','brab','b'].includes(op))return 'exit';
+ if(/^(?:b\.|bc\.|cbz$|cbnz$|tbz$|tbnz$)/.test(op))return 'unsupported';
+ return null;
 }
 function validateOwner(text,id){
  need(id===1||id===2,'Unknown owner');
- const name=id===1?'RCTLoomDisplayLink':'RCTScheduler',label='+['+name+' load]:';
- need(text.split(label).length===2,'Missing/ambiguous owner load');
- const tail=text.slice(text.indexOf(label)+label.length),end=tail.search(/^(?![0-9a-fA-F]{8,16}\s)\S.*:\s*$/m);
- const block=tail.slice(0,end<0?undefined:end),regs=new Map();
- let collector=false,selector=false;
- const tags=new Map();
- const reg=s=>/^[wx](?:[12]?\d|30)$/.test(s)?Number(s.slice(1)):null;
- const value=s=>s==='wzr'||s==='xzr'?0:reg(s)!==null?regs.get(reg(s)):/^#?(?:0x[0-9a-f]+|\d+)$/i.test(s)?Number(s.replace(/^#/,'')):undefined;
- for(const line of block.split('\n')){
-  const m=line.match(/^\s*[0-9a-fA-F]{8,16}\s+([a-z][a-z0-9.]*)\s*(.*)$/);
-  if(!m)continue;
-  const op=m[1],rest=m[2],args=rest.split(/;|\/\/|##/)[0].trim().split(/\s*,\s*/);
-  const classReference=/Objc class ref:\s*KineSyncUICadenceCollector\b/.test(rest);
-  const selectorReference=/Objc selector ref:\s*registerOwner:debug:ndebug:optimized:/.test(rest);
-  collector=tags.get(0)==='collector';selector=tags.get(1)==='selector';
-  if(op==='bl'||op==='blr'||op==='b'){
-   if(/_objc_msgSend\$registerOwner:debug:ndebug:optimized:/.test(rest))selector=true;
-   need(op==='bl'&&/_objc_msgSend(?:\$registerOwner:debug:ndebug:optimized:)?(?:\s|$)/.test(rest)&&collector&&selector,'Unproven registration control flow');
-   const a=[2,3,4,5].map(n=>regs.get(n));
-   need(a[0]===id&&a.slice(1).every(n=>n===0||n===1),'Unknown/wrong owner ABI constants');
-   return {owner:id,debug:!!a[1],ndebug:!!a[2],optimized:!!a[3]};
+ const name=id===1?'RCTLoomDisplayLink':'RCTScheduler',label='+['+name+' load]';
+ const record=one(methods(text).filter(r=>r.name===label),'owner load');
+ const regs=new Map(),tags=new Map();
+ for(const instruction of record.instructions){
+  const {op,rest}=instruction;
+  need(!exitKind(op),'Unsupported control flow before registration');
+  if(op==='bl'||op==='blr'){
+   need(op==='bl'&&/_objc_msgSend(?:\$registerOwner:debug:ndebug:optimized:)?(?:\s|$)/.test(rest),'Unsupported registration call');
+   const selector=rest.includes('_objc_msgSend$registerOwner:debug:ndebug:optimized:')?'registerOwner:debug:ndebug:optimized:':tags.get(1);
+   need(tags.get(0)==='collector'&&selector==='registerOwner:debug:ndebug:optimized:','Unproven registration target');
+   const args=[2,3,4,5].map(n=>regs.get(n));
+   need(args[0]===BigInt(id)&&args.slice(1).every(n=>n===0n||n===1n),'Wrong/unknown owner ABI constants');
+   return {owner:id,debug:!!args[1],ndebug:!!args[2],optimized:!!args[3]};
   }
-  need(!/^(?:b\.|cb|tb|ret|br)/.test(op),'Unsupported branch');
-  const dest=reg(args[0]);if(dest===null)continue;
-  let tag;
-  if(classReference)tag='collector';
-  else if(selectorReference)tag='selector';
-  else if(op==='mov')tag=tags.get(reg(args[1]));
-  else if(op==='ldr'&&new RegExp('^\\[x'+dest+'(?:\\]|,)').test(args[1]||''))tag=tags.get(dest);
-  if(tag)tags.set(dest,tag);else tags.delete(dest);
-  let v;
-  if(op==='mov'||op==='movz')v=value(args[1]);
-  else if(op==='orr'&&(args[1]==='wzr'||args[1]==='xzr'))v=value(args[2]);
-  if(v===undefined)regs.delete(dest);else regs.set(dest,v);
+  step(instruction,regs,tags);
  }
- throw Error('No proven registration call');
+ throw Error('No reachable registration');
 }
+
 module.exports={validateMetadata,validateOwner,validateSwift,parseLinkMap,validateCompilation,validateIdentity};
 
 function walk(dir,predicate){
@@ -188,7 +288,8 @@ function artifact(env=process.env){
    provider_sha256:hash(fs.readFileSync(provider)),swift_sha256:hash(fs.readFileSync(swift)),
    runtime_module_lookup:'NOT_RUN',runtime_protocol_cast:'NOT_RUN',runtime_export:'NOT_RUN',
    packaged_runtime_js_proven:false,device_artifact_verified:false,
-   note:'Static structural evidence only. New IPA requires real schema 2 export and both owner identities. Old IPA fallback is not new-artifact acceptance.'};
+   control_flow_scope:'Validated contiguous method-entry straight-line prefixes only; no CFG reconstruction or runtime reachability claim',
+   note:'Bounded static structural evidence only. Unsupported encodings and control flow fail closed. New IPA requires real schema 2 export and both owner identities. Old IPA fallback is not new-artifact acceptance.'};
   save('result.json',JSON.stringify(report,null,2));return report;
  }catch(error){
   save('failure.json',JSON.stringify({status:'FAIL',message:String(error.message),runtime:'NOT_RUN',device_artifact_verified:false},null,2));
@@ -196,46 +297,36 @@ function artifact(env=process.env){
  }
 }
 
+
 function validateBindings(text,id){
  need(id===1||id===2,'Unknown binding owner');
- const required=['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'];
- const found=new Map(required.map(s=>[s,[]]));
- let method='',regs=new Map(),tags=new Map();
- const reset=()=>{regs.clear();tags.clear();};
- const reg=s=>/^[wx](?:[12]?\d|30)$/.test(s)?Number(s.slice(1)):null;
- for(const line of text.split('\n')){
-  if(/^\S.*:\s*$/.test(line)&&!/^[0-9a-fA-F]{8,16}\s/.test(line)){method=line.trim().slice(0,-1);reset();continue;}
-  const m=line.match(/^\s*[0-9a-fA-F]{8,16}\s+([a-z][a-z0-9.]*)\s*(.*)$/);if(!m)continue;
-  const op=m[1],rest=m[2],a=rest.split(/;|\/\/|##/)[0].trim().split(/\s*,\s*/);
-  if(/^(?:b\.|cb|tb|ret|br)/.test(op)){reset();continue;}
-  if(op==='bl'||op==='blr'||op==='b'){
-   const selector=rest.match(/_objc_msgSend\$([A-Za-z:]+)/)?.[1]||tags.get(1);
-   if(found.has(selector)){
-    need((op==='bl'||op==='b')&&/_objc_msgSend(?:\$[A-Za-z:]+)?(?:\s|$)/.test(rest),'Unsupported binding callee');
-    need(tags.get(0)==='collector'&&regs.get(2)===id,'Unproven '+selector+' owner/class binding');
-    need(method&&method!=='+'&&method!=='-','Missing caller symbol');
-    found.get(selector).push({method,address:m[0].trim().split(/\s/)[0]});
+ const found=new Map(['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'].map(s=>[s,[]]));
+ for(const record of methods(text)){
+  const regs=new Map(),tags=new Map();
+  for(const instruction of record.instructions){
+   const {op,rest}=instruction;
+   // Only method entry straight-line prefixes are accepted. No branch targets
+   // are guessed, and no unreachable suffix can become a new entry point.
+   if(exitKind(op))break;
+   need(op!=='blr','Unsupported indirect control flow');
+   if(op==='bl'){
+    const selector=rest.match(/_objc_msgSend\$([A-Za-z:]+)/)?.[1]||tags.get(1);
+    if(found.has(selector)){
+     need(op==='bl'&&/_objc_msgSend(?:\$[A-Za-z:]+)?(?:\s|$)/.test(rest),'Unsupported binding callee');
+     need(tags.get(0)==='collector'&&regs.get(2)===BigInt(id),'Wrong/unknown binding class or owner');
+     found.get(selector).push({method:record.name,address:instruction.address.toString(16)});
+    }
+    // ABI caller-saved state, conservatively forget ALL state across calls.
+    regs.clear();tags.clear();continue;
    }
-   reset();continue;
+   step(instruction,regs,tags);
   }
-  const d=reg(a[0]);if(d===null)continue;
-  let tag,value;
-  if(/Objc class ref:\s*KineSyncUICadenceCollector\b/.test(rest))tag='collector';
-  else if(/Objc selector ref:\s*([A-Za-z:]+)/.test(rest))tag=rest.match(/Objc selector ref:\s*([A-Za-z:]+)/)[1];
-  else if(op==='mov')tag=tags.get(reg(a[1]));
-  else if(op==='ldr'&&new RegExp('^\\[x'+d+'(?:\\]|,)').test(a[1]||''))tag=tags.get(d);
-  if(op==='mov'||op==='movz'){
-   if(a[1]==='wzr'||a[1]==='xzr')value=0;
-   else if(reg(a[1])!==null)value=regs.get(reg(a[1]));
-   else if(/^#?(?:0x[0-9a-f]+|\d+)$/i.test(a[1]||''))value=Number(a[1].replace(/^#/,''));
-  }
-  if(tag)tags.set(d,tag);else tags.delete(d);
-  if(value===undefined)regs.delete(d);else regs.set(d,value);
  }
- for(const [selector,calls] of found)need(calls.length>0,'Missing compiled binding '+selector);
+ for(const [selector,calls] of found)need(calls.length>0,'Missing reachable straight-line binding '+selector+' (unsupported control flow is not proof)');
  return Object.fromEntries(found);
 }
 module.exports.validateBindings=validateBindings;
+
 
 module.exports.artifact=artifact;
 if(require.main===module){
