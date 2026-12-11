@@ -83,6 +83,12 @@ struct Engine {
     scale: f32,
     metrics: Metrics,
     scroll: FollowScroll,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    tuning: crate::dev_tuning::DevRenderTuning,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    tuning_sequence: u64,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    tuning_handoff: bool,
     appearance: crate::appearance::AppearanceState,
     /// Skia `following`: manual touch owns the viewport until explicitly resumed.
     following: bool,
@@ -93,7 +99,38 @@ struct Engine {
 
 // Host tests can register real engines for CPU-only ABI calls without a native window.
 #[cfg(test)]
-struct TestSurface(Option<SurfaceRenderer>);
+struct TestSurface(
+    Option<SurfaceRenderer>,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    Option<crate::gpu::OffscreenContent>,
+);
+
+#[cfg(test)]
+impl TestSurface {
+    fn new(surface: Option<SurfaceRenderer>) -> Self {
+        Self(
+            surface,
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            None,
+        )
+    }
+
+    fn resize_with_transition(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        carry_transition: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        if let Some(offscreen) = &mut self.1 {
+            return offscreen.resize(width, height, scale, carry_transition);
+        }
+        self.0.as_mut().map_or(Ok(()), |surface| {
+            surface.resize_with_transition(width, height, scale, carry_transition)
+        })
+    }
+}
 
 #[cfg(test)]
 impl std::ops::Deref for TestSurface {
@@ -239,7 +276,7 @@ fn dimensions(width: u32, height: u32, scale: f32) -> Result<(), String> {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kr_abi_version() -> u32 {
-    11
+    12
 }
 /// # Safety
 /// `layer` is a CAMetalLayer on iOS or ANativeWindow on Android.
@@ -293,6 +330,12 @@ pub unsafe extern "C" fn kr_create(layer: *mut c_void, width: u32, height: u32, 
                     instance, surface, width, height, scale,
                 ))?;
                 Ok(Engine {
+                    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                    tuning: Default::default(),
+                    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                    tuning_sequence: 0,
+                    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                    tuning_handoff: false,
                     scroll: FollowScroll::default(),
                     appearance: crate::appearance::AppearanceState::default(),
                     following: true,
@@ -327,7 +370,7 @@ pub unsafe extern "C" fn kr_create(layer: *mut c_void, width: u32, height: u32, 
                     #[cfg(not(test))]
                     surface,
                     #[cfg(test)]
-                    surface: TestSurface(Some(surface)),
+                    surface: TestSurface::new(Some(surface)),
                 })
             })();
             match result {
@@ -501,7 +544,8 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
             return Ok(0);
         }
         let started = Instant::now();
-        let key = crate::scene::LayoutCache::key_with_credits(
+        let geometry = engine.geometry_tuning(settings.style);
+        let key = layout_key(
             &track_id,
             &lines,
             &settings,
@@ -509,8 +553,8 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
             engine.metrics.height,
             engine.scale,
             credits.as_ref(),
-        )
-        .map_err(|e| e.to_string())?;
+            geometry,
+        )?;
         if !track_changed && engine.layout.is_some() && engine.layout_key == key {
             engine.revise_content(generation, render_epoch, reduce_motion, false, false);
             return Ok(0);
@@ -518,7 +562,7 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
         let mut layout = if let Some(cached) = engine.layout_cache.take(&key) {
             cached
         } else {
-            TrackScene::with_fonts_credits(
+            TrackScene::with_fonts_geometry(
                 lines.clone(),
                 engine.metrics.width,
                 engine.metrics.height,
@@ -526,6 +570,7 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
                 Some(&settings),
                 credits.as_ref(),
                 &mut engine.fonts,
+                geometry,
             )
             .map_err(|e| e.to_string())?
         };
@@ -791,11 +836,17 @@ pub extern "C" fn kr_resize(handle: u64, width: u32, height: u32, scale: f32) ->
         }
         let started = Instant::now();
         let position = engine.metrics.position_ms;
+        let geometry = engine
+            .settings
+            .as_ref()
+            .map_or_else(Default::default, |settings| {
+                engine.geometry_tuning(settings.style)
+            });
         let key = engine
             .settings
             .as_ref()
             .map(|settings| {
-                crate::scene::LayoutCache::key_with_credits(
+                layout_key(
                     &engine.track_id,
                     &engine.lines,
                     settings,
@@ -803,10 +854,10 @@ pub extern "C" fn kr_resize(handle: u64, width: u32, height: u32, scale: f32) ->
                     height,
                     scale,
                     engine.credits.as_ref(),
+                    geometry,
                 )
             })
-            .transpose()
-            .map_err(|e| e.to_string())?
+            .transpose()?
             .unwrap_or_default();
         let mut layout = if engine.lines.is_empty() {
             None
@@ -814,7 +865,7 @@ pub extern "C" fn kr_resize(handle: u64, width: u32, height: u32, scale: f32) ->
             Some(cached)
         } else {
             Some(
-                TrackScene::with_fonts_credits(
+                TrackScene::with_fonts_geometry(
                     engine.lines.clone(),
                     width,
                     height,
@@ -822,15 +873,21 @@ pub extern "C" fn kr_resize(handle: u64, width: u32, height: u32, scale: f32) ->
                     engine.settings.as_ref(),
                     engine.credits.as_ref(),
                     &mut engine.fonts,
+                    geometry,
                 )
                 .map_err(|e| e.to_string())?,
             )
         };
+        let carry_transition = engine.carry_tuning_transition();
         engine
             .surface
-            .resize(width, height, scale)
+            .resize_with_transition(width, height, scale, carry_transition)
             .map_err(|e| e.to_string())?;
-        engine.content_update = ContentUpdate::Clear;
+        engine.content_update = if carry_transition {
+            ContentUpdate::Fade
+        } else {
+            ContentUpdate::Clear
+        };
         engine.crossfading = false;
         if let (Some(previous), Some(layout)) = (engine.layout.as_ref(), &mut layout) {
             resize_track_scroll(
@@ -1005,7 +1062,7 @@ pub extern "C" fn kr_hit_test(handle: u64, x: f64, y: f64) -> i32 {
     with(handle, |engine| {
         // During the handoff the visible row can still be from the outgoing
         // layout. Only the fully incoming frame owns tap and footer targets.
-        if engine.crossfading || engine.content_update == ContentUpdate::Fade {
+        if engine.hit_waits_for_present() {
             // Negotiated transition packets opt in to a temporary unavailable
             // hit. Native owners translate it before resolving the Expo call.
             return Ok(if engine.render_epoch.is_some() {
@@ -1391,7 +1448,232 @@ pub(crate) fn compose_live_pose(
     (band, schedule)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The key describes an explicit layout allocation"
+)]
+fn layout_key(
+    track_id: &str,
+    lines: &[Line],
+    settings: &crate::typography::Settings,
+    width: u32,
+    height: u32,
+    scale: f32,
+    credits: Option<&crate::live::Credits>,
+    geometry: crate::typography::GeometryTuning,
+) -> Result<String, String> {
+    let key = crate::scene::LayoutCache::key_with_credits(
+        track_id, lines, settings, width, height, scale, credits,
+    )
+    .map_err(|error| error.to_string())?;
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    if geometry != Default::default() {
+        use sha2::Digest;
+        let effective = serde_json::to_vec(&geometry).map_err(|error| error.to_string())?;
+        return Ok(format!("{key}:{:x}", sha2::Sha256::digest(effective)));
+    }
+    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+    let _ = geometry;
+    Ok(key)
+}
+
+#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+enum TuningPose {
+    Follow(f64),
+    Return(ReturnAnchor),
+    Manual { position: f64, target_delta: f64 },
+}
+
+#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+impl TuningPose {
+    fn prepare(
+        engine: &Engine,
+        old: &TrackScene,
+        next: &mut TrackScene,
+        time: f64,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        next.clear_manual_anchor();
+        if engine.following && engine.scroll.returning() {
+            let anchor = ReturnAnchor::capture(old, &engine.scroll, time);
+            next.prepare_return_resize(time, anchor.row, anchor.screen_y)?;
+            return Ok(Self::Return(anchor));
+        }
+        if engine.following {
+            next.prepare(time)?;
+            let position = engine.scroll.position();
+            let row = old.return_anchor_row(position);
+            let mut offset =
+                next.painted_row_top(time, row) - (old.painted_row_top(time, row) - position);
+            next.prepare_viewport(offset)?;
+            offset = next.painted_row_top(time, row) - (old.painted_row_top(time, row) - position);
+            return Ok(Self::Follow(offset - position));
+        }
+        let position = engine.scroll.position();
+        let rubber_band = position - position.clamp(0.0, old.max_scroll());
+        let mapped = next.remap_manual_scroll(old, position, time)?;
+        if rubber_band != 0.0 || engine.scroll.manual_in_motion() {
+            // Use the relative anchor once, then let drag, inertia or rebound own it.
+            next.clear_manual_anchor();
+        }
+        Ok(Self::Manual {
+            position: mapped + rubber_band,
+            target_delta: next.scroll_target(time) - old.scroll_target(time),
+        })
+    }
+
+    fn apply(self, scroll: &mut FollowScroll, layout: &TrackScene, time: f64) {
+        match self {
+            Self::Follow(delta) => scroll.relocate_tuned_follow(delta),
+            Self::Return(anchor) => anchor.apply(layout, scroll, time),
+            Self::Manual {
+                position,
+                target_delta,
+            } => {
+                scroll.relocate_tuned_manual(
+                    position,
+                    layout.max_scroll(),
+                    f64::from(layout.height),
+                    target_delta,
+                );
+            }
+        }
+    }
+}
+
 impl Engine {
+    fn geometry_tuning(
+        &self,
+        style: crate::typography::Style,
+    ) -> crate::typography::GeometryTuning {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        return self.tuning.geometry(style);
+        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+        {
+            let _ = style;
+            Default::default()
+        }
+    }
+
+    fn carry_tuning_transition(&self) -> bool {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        {
+            self.tuning_handoff
+                && !self.reduce_motion
+                && self.content_update != ContentUpdate::Clear
+        }
+        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+        {
+            false
+        }
+    }
+
+    fn hit_waits_for_present(&self) -> bool {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        if self.tuning_handoff {
+            return true;
+        }
+        self.crossfading || self.content_update == ContentUpdate::Fade
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    fn apply_tuning(
+        &mut self,
+        revision: crate::dev_tuning::Revision,
+        native_ms: f64,
+    ) -> Result<i32, String> {
+        if revision.sequence <= self.tuning_sequence {
+            return Ok(1);
+        }
+        let tuning = revision.parameters;
+        if let (Some(settings), Some(old)) = (self.settings.as_ref(), self.layout.as_ref()) {
+            let geometry = tuning.geometry(settings.style);
+            if geometry != self.geometry_tuning(settings.style) {
+                #[cfg(not(test))]
+                if !self.reduce_motion
+                    && !self
+                        .surface
+                        .tuning_transition_ready(self.metrics.frames != 0)?
+                {
+                    return Ok(2);
+                }
+                #[cfg(test)]
+                if let Some(surface) = &self.surface.0
+                    && !self.reduce_motion
+                    && !surface.tuning_transition_ready(self.metrics.frames != 0)?
+                {
+                    return Ok(2);
+                }
+                if !self.reduce_motion
+                    && self.metrics.frames != 0
+                    && self.content_update == ContentUpdate::Clear
+                {
+                    return Ok(2);
+                }
+                let key = layout_key(
+                    &self.track_id,
+                    &self.lines,
+                    settings,
+                    self.metrics.width,
+                    self.metrics.height,
+                    self.scale,
+                    self.credits.as_ref(),
+                    geometry,
+                )?;
+                let (cache_index, mut candidate) = match self.layout_cache.take_tuning(&key) {
+                    Some((index, cached)) => (Some(index), cached),
+                    None => (
+                        None,
+                        TrackScene::with_fonts_geometry(
+                            self.lines.clone(),
+                            self.metrics.width,
+                            self.metrics.height,
+                            self.scale,
+                            Some(settings),
+                            self.credits.as_ref(),
+                            &mut self.fonts.clone(),
+                            geometry,
+                        )
+                        .map_err(|error| error.to_string())?,
+                    ),
+                };
+                let time = self.timeline.position(native_ms);
+                let pose = match TuningPose::prepare(self, old, &mut candidate, time) {
+                    Ok(pose) => pose,
+                    Err(error) => {
+                        if let Some(index) = cache_index {
+                            self.layout_cache.restore_tuning(index, key, candidate);
+                        }
+                        return Err(error.to_string());
+                    }
+                };
+                pose.apply(&mut self.scroll, &candidate, time);
+                let old = self.layout.replace(candidate).expect("existing geometry");
+                self.layout_cache
+                    .insert(std::mem::replace(&mut self.layout_key, key), old);
+                self.tuning_handoff = self.metrics.frames != 0;
+                if !self.reduce_motion && self.content_update != ContentUpdate::Clear {
+                    self.content_update = ContentUpdate::Fade;
+                }
+            }
+        }
+        self.appearance.retime(
+            tuning.timing,
+            self.settings
+                .as_ref()
+                .is_some_and(|settings| settings.style == crate::typography::Style::Spicy),
+            native_ms,
+        );
+        #[cfg(not(test))]
+        self.surface.set_tuning(tuning);
+        #[cfg(test)]
+        if let Some(surface) = &mut self.surface.0 {
+            surface.set_tuning(tuning);
+        }
+        self.tuning = tuning;
+        self.tuning_sequence = revision.sequence;
+        Ok(0)
+    }
+
     fn restore_pending_manual(&mut self, time: f64) -> Result<(), String> {
         if let Some(layout) = &mut self.layout {
             let offset = layout
@@ -1429,9 +1711,13 @@ impl Engine {
         self.metrics.generation = generation;
     }
 
-    fn finish_content_frame(&mut self) {
+    fn finish_content_frame(&mut self, blending: bool) {
         self.content_update = ContentUpdate::Keep;
-        self.crossfading = self.surface.blending_content();
+        self.crossfading = blending;
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        {
+            self.tuning_handoff &= blending;
+        }
     }
 
     fn submit_prepared_frame<T, R>(
@@ -1573,7 +1859,7 @@ fn render(
                 .surface
                 .render_content(scene, (0.0, engine.metrics.height as f32), frame, content)
                 .map_err(|e| e.to_string())?;
-            engine.finish_content_frame();
+            engine.finish_content_frame(engine.surface.blending_content());
             engine.metrics.frames += 1;
             engine.metrics.cpu_encode_ms = stats.cpu_encode_ms;
             engine.metrics.cpu_blit_ms = present;
@@ -1659,7 +1945,7 @@ fn render(
                     .map_err(|e| e.to_string())
             },
         )?;
-        engine.finish_content_frame();
+        engine.finish_content_frame(engine.surface.blending_content());
         engine.metrics.animating |= u32::from(engine.crossfading);
         engine.metrics.visible_changes |= u32::from(engine.crossfading);
         engine.metrics.frames += 1;
@@ -1688,6 +1974,58 @@ fn render(
         }
         result
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kr_dev_tuning_available() -> bool {
+    cfg!(all(kinesync_development_build, feature = "dev-live-tuning"))
+}
+
+#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn kr_dev_live_tuning_build_marker() {}
+
+/// # Safety
+/// When enabled, bytes must reference length readable bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kr_apply_dev_tuning(
+    handle: u64,
+    sequence: u64,
+    native_ms: f64,
+    bytes: *const u8,
+    length: usize,
+) -> i32 {
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    {
+        if bytes.is_null()
+            || length > crate::dev_tuning::MAX_BYTES
+            || !native_ms.is_finite()
+            || native_ms < 0.0
+        {
+            error("Invalid tuning buffer or clock");
+            return -1;
+        }
+        // SAFETY: caller provides a live buffer with the bounded length.
+        let revision = match crate::dev_tuning::Revision::parse(unsafe {
+            std::slice::from_raw_parts(bytes, length)
+        }) {
+            Ok(revision) if revision.sequence == sequence => revision,
+            Ok(_) => {
+                error("Tuning sequence disagrees with the envelope");
+                return -1;
+            }
+            Err(message) => {
+                error(message);
+                return -1;
+            }
+        };
+        with(handle, |engine| engine.apply_tuning(revision, native_ms))
+    }
+    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+    {
+        let _ = (handle, sequence, native_ms, bytes, length);
+        3
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1877,6 +2215,12 @@ mod tests {
         let before_tap = scroll.sample(&command, 1000.0, true);
         assert!(before_tap > 0.0 && before_tap <= layout.max_scroll());
         let engine = Engine {
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            tuning: Default::default(),
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            tuning_sequence: 0,
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            tuning_handoff: false,
             timeline,
             lines: layout.lines().to_vec(),
             fonts: crate::typography::Fonts::default(),
@@ -1895,7 +2239,7 @@ mod tests {
             saved_manual_anchor: None,
             restore_manual_after_empty: false,
             layout_cache: crate::scene::LayoutCache::default(),
-            surface: TestSurface(None),
+            surface: TestSurface::new(None),
             scene: vello::Scene::new(),
             scale,
             metrics: Metrics {
@@ -2044,6 +2388,12 @@ mod tests {
             let mut timeline = Timeline::default();
             assert!(timeline.replace(1));
             let engine = Engine {
+                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                tuning: Default::default(),
+                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                tuning_sequence: 0,
+                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                tuning_handoff: false,
                 timeline,
                 lines: layout.lines().to_vec(),
                 fonts,
@@ -2062,7 +2412,7 @@ mod tests {
                 saved_manual_anchor: None,
                 restore_manual_after_empty: false,
                 layout_cache: crate::scene::LayoutCache::default(),
-                surface: TestSurface(None),
+                surface: TestSurface::new(None),
                 scene: vello::Scene::new(),
                 scale,
                 metrics: Metrics {
@@ -2511,8 +2861,349 @@ mod tests {
     }
 
     #[test]
-    fn abi_v11_metrics_layout_matches_header() {
-        assert_eq!(kr_abi_version(), 11);
+    fn dev_tuning_capability_matches_feature_and_disabled_apply_is_linkable() {
+        assert_eq!(
+            kr_dev_tuning_available(),
+            cfg!(all(kinesync_development_build, feature = "dev-live-tuning"))
+        );
+        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+        // SAFETY: the unavailable stub never reads the pointer.
+        assert_eq!(
+            unsafe { kr_apply_dev_tuning(0, 1, 0.0, std::ptr::null(), 0) },
+            3
+        );
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    fn dev_tuning_geometry_transaction_preserves_track_manual_anchor_and_cache() {
+        use crate::dev_tuning::tests::message;
+        use serde_json::json;
+        let fixture = FarAmllReturn::new(150, 14);
+        let handle = fixture.0;
+        let now = 25.0;
+        let apply = |sequence, parameters| {
+            let bytes = message(sequence, parameters);
+            // SAFETY: the message is live for the duration of this call.
+            unsafe { kr_apply_dev_tuning(handle, sequence, now, bytes.as_ptr(), bytes.len()) }
+        };
+        let state = |engine: &Engine| {
+            let layout = engine.layout.as_ref().unwrap();
+            let time = engine.timeline.position(now);
+            (
+                layout.return_anchor_row(engine.scroll.position()),
+                layout.window(time).active(),
+                engine.timeline.generation,
+                engine.timeline.sequence,
+                engine.timeline.position(now),
+                engine.following,
+            )
+        };
+        let mut original = None;
+        let mut default_key = String::new();
+        let mut default_count = 0;
+        assert_eq!(
+            with(handle, |engine| {
+                engine.render_epoch = Some(6);
+                let layout = engine.layout.as_ref().unwrap();
+                default_key = layout_key(
+                    &engine.track_id,
+                    &engine.lines,
+                    engine.settings.as_ref().unwrap(),
+                    layout.width,
+                    layout.height,
+                    layout.scale,
+                    None,
+                    Default::default(),
+                )?;
+                engine.layout_key = default_key.clone();
+                original = Some(state(engine));
+                default_count = layout.plain_preparations;
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(
+            apply(
+                1,
+                json!({"amll":{"text_scale":1.3,"leading_scale":1.15,"row_min_scale":1.1}})
+            ),
+            0
+        );
+        let (mut tuned_key, mut hit_y) = (String::new(), 0.0);
+        assert_eq!(
+            with(handle, |engine| {
+                let layout = engine.layout.as_ref().unwrap();
+                assert_eq!(Some(state(engine)), original);
+                assert_eq!(engine.track_id, "far-amll-return");
+                assert_eq!(engine.render_epoch, Some(6));
+                assert_eq!(layout.font_size, f64::from(36.0_f32 * 1.3));
+                assert!(engine.content_update == ContentUpdate::Fade);
+                assert_ne!(engine.layout_key, default_key);
+                assert!(layout.geometry_ready(150));
+                assert!(layout.cached[150].height > 118.0);
+                tuned_key = engine.layout_key.clone();
+                hit_y =
+                    layout.scroll_anchor() + layout.row_top(150) - engine.scroll.position() + 10.0;
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(kr_hit_test(handle, 100.0, hit_y), -5);
+        assert_eq!(
+            with(handle, |engine| {
+                engine.content_update = ContentUpdate::Keep;
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(kr_hit_test(handle, 100.0, hit_y), 150);
+
+        assert_eq!(apply(1, json!({})), 1);
+        assert_eq!(apply(2, json!({"effects":{"sigma_scale":8.0}})), -1);
+        // Force a genuine candidate constructor failure. The existing layout
+        // keeps its own fonts and remains paintable.
+        let mut fonts = None;
+        assert_eq!(
+            with(handle, |engine| {
+                fonts = Some(std::mem::take(&mut engine.fonts));
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(apply(2, json!({"amll":{"text_scale":1.6}})), -1);
+        assert_eq!(
+            with(handle, |engine| {
+                engine.fonts = fonts.take().unwrap();
+                assert_eq!(engine.tuning_sequence, 1);
+                assert_eq!(engine.layout_key, tuned_key);
+                assert_eq!(Some(state(engine)), original);
+                assert!(engine.content_update == ContentUpdate::Keep);
+                Ok(0)
+            }),
+            0
+        );
+
+        assert_eq!(kr_resize(handle, 640, 390, 1.0), 0);
+        assert_eq!(kr_resize(handle, 390, 640, 1.0), 0);
+        assert_eq!(
+            with(handle, |engine| {
+                assert_eq!(engine.layout_key, tuned_key);
+                assert_eq!(Some(state(engine)), original);
+                engine.content_update = ContentUpdate::Keep;
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(apply(2, json!({})), 0);
+        assert_eq!(
+            with(handle, |engine| {
+                assert_eq!(engine.layout_key, default_key);
+                let layout = engine.layout.as_ref().unwrap();
+                assert_eq!(layout.font_size, 36.0);
+                assert!(layout.plain_preparations >= default_count && default_count > 0);
+                assert_eq!(Some(state(engine)), original);
+                Ok(0)
+            }),
+            0
+        );
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    fn dev_tuning_does_not_cancel_fling_or_reanchor_after_each_sample() {
+        use crate::dev_tuning::tests::message;
+        let fixture = FarAmllReturn::new(150, 14);
+        assert_eq!(kr_scroll_by(fixture.0, 5.0), 0);
+        assert_eq!(kr_fling(fixture.0, 1.0, 60.0), 0);
+        let before = fixture.frame(76.0, 0.0, true, 150).unwrap();
+        let packet = message(1, serde_json::json!({"amll":{"text_scale":1.25}}));
+        // SAFETY: packet is live for the duration of the call.
+        assert_eq!(
+            unsafe { kr_apply_dev_tuning(fixture.0, 1, 77.0, packet.as_ptr(), packet.len()) },
+            0
+        );
+        let first = fixture.frame(92.0, 0.0, true, 150).unwrap();
+        let second = fixture.frame(108.0, 0.0, true, 150).unwrap();
+        assert!(before.animating && first.animating && second.animating);
+        assert_eq!(first.playback_ms, before.playback_ms);
+        assert!(second.offset > first.offset, "{first:?} -> {second:?}");
+        assert!((first.offset - second.offset).abs() < 30.0);
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    fn dev_tuning_keeps_a_return_deadline_and_effect_only_revisions_keep_layout() {
+        use crate::dev_tuning::tests::message;
+        use serde_json::json;
+        let fixture = FarAmllReturn::new(32, 192);
+        let handle = fixture.0;
+        assert_eq!(kr_set_following(handle, true), 0);
+        fixture.frame(100.0, 0.0, true, 32).unwrap();
+        let prior = fixture.frame(116.0, 0.0, true, 32).unwrap();
+        assert!(prior.returning);
+        let now = 120.0;
+        let mut before = None;
+        assert_eq!(
+            with(handle, |engine| {
+                let layout = engine.layout.as_ref().unwrap();
+                let anchor = ReturnAnchor::capture(layout, &engine.scroll, prior.playback_ms);
+                before = Some((anchor.row, anchor.screen_y, engine.scroll.return_deadline()));
+                Ok(0)
+            }),
+            0
+        );
+        let apply = |sequence, parameters| {
+            let bytes = message(sequence, parameters);
+            // SAFETY: bytes is live for the duration of the call.
+            unsafe { kr_apply_dev_tuning(handle, sequence, now, bytes.as_ptr(), bytes.len()) }
+        };
+        assert_eq!(apply(1, json!({"amll":{"text_scale":1.2}})), 0);
+        let mut address = 0;
+        let mut key = String::new();
+        assert_eq!(
+            with(handle, |engine| {
+                let layout = engine.layout.as_ref().unwrap();
+                let (row, y, deadline) = before.unwrap();
+                assert!(
+                    (layout.painted_row_top(prior.playback_ms, row) - engine.scroll.position() - y)
+                        .abs()
+                        < 1e-6
+                );
+                assert_eq!(engine.scroll.return_deadline(), deadline);
+                assert!(engine.following && engine.scroll.returning());
+                address = std::ptr::from_ref(layout) as usize;
+                key = engine.layout_key.clone();
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(
+            apply(
+                2,
+                json!({
+                    "amll":{"text_scale":1.2},
+                    "timing":{"amll_float_min_ms":700.0},
+                    "colors":{"foreground":[0.1,0.8,0.4]},
+                    "effects":{"blur_strength":0.6},
+                })
+            ),
+            0
+        );
+        assert_eq!(
+            with(handle, |engine| {
+                assert_eq!(
+                    std::ptr::from_ref(engine.layout.as_ref().unwrap()) as usize,
+                    address
+                );
+                assert_eq!(engine.layout_key, key);
+                assert_eq!(engine.appearance.timing.amll_float_min_ms, 700.0);
+                assert_eq!(engine.scroll.return_deadline(), before.unwrap().2);
+                assert_eq!(engine.timeline.position(now), prior.playback_ms);
+                Ok(0)
+            }),
+            0
+        );
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    #[ignore = "requires a working Vulkan adapter for the resize and hit receipt proof"]
+    fn dev_tuning_resize_keeps_the_presented_outgoing_and_guards_hits_through_retries() {
+        use crate::dev_tuning::tests::message;
+        use crate::gpu::OffscreenContent;
+        use vello::peniko::Color;
+
+        let fixture = FarAmllReturn::new(150, 14);
+        let handle = fixture.0;
+        assert_eq!(
+            with(handle, |engine| {
+                engine.render_epoch = Some(6);
+                engine.surface.1 = Some(OffscreenContent::new(
+                    engine.metrics.width,
+                    engine.metrics.height,
+                ));
+                Ok(0)
+            }),
+            0
+        );
+
+        let present = |time, drawable_available: bool, color| {
+            let mut pixel = None;
+            let status = with(handle, |engine| {
+                let Some(prepared) = prepare_drawable(
+                    engine.layout.as_mut().unwrap(),
+                    &engine.timeline,
+                    Some((&mut engine.scroll, engine.following)),
+                    AMLL_RETURN_MAX_STEP_MS,
+                    || time,
+                    || Ok(drawable_available.then_some(())),
+                )?
+                else {
+                    return Ok(2);
+                };
+                let content = ContentFrame {
+                    update: engine.content_update,
+                    native_ms: prepared.native_ms,
+                };
+                let (readback, blending) =
+                    engine.submit_prepared_frame(prepared, 0.0, |engine, (), _, _| {
+                        Ok(engine.surface.1.as_mut().unwrap().present(content, color))
+                    })?;
+                engine.finish_content_frame(blending);
+                engine.metrics.frames += 1;
+                pixel = Some(readback);
+                Ok(0)
+            });
+            assert_eq!(status, if drawable_available { 0 } else { 2 });
+            pixel
+        };
+
+        let red = Color::from_rgba8(255, 0, 0, 128);
+        let green = Color::from_rgba8(0, 255, 0, 128);
+        let outgoing = present(40.0, true, red).unwrap();
+        assert_eq!(outgoing, [128, 0, 0, 128]);
+        let packet = message(1, serde_json::json!({"amll":{"text_scale":1.2}}));
+        // SAFETY: the message is live for the duration of this call.
+        assert_eq!(
+            unsafe { kr_apply_dev_tuning(handle, 1, 60.0, packet.as_ptr(), packet.len()) },
+            0
+        );
+
+        assert_eq!(kr_resize(handle, 640, 390, 1.0), 0);
+        assert_eq!(kr_hit_test(handle, 100.0, 100.0), -5);
+        assert_eq!(present(80.0, false, green), None);
+        assert_eq!(kr_hit_test(handle, 100.0, 100.0), -5);
+        assert_eq!(present(300.0, true, green), Some(outgoing));
+        assert_eq!(kr_hit_test(handle, 100.0, 100.0), -5);
+
+        let mixed = present(390.0, true, green).unwrap();
+        assert!(
+            mixed[0] > 60 && mixed[1] > 60 && mixed[2] == 0 && mixed[3] == 128,
+            "{mixed:?}"
+        );
+        assert_eq!(kr_resize(handle, 440, 620, 1.0), 0);
+        assert_eq!(present(450.0, false, green), None);
+        assert_eq!(kr_hit_test(handle, 100.0, 100.0), -5);
+        assert_eq!(present(700.0, true, green), Some(mixed));
+        assert_eq!(kr_hit_test(handle, 100.0, 100.0), -5);
+        assert_eq!(present(880.0, true, green), Some([0, 128, 0, 128]));
+
+        let mut y = 0.0;
+        assert_eq!(
+            with(handle, |engine| {
+                let layout = engine.layout.as_ref().unwrap();
+                y = layout.scroll_anchor() + layout.row_top(150) - engine.scroll.position() + 10.0;
+                Ok(0)
+            }),
+            0
+        );
+        assert_eq!(kr_hit_test(handle, 100.0, y), 150);
+    }
+
+    #[test]
+    fn abi_v12_metrics_layout_matches_header() {
+        assert_eq!(kr_abi_version(), 12);
         assert_eq!(std::mem::size_of::<Metrics>(), 168);
         assert_eq!(std::mem::offset_of!(Metrics, capabilities), 80);
         assert_eq!(std::mem::offset_of!(Metrics, animating), 84);

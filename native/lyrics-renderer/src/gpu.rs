@@ -19,7 +19,43 @@ type Error = Box<dyn std::error::Error>;
 // Shared by Spicy and AMLL. Narrow the distance kernels to 40% of the
 // original sigma so each separable pass also executes fewer texture taps.
 // Emphasized glyph glow shares these bases, so its spread narrows too.
-const LYRIC_BLUR_SIGMA_SCALE: f32 = 0.4;
+pub(crate) const LYRIC_BLUR_SIGMA_SCALE: f32 = 0.4;
+const GAUSSIAN_WEIGHTS: usize = 40;
+
+pub(crate) fn gaussian_radius(sigma: f32) -> Option<usize> {
+    let radius = (sigma * 3.0).ceil();
+    (sigma.is_finite() && sigma > 0.0 && radius < GAUSSIAN_WEIGHTS as f32)
+        .then_some(radius as usize)
+}
+
+fn gaussian_uniform(values: [f32; 4]) -> [u8; 16 * (1 + GAUSSIAN_WEIGHTS)] {
+    let sigma = values[2];
+    let radius = gaussian_radius(sigma).expect("validated Gaussian sigma");
+    let mut weights = [0.0f32; GAUSSIAN_WEIGHTS];
+    for (i, weight) in weights.iter_mut().enumerate().take(radius + 1) {
+        *weight = (-((i * i) as f32) / (2.0 * sigma * sigma)).exp();
+    }
+    let total = weights[0] + 2.0 * weights[1..=radius].iter().sum::<f32>();
+    let mut bytes = [0; 16 * (1 + GAUSSIAN_WEIGHTS)];
+    for (slot, value) in bytes[..16].chunks_exact_mut(4).zip(values) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    for (slot, weight) in bytes[16..].chunks_exact_mut(16).zip(weights) {
+        slot[..4].copy_from_slice(&(weight / total).to_le_bytes());
+    }
+    bytes
+}
+
+fn sigma_uniforms(scale: f32, sigma_scale: f32) -> [[f32; 4]; 4] {
+    let near = 0.625 * scale * sigma_scale;
+    let far = 1.5 * scale * sigma_scale;
+    [
+        [1.0, 0.0, near, 0.0],
+        [0.0, 1.0, near, 0.0],
+        [1.0, 0.0, far, 0.0],
+        [0.0, 1.0, far, 0.0],
+    ]
+}
 
 #[derive(Serialize)]
 pub struct FrameStats {
@@ -67,6 +103,10 @@ struct Filter {
     composite_group: BindGroup,
     band: Buffer,
     blur: Buffer,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    tint: Buffer,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    gaussian: Vec<Buffer>,
     // Textures retained for the lifetime of the bind groups, avoiding per-frame allocation.
     _textures: Vec<Texture>,
 }
@@ -84,6 +124,10 @@ pub struct Gpu {
     target: Texture,
     target_view: TextureView,
     filter: Filter,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    tuning_effects: crate::dev_tuning::Effects,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    tuning_colors: crate::dev_tuning::Colors,
     timestamps: Option<Timestamps>,
     width: u32,
     height: u32,
@@ -147,6 +191,82 @@ fn uniform(device: &Device, label: &str, values: [f32; 4]) -> Buffer {
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     })
 }
+// This is the baked production compositor from before live tuning. The
+// developer shader stays in composite.wgsl and is never embedded feature-off.
+// The two source parity tests below check the shared portions and base hash.
+#[cfg(any(
+    not(all(kinesync_development_build, feature = "dev-live-tuning")),
+    test
+))]
+const BAKED_COMPOSITE: &str = r#"@group(0) @binding(0) var sharp: texture_2d<f32>;
+@group(0) @binding(1) var near: texture_2d<f32>;
+@group(0) @binding(2) var far: texture_2d<f32>;
+@group(0) @binding(3) var output: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(4) var<uniform> band: vec4<f32>;
+@group(0) @binding(5) var overlay: texture_2d<f32>;
+@group(0) @binding(6) var<uniform> blur: vec4<f32>;
+fn linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+fn padded(t: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
+    if any(p < vec2<i32>(0)) || any(p >= vec2<i32>(textureDimensions(t))) { return vec4<f32>(0.0); }
+    return textureLoad(t, p, 0);
+}
+fn reconstructed(t: texture_2d<f32>, p: vec2<u32>) -> vec4<f32> {
+    let q = (vec2<f32>(p) + 0.5) * 0.25 - 0.5;
+    let lo = vec2<i32>(floor(q)); let f = fract(q);
+    return mix(mix(padded(t, lo), padded(t, lo + vec2<i32>(1,0)), f.x),
+               mix(padded(t, lo + vec2<i32>(0,1)), padded(t, lo + vec2<i32>(1,1)), f.x), f.y);
+}
+@compute @workgroup_size(8, 8)
+fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(sharp);
+    if any(gid.xy >= size) { return; }
+    let d = max(max(band.x - f32(gid.y), f32(gid.y) - band.y), 0.0);
+    let flags=u32(band.z);
+    // Manual scrolling lowers blur.x to zero while leaving the protected band
+    // and the glow path untouched. The two blur bases are still sampled only
+    // when strength is positive.
+    let strength = clamp(d / (60.0 * band.w), 0.0, 1.0) * f32(flags & 1u) * clamp(blur.x, 0.0, 1.0);
+    let far_weight = clamp((d - 160.0 * band.w) / (60.0 * band.w), 0.0, 1.0);
+    let c = textureLoad(sharp, gid.xy, 0);
+    var color = vec4<f32>(linear(c.rgb) * c.a, c.a);
+    if strength > 0.0 {
+        var blurred = reconstructed(near, gid.xy);
+        if far_weight > 0.0 { blurred = mix(blurred, reconstructed(far, gid.xy), far_weight); }
+        color = mix(color, blurred, strength);
+    }
+    if (flags & 2u) != 0u {
+        var alpha=color.r;
+        // Actual glyph emission in the existing near/far Gaussian bases. The
+        // 24px padded shared protected envelope exceeds the far kernel's 3 sigma.
+        if (flags & 4u) != 0u && d <= 24.0 * band.w {
+            let glow=clamp(reconstructed(near,gid.xy).g+reconstructed(far,gid.xy).b,0.0,1.0);
+            alpha=alpha+glow*(1.0-alpha);
+        }
+        color=vec4<f32>(alpha);
+    }
+    // Attribution is ordinary RGBA, outside the lyric emission and blur passes.
+    let footer = textureLoad(overlay, gid.xy, 0);
+    let foreground = vec4<f32>(linear(footer.rgb) * footer.a, footer.a);
+    color = foreground + color * (1.0 - foreground.a);
+    let edge = min(f32(gid.y), f32(size.y - 1u - gid.y));
+    // Fade alpha AND RGB together: no arbitrary left-edge background sample.
+    textureStore(output, gid.xy, color * clamp(edge / 30.0, 0.0, 1.0));
+}
+"#;
+
+fn composite_source() -> &'static str {
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    {
+        include_str!("composite.wgsl")
+    }
+    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+    {
+        BAKED_COMPOSITE
+    }
+}
+
 fn pipeline(device: &Device, label: &str, source: &str, entry: &str) -> ComputePipeline {
     let module = device.create_shader_module(ShaderModuleDescriptor {
         label: Some(label),
@@ -199,7 +319,7 @@ impl Filter {
         let composite = crate::gpu::pipeline(
             device,
             "protected composite",
-            include_str!("composite.wgsl"),
+            composite_source(),
             "composite",
         );
         let downsample = crate::gpu::pipeline(
@@ -241,36 +361,28 @@ impl Filter {
             layout: &downsample.get_bind_group_layout(0),
             entries: &[view_entry(0, &sharp_view), view_entry(1, &views[0])],
         });
-        let near_sigma = 0.625 * scale * LYRIC_BLUR_SIGMA_SCALE;
-        let far_sigma = 1.5 * scale * LYRIC_BLUR_SIGMA_SCALE;
+        let sigma = sigma_uniforms(scale, LYRIC_BLUR_SIGMA_SCALE);
         let specs = [
-            (&views[0], &views[1], [1.0, 0.0, near_sigma, 0.0]),
-            (&views[1], &views[2], [0.0, 1.0, near_sigma, 0.0]),
-            (&views[0], &views[3], [1.0, 0.0, far_sigma, 0.0]),
-            (&views[3], &views[4], [0.0, 1.0, far_sigma, 0.0]),
+            (&views[0], &views[1]),
+            (&views[1], &views[2]),
+            (&views[0], &views[3]),
+            (&views[3], &views[4]),
         ];
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let mut gaussian = Vec::with_capacity(specs.len());
         let groups = specs
             .into_iter()
-            .map(|(input, output, values)| {
-                // Gaussian weights are invariant until resize, not exp() per GPU sample.
-                let radius = (values[2] * 3.0).ceil() as usize;
-                let mut weights = [0.0f32; 40];
-                for (i, weight) in weights.iter_mut().enumerate().take(radius + 1) {
-                    *weight = (-((i * i) as f32) / (2.0 * values[2] * values[2])).exp();
-                }
-                let total = weights[0] + 2.0 * weights[1..=radius].iter().sum::<f32>();
-                let mut data: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
-                for weight in weights {
-                    for value in [weight / total, 0.0, 0.0, 0.0] {
-                        data.extend(value.to_le_bytes());
-                    }
-                }
+            .zip(sigma)
+            .map(|((input, output), values)| {
+                let usage = BufferUsages::UNIFORM;
+                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                let usage = usage | BufferUsages::COPY_DST;
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("cached normalized Gaussian weights"),
-                    contents: &data,
-                    usage: BufferUsages::UNIFORM,
+                    contents: &gaussian_uniform(values),
+                    usage,
                 });
-                device.create_bind_group(&BindGroupDescriptor {
+                let group = device.create_bind_group(&BindGroupDescriptor {
                     label: Some("shared blur"),
                     layout: &pipeline.get_bind_group_layout(0),
                     entries: &[
@@ -281,11 +393,20 @@ impl Filter {
                             resource: params.as_entire_binding(),
                         },
                     ],
-                })
+                });
+                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                gaussian.push(params);
+                group
             })
             .collect();
         let band = uniform(device, "protected active and next band", [0.0; 4]);
         let blur = uniform(device, "inactive line blur strength", [1.0, 0.0, 0.0, 0.0]);
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let tint = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("final lyric tint"),
+            contents: &[0; 32],
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        });
         let composite_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("composite inputs"),
             layout: &composite.get_bind_group_layout(0),
@@ -303,6 +424,11 @@ impl Filter {
                     binding: 6,
                     resource: blur.as_entire_binding(),
                 },
+                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+                BindGroupEntry {
+                    binding: 7,
+                    resource: tint.as_entire_binding(),
+                },
             ],
         });
         Self {
@@ -315,6 +441,10 @@ impl Filter {
             composite_group,
             band,
             blur,
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            tint,
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            gaussian,
             _textures: textures,
         }
     }
@@ -483,6 +613,10 @@ impl Gpu {
             target,
             target_view,
             filter,
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            tuning_effects: Default::default(),
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            tuning_colors: Default::default(),
             timestamps,
             width,
             height,
@@ -523,8 +657,58 @@ impl Gpu {
             height,
             scale,
         );
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        self.write_tuning_uniforms(Default::default(), Default::default());
         self.check_error()
     }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    fn write_tuning_uniforms(
+        &self,
+        previous: crate::dev_tuning::Effects,
+        colors: crate::dev_tuning::Colors,
+    ) {
+        if previous.sigma_scale != self.tuning_effects.sigma_scale {
+            let radius = gaussian_radius(1.5 * self.scale * self.tuning_effects.sigma_scale)
+                .expect("validated tuning sigma");
+            let padding = if self.tuning_effects.sigma_scale == LYRIC_BLUR_SIGMA_SCALE {
+                0.0
+            } else {
+                (4.0 * (radius + 1) as f32 - 24.0 * self.scale).max(0.0)
+            };
+            self.queue
+                .write_buffer(&self.filter.blur, 4, &padding.to_le_bytes());
+            for (buffer, values) in self
+                .filter
+                .gaussian
+                .iter()
+                .zip(sigma_uniforms(self.scale, self.tuning_effects.sigma_scale))
+            {
+                self.queue
+                    .write_buffer(buffer, 0, &gaussian_uniform(values));
+            }
+        }
+        if colors != self.tuning_colors {
+            let [r, g, b] = self.tuning_colors.foreground;
+            let [gr, gg, gb] = self.tuning_colors.glow;
+            let active = f32::from(self.tuning_colors != crate::dev_tuning::Colors::default());
+            let values = [r, g, b, active, gr, gg, gb, 0.0];
+            let bytes: [u8; 32] = std::array::from_fn(|i| values[i / 4].to_le_bytes()[i % 4]);
+            self.queue.write_buffer(&self.filter.tint, 0, &bytes);
+        }
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    fn set_tuning(
+        &mut self,
+        effects: crate::dev_tuning::Effects,
+        colors: crate::dev_tuning::Colors,
+    ) {
+        let previous_effects = std::mem::replace(&mut self.tuning_effects, effects);
+        let previous_colors = std::mem::replace(&mut self.tuning_colors, colors);
+        self.write_tuning_uniforms(previous_effects, previous_colors);
+    }
+
     pub fn render(
         &mut self,
         scene: &Scene,
@@ -613,6 +797,8 @@ impl Gpu {
                 },
             )?;
         }
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let blur = blur * self.tuning_effects.blur_strength;
         let values = [
             protection.0,
             protection.1,
@@ -816,10 +1002,7 @@ pub struct SurfaceRenderer {
     gpu: Gpu,
     config: SurfaceConfiguration,
     blitter: SurfaceBlit,
-    history: Option<BlendHistory>,
-    last_composite: Option<CompositeImage>,
-    fade: Option<CompositeFade>,
-    history_retired_at: u64,
+    blend: ContentBlend,
     pub timing: SurfaceTiming,
     flight: Flight,
     #[cfg(feature = "dev-frame-trace")]
@@ -872,10 +1055,7 @@ impl SurfaceRenderer {
             gpu,
             config,
             blitter,
-            history: None,
-            last_composite: None,
-            fade: None,
-            history_retired_at: 0,
+            blend: ContentBlend::default(),
             timing: SurfaceTiming::default(),
             flight: Flight::default(),
             #[cfg(feature = "dev-frame-trace")]
@@ -941,12 +1121,24 @@ impl SurfaceRenderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), Error> {
-        self.gpu.resize(width, height, scale)?;
-        self.last_composite = None;
-        self.fade = None;
-        if self.history.take().is_some() {
-            self.history_retired_at = self.flight.submitted;
-        }
+        self.resize_with_transition(width, height, scale, false)
+    }
+
+    pub(crate) fn resize_with_transition(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        carry_transition: bool,
+    ) -> Result<(), Error> {
+        self.blend.resize(
+            &mut self.gpu,
+            width,
+            height,
+            scale,
+            carry_transition,
+            self.flight.submitted,
+        )?;
         self.blitter
             .set_input(&self.gpu.device, &self.gpu.target_view);
         self.config.width = width;
@@ -1063,45 +1255,27 @@ impl SurfaceRenderer {
     ) -> Result<(FrameStats, f64), Error> {
         self.render_surface(scene, Some(overlay), band, frame, true, glow, blur, content)
     }
-    pub(crate) fn blending_content(&self) -> bool {
-        self.fade.is_some()
-    }
-    fn prepare_blend(&mut self, content: ContentFrame) -> Option<CompositeFade> {
-        match content.update {
-            ContentUpdate::Keep => self.fade,
-            ContentUpdate::Clear => None,
-            ContentUpdate::Fade => {
-                let last = self.last_composite?;
-                if self.history.is_none() {
-                    if self.completed() < self.history_retired_at
-                        || !blend_extent_fits(self.gpu.width, self.gpu.height)
-                    {
-                        return None;
-                    }
-                    self.history = Some(BlendHistory::new(&self.gpu, &self.blitter));
-                }
-                let outgoing = match last {
-                    CompositeImage::History(index) => index,
-                    CompositeImage::Current => {
-                        // Capture before Vello and the filter overwrite the current target.
-                        let history = self.history.as_ref().expect("allocated blend history");
-                        let mut encoder =
-                            self.gpu.device.create_command_encoder(&Default::default());
-                        encoder.copy_texture_to_texture(
-                            self.gpu.target.as_image_copy(),
-                            history.textures[0].as_image_copy(),
-                            self.gpu.target.size(),
-                        );
-                        self.gpu.queue.submit([encoder.finish()]);
-                        0
-                    }
-                };
-                Some(CompositeFade {
-                    outgoing,
-                    started_ms: content.native_ms,
-                })
-            }
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    pub(crate) fn tuning_transition_ready(&self, already_presented: bool) -> Result<bool, String> {
+        if !already_presented {
+            return Ok(true);
         }
+        if !blend_extent_fits(self.gpu.width, self.gpu.height) {
+            return Err("Surface exceeds the lyric crossfade history budget".into());
+        }
+        Ok(self.blend.resized_outgoing.is_some()
+            || (self.blend.last_composite.is_some()
+                && (self.blend.history.is_some()
+                    || self.completed() >= self.blend.history_retired_at)))
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    pub(crate) fn set_tuning(&mut self, tuning: crate::dev_tuning::DevRenderTuning) {
+        self.gpu.set_tuning(tuning.effects, tuning.colors);
+    }
+
+    pub(crate) fn blending_content(&self) -> bool {
+        self.blend.fade.is_some()
     }
     #[allow(
         clippy::too_many_arguments,
@@ -1140,29 +1314,22 @@ impl SurfaceRenderer {
         } else {
             None
         };
-        let mut fade = self.prepare_blend(content);
+        let fade = self
+            .blend
+            .prepare(&self.gpu, &self.blitter, self.flight.completed(), content);
         let stats = self
             .gpu
             .render_frame_with_overlay(scene, overlay, band, blur, false, appearance, glow)?;
         let start = Instant::now();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let output = frame.texture.create_view(&Default::default());
-        let mut last = CompositeImage::Current;
-        if let Some(active) = fade {
-            let amount = active.amount(content.native_ms);
-            if amount < 1.0 {
-                let history = self.history.as_ref().expect("active blend history");
-                let index = history.encode(&mut encoder, active.outgoing, amount);
-                self.blitter
-                    .copy_from(&mut encoder, &output, &history.blit[index]);
-                last = CompositeImage::History(index);
-            } else {
-                fade = None;
-            }
-        }
-        if matches!(last, CompositeImage::Current) {
-            self.blitter.copy(&mut encoder, &output);
-        }
+        let (last, fade) = self.blend.encode(
+            &self.blitter,
+            &mut encoder,
+            &output,
+            fade,
+            content.native_ms,
+        );
         #[cfg(feature = "dev-frame-trace")]
         if let Some(index) = trace_slot
             && let Some(slots) = &self.trace_gpu
@@ -1195,8 +1362,7 @@ impl SurfaceRenderer {
             }
         }
         self.gpu.check_error()?;
-        self.last_composite = Some(last);
-        self.fade = fade;
+        self.blend.presented(last, fade);
         Ok((stats, start.elapsed().as_secs_f64() * 1000.0))
     }
 }
@@ -1219,6 +1385,140 @@ pub(crate) struct ContentFrame {
 enum CompositeImage {
     Current,
     History(usize),
+}
+
+#[derive(Default)]
+struct ContentBlend {
+    history: Option<BlendHistory>,
+    last_composite: Option<CompositeImage>,
+    fade: Option<CompositeFade>,
+    history_retired_at: u64,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    resized_outgoing: Option<Texture>,
+}
+
+impl ContentBlend {
+    fn resize(
+        &mut self,
+        gpu: &mut Gpu,
+        width: u32,
+        height: u32,
+        scale: f32,
+        carry: bool,
+        submitted: u64,
+    ) -> Result<(), Error> {
+        let outgoing = self.resize_source(gpu, carry);
+        gpu.resize(width, height, scale)?;
+        self.resized(outgoing, submitted);
+        Ok(())
+    }
+
+    fn resize_source(&self, gpu: &Gpu, carry: bool) -> Option<Texture> {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        if carry {
+            return self
+                .resized_outgoing
+                .clone()
+                .or_else(|| match self.last_composite? {
+                    CompositeImage::Current => Some(gpu.target.clone()),
+                    CompositeImage::History(index) => {
+                        Some(self.history.as_ref()?.textures[index].clone())
+                    }
+                });
+        }
+        let _ = (gpu, carry);
+        None
+    }
+
+    fn resized(&mut self, outgoing: Option<Texture>, submitted: u64) {
+        self.last_composite = None;
+        self.fade = None;
+        if self.history.take().is_some() {
+            self.history_retired_at = submitted;
+        }
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        {
+            self.resized_outgoing = outgoing;
+        }
+        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+        let _ = outgoing;
+    }
+
+    fn prepare(
+        &mut self,
+        gpu: &Gpu,
+        blitter: &SurfaceBlit,
+        completed: u64,
+        content: ContentFrame,
+    ) -> Option<CompositeFade> {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        if let Some(outgoing) = self.resized_outgoing.take()
+            && content.update == ContentUpdate::Fade
+        {
+            // Capture at the new extent after acquisition. Repeated resizes
+            // retain the same last presented image and do not spend fade time.
+            let history = BlendHistory::new(gpu, blitter);
+            history.capture_resized(gpu, &outgoing);
+            self.history = Some(history);
+            return Some(CompositeFade {
+                outgoing: 0,
+                started_ms: content.native_ms,
+            });
+        }
+        match content.update {
+            ContentUpdate::Keep => self.fade,
+            ContentUpdate::Clear => None,
+            ContentUpdate::Fade => {
+                let last = self.last_composite?;
+                if self.history.is_none() {
+                    if completed < self.history_retired_at
+                        || !blend_extent_fits(gpu.width, gpu.height)
+                    {
+                        return None;
+                    }
+                    self.history = Some(BlendHistory::new(gpu, blitter));
+                }
+                let outgoing = match last {
+                    CompositeImage::History(index) => index,
+                    CompositeImage::Current => {
+                        let history = self.history.as_ref().expect("allocated blend history");
+                        history.capture_current(gpu);
+                        0
+                    }
+                };
+                Some(CompositeFade {
+                    outgoing,
+                    started_ms: content.native_ms,
+                })
+            }
+        }
+    }
+
+    fn encode(
+        &self,
+        blitter: &SurfaceBlit,
+        encoder: &mut CommandEncoder,
+        output: &TextureView,
+        fade: Option<CompositeFade>,
+        native_ms: f64,
+    ) -> (CompositeImage, Option<CompositeFade>) {
+        if let Some(active) = fade {
+            let amount = active.amount(native_ms);
+            if amount < 1.0 {
+                let history = self.history.as_ref().expect("active blend history");
+                let index = history.encode(encoder, active.outgoing, amount);
+                history.present(blitter, encoder, output, index);
+                return (CompositeImage::History(index), fade);
+            }
+        }
+        blitter.copy(encoder, output);
+        (CompositeImage::Current, None)
+    }
+
+    fn presented(&mut self, image: CompositeImage, fade: Option<CompositeFade>) {
+        self.last_composite = Some(image);
+        self.fade = fade;
+    }
 }
 
 const CONTENT_FADE_MS: f64 = 180.0;
@@ -1247,15 +1547,24 @@ struct BlendHistory {
     blit: [BindGroup; 2],
     groups: [BindGroup; 2],
     pipeline: RenderPipeline,
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    scaled_present: Option<RenderPipeline>,
 }
 
 impl BlendHistory {
     fn new(gpu: &Gpu, blitter: &SurfaceBlit) -> Self {
+        let size = gpu.target.size();
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let size = bounded_history_extent(size);
+        Self::with_extent(gpu, blitter, size)
+    }
+
+    fn with_extent(gpu: &Gpu, blitter: &SurfaceBlit, size: Extent3d) -> Self {
         let device = &gpu.device;
         let textures = std::array::from_fn(|_| {
             device.create_texture(&TextureDescriptor {
                 label: Some("lyric content blend history"),
-                size: gpu.target.size(),
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -1269,13 +1578,23 @@ impl BlendHistory {
         let views = textures
             .each_ref()
             .map(|texture| texture.create_view(&Default::default()));
-        let pipeline = surface_pipeline(
-            device,
-            TextureFormat::Rgba8Unorm,
-            "lyric content blend",
-            "vs_blend",
-            "fs_blend",
-        );
+        let same_extent_pipeline = || {
+            surface_pipeline(
+                device,
+                TextureFormat::Rgba8Unorm,
+                "lyric content blend",
+                "vs_blend",
+                "fs_blend",
+            )
+        };
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let pipeline = if size == gpu.target.size() {
+            same_extent_pipeline()
+        } else {
+            scaled_surface_pipeline(device, TextureFormat::Rgba8Unorm, "fs_scaled_blend")
+        };
+        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+        let pipeline = same_extent_pipeline();
         let layout = pipeline.get_bind_group_layout(0);
         let groups = std::array::from_fn(|outgoing| {
             device.create_bind_group(&BindGroupDescriptor {
@@ -1287,16 +1606,70 @@ impl BlendHistory {
                 ],
             })
         });
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let scaled_present = (size != gpu.target.size())
+            .then(|| scaled_surface_pipeline(device, blitter.format, "fs_scaled_present"));
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let scaled_layout = scaled_present
+            .as_ref()
+            .map(|pipeline| pipeline.get_bind_group_layout(0));
+        let layout = &blitter.layout;
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        let layout = scaled_layout.as_ref().unwrap_or(layout);
         let blit = views
             .each_ref()
-            .map(|view| SurfaceBlit::input_group(device, &blitter.layout, view));
+            .map(|view| SurfaceBlit::input_group(device, layout, view));
         Self {
             textures,
             views,
             blit,
             groups,
             pipeline,
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            scaled_present,
         }
+    }
+
+    fn capture_current(&self, gpu: &Gpu) {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        if self.textures[0].size() != gpu.target.size() {
+            self.capture_resized(gpu, &gpu.target);
+            return;
+        }
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(
+            gpu.target.as_image_copy(),
+            self.textures[0].as_image_copy(),
+            gpu.target.size(),
+        );
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    fn capture_resized(&self, gpu: &Gpu, texture: &Texture) {
+        let pipeline =
+            scaled_surface_pipeline(&gpu.device, TextureFormat::Rgba8Unorm, "fs_resample");
+        let input = texture.create_view(&Default::default());
+        let group =
+            SurfaceBlit::input_group(&gpu.device, &pipeline.get_bind_group_layout(0), &input);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        draw_surface_copy(&mut encoder, &self.views[0], &pipeline, &group);
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    fn present(
+        &self,
+        blitter: &SurfaceBlit,
+        encoder: &mut CommandEncoder,
+        output: &TextureView,
+        index: usize,
+    ) {
+        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+        if let Some(pipeline) = &self.scaled_present {
+            draw_surface_copy(encoder, output, pipeline, &self.blit[index]);
+            return;
+        }
+        blitter.copy_from(encoder, output, &self.blit[index]);
     }
 
     fn encode(&self, encoder: &mut CommandEncoder, outgoing: usize, amount: f32) -> usize {
@@ -1348,6 +1721,8 @@ pub struct SurfaceTiming {
     pub present_call_ms: f64,
 }
 struct SurfaceBlit {
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    format: TextureFormat,
     pipeline: RenderPipeline,
     layout: BindGroupLayout,
     group: BindGroup,
@@ -1359,9 +1734,27 @@ fn surface_pipeline(
     vertex: &str,
     fragment: &str,
 ) -> RenderPipeline {
+    surface_pipeline_source(
+        device,
+        format,
+        label,
+        vertex,
+        fragment,
+        include_str!("surface.wgsl"),
+    )
+}
+
+fn surface_pipeline_source(
+    device: &Device,
+    format: TextureFormat,
+    label: &str,
+    vertex: &str,
+    fragment: &str,
+    source: &str,
+) -> RenderPipeline {
     let shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("lyric surface compositing"),
-        source: ShaderSource::Wgsl(include_str!("surface.wgsl").into()),
+        source: ShaderSource::Wgsl(source.into()),
     });
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(label),
@@ -1389,6 +1782,72 @@ fn surface_pipeline(
         cache: None,
     })
 }
+#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+fn bounded_history_extent(mut size: Extent3d) -> Extent3d {
+    // An accepted fade survives even if rotation grows past the budget.
+    // In that case render its temporary history at bounded resolution.
+    while !blend_extent_fits(size.width, size.height) {
+        size.width = size.width.div_ceil(2);
+        size.height = size.height.div_ceil(2);
+    }
+    size
+}
+
+#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+fn scaled_surface_pipeline(
+    device: &Device,
+    format: TextureFormat,
+    fragment: &str,
+) -> RenderPipeline {
+    // Resample linear premultiplied pixels. Only the last surface pass applies sRGB.
+    let source = concat!(
+        include_str!("surface.wgsl"),
+        r#"
+struct ScaledVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) amount: f32,
+}
+@vertex fn vs_scaled(@builtin(vertex_index) i: u32, @builtin(instance_index) step: u32) -> ScaledVertex {
+    let p = fullscreen_position(i);
+    return ScaledVertex(p, p.xy * vec2<f32>(0.5, -0.5) + 0.5, f32(step) / 65535.0);
+}
+fn resize_sample(image: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(image));
+    let p = uv * vec2<f32>(size) - 0.5;
+    let lo = vec2<i32>(floor(p));
+    let f = fract(p);
+    let top = clamp(lo, vec2<i32>(0), size - 1);
+    let bottom = clamp(lo + 1, vec2<i32>(0), size - 1);
+    return mix(
+        mix(textureLoad(image, top, 0), textureLoad(image, vec2<i32>(bottom.x, top.y), 0), f.x),
+        mix(textureLoad(image, vec2<i32>(top.x, bottom.y), 0), textureLoad(image, bottom, 0), f.x),
+        f.y,
+    );
+}
+@fragment fn fs_resample(p: ScaledVertex) -> @location(0) vec4<f32> {
+    return resize_sample(input, p.uv);
+}
+@fragment fn fs_scaled_blend(p: ScaledVertex) -> @location(0) vec4<f32> {
+    return mix(resize_sample(outgoing, p.uv), resize_sample(input, p.uv), p.amount);
+}
+@fragment fn fs_scaled_present(p: ScaledVertex) -> @location(0) vec4<f32> {
+    let c = resize_sample(input, p.uv);
+    if c.a <= 0.0 { return vec4<f32>(0.0); }
+    return vec4<f32>(srgb(c.rgb / c.a) * c.a, c.a);
+}
+"#
+    );
+    surface_pipeline_source(
+        device,
+        format,
+        "resized lyric history",
+        "vs_scaled",
+        fragment,
+        source,
+    )
+}
+
 fn surface_attachment(view: &TextureView) -> RenderPassColorAttachment<'_> {
     RenderPassColorAttachment {
         view,
@@ -1412,6 +1871,8 @@ impl SurfaceBlit {
         let layout = pipeline.get_bind_group_layout(0);
         let group = Self::input_group(device, &layout, input);
         Self {
+            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+            format,
             pipeline,
             layout,
             group,
@@ -1431,19 +1892,155 @@ impl SurfaceBlit {
         self.copy_from(encoder, output, &self.group);
     }
     fn copy_from(&self, encoder: &mut CommandEncoder, output: &TextureView, input: &BindGroup) {
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("premultiplied sRGB copy, no blending"),
-            color_attachments: &[Some(surface_attachment(output))],
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, input, &[]);
-        pass.draw(0..3, 0..1);
+        draw_surface_copy(encoder, output, &self.pipeline, input);
     }
 }
+
+fn draw_surface_copy(
+    encoder: &mut CommandEncoder,
+    output: &TextureView,
+    pipeline: &RenderPipeline,
+    input: &BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some("lyric image copy"),
+        color_attachments: &[Some(surface_attachment(output))],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, input, &[]);
+    pass.draw(0..3, 0..1);
+}
+// A host drawable for exercising the same resize, blend and present state
+// with real pixel readback when there is no platform window to acquire from.
+#[cfg(all(test, all(kinesync_development_build, feature = "dev-live-tuning")))]
+pub(crate) struct OffscreenContent {
+    gpu: Gpu,
+    blend: ContentBlend,
+    blitter: SurfaceBlit,
+}
+
+#[cfg(all(test, all(kinesync_development_build, feature = "dev-live-tuning")))]
+impl OffscreenContent {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        let gpu = pollster::block_on(Gpu::new(width, height)).unwrap();
+        let blitter = SurfaceBlit::new(&gpu.device, TextureFormat::Rgba8Unorm, &gpu.target_view);
+        Self {
+            gpu,
+            blend: ContentBlend::default(),
+            blitter,
+        }
+    }
+    pub(crate) fn resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        carry: bool,
+    ) -> Result<(), Error> {
+        self.blend
+            .resize(&mut self.gpu, width, height, scale, carry, 0)?;
+        self.blitter
+            .set_input(&self.gpu.device, &self.gpu.target_view);
+        Ok(())
+    }
+    pub(crate) fn present(&mut self, content: ContentFrame, color: Color) -> ([u8; 4], bool) {
+        let fade = self.blend.prepare(&self.gpu, &self.blitter, 0, content);
+        let mut scene = Scene::new();
+        scene.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            color,
+            None,
+            &vello::kurbo::Rect::new(
+                0.0,
+                0.0,
+                f64::from(self.gpu.width),
+                f64::from(self.gpu.height),
+            ),
+        );
+        self.gpu
+            .render(&scene, (0.0, self.gpu.height as f32), false)
+            .unwrap();
+        let output = self.gpu.device.create_texture(&TextureDescriptor {
+            label: Some("offscreen content transition proof"),
+            size: self.gpu.target.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let (image, fade) = self.blend.encode(
+            &self.blitter,
+            &mut encoder,
+            &output.create_view(&Default::default()),
+            fade,
+            content.native_ms,
+        );
+        self.gpu.queue.submit([encoder.finish()]);
+        self.blend.presented(image, fade);
+        let pixels = self.gpu.read_texture(&output).unwrap();
+        let center = 4 * ((self.gpu.height / 2 * self.gpu.width + self.gpu.width / 2) as usize);
+        (
+            pixels[center..center + 4].try_into().unwrap(),
+            fade.is_some(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    #[ignore = "requires an offscreen GPU"]
+    fn reduced_resolution_history_preserves_premultiplied_fade() {
+        let mut surface = OffscreenContent::new(64, 64);
+        let red = Color::from_rgba8(255, 0, 0, 128);
+        let green = Color::from_rgba8(0, 255, 0, 128);
+        let (before, _) = surface.present(ContentFrame::default(), red);
+        surface.blend.history = Some(BlendHistory::with_extent(
+            &surface.gpu,
+            &surface.blitter,
+            Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+        ));
+        let (outgoing, active) = surface.present(
+            ContentFrame {
+                update: ContentUpdate::Fade,
+                native_ms: 10.0,
+            },
+            green,
+        );
+        assert!(active);
+        assert_eq!(outgoing, before);
+        let (mixed, active) = surface.present(
+            ContentFrame {
+                update: ContentUpdate::Keep,
+                native_ms: 100.0,
+            },
+            green,
+        );
+        assert!(active);
+        assert_eq!(mixed[3], 128);
+        assert!(mixed[0].abs_diff(94) <= 2 && mixed[1].abs_diff(94) <= 2);
+        let (incoming, active) = surface.present(
+            ContentFrame {
+                update: ContentUpdate::Keep,
+                native_ms: 190.0,
+            },
+            green,
+        );
+        assert!(!active);
+        assert_eq!(incoming, [0, 128, 0, 128]);
+    }
 
     #[test]
     fn content_blend_clock_and_retained_texture_budget_are_bounded() {
@@ -1530,6 +2127,82 @@ mod ownership_tests {
         let (restarted, first_after_interrupt) = blend(&gpu, last, 0.0);
         assert_ne!(restarted, last);
         assert_eq!(first_after_interrupt, middle);
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    #[ignore = "requires a working Vulkan adapter; run explicitly for host tuning pixel proof"]
+    fn tuning_reconstructs_independent_premultiplied_tints_and_preserves_footer() {
+        use crate::dev_tuning::{Colors, Effects};
+        use vello::{
+            kurbo::{Affine, Rect},
+            peniko::Fill,
+        };
+        let mut gpu = pollster::block_on(Gpu::new(64, 64)).unwrap();
+        let mut lyrics = Scene::new();
+        lyrics.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            crate::timed_scene::encoded(0.5, 0.5, 6.0, 1.0),
+            None,
+            &Rect::new(8.0, 16.0, 32.0, 48.0),
+        );
+        let mut footer = Scene::new();
+        footer.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 255, 0, 128),
+            None,
+            &Rect::new(44.0, 16.0, 63.0, 48.0),
+        );
+        let render = |gpu: &mut Gpu| {
+            gpu.render_frame_with_overlay(
+                &lyrics,
+                Some(&footer),
+                (0.0, 64.0),
+                0.0,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            gpu.read_pixels().unwrap()
+        };
+        let pixel = |pixels: &[u8], width: usize, x: usize| {
+            let i = 4 * (32 * width + x);
+            <[u8; 4]>::try_from(&pixels[i..i + 4]).unwrap()
+        };
+        let defaults = render(&mut gpu);
+        let default_lyric = pixel(&defaults, 64, 20);
+        assert_eq!([default_lyric[3]; 4], default_lyric);
+        assert_eq!(pixel(&defaults, 64, 56), [0, 128, 0, 128]);
+        let colors = Colors {
+            foreground: [0.5, 0.0, 0.0],
+            glow: [0.0, 0.0, 1.0],
+        };
+        gpu.set_tuning(Effects::default(), colors);
+        let tinted = render(&mut gpu);
+        let lyric = pixel(&tinted, 64, 20);
+        assert!(lyric[0].abs_diff(27) <= 2, "{lyric:?}");
+        assert_eq!(lyric[1], 0);
+        assert!(lyric[2] > 40, "{lyric:?}");
+        assert_eq!(lyric[3], default_lyric[3]);
+        assert_eq!(pixel(&tinted, 64, 56), [0, 128, 0, 128]);
+
+        let effects = Effects {
+            sigma_scale: 1.4,
+            ..Default::default()
+        };
+        gpu.set_tuning(effects, colors);
+        let wider = render(&mut gpu);
+        assert!(pixel(&wider, 64, 38)[2] > pixel(&tinted, 64, 38)[2]);
+        gpu.resize(68, 64, 1.0).unwrap();
+        let resized = render(&mut gpu);
+        assert_eq!(pixel(&resized, 68, 38), pixel(&wider, 64, 38));
+        assert_eq!(pixel(&resized, 68, 56), [0, 128, 0, 128]);
+        gpu.resize(64, 64, 1.0).unwrap();
+        gpu.set_tuning(Effects::default(), Colors::default());
+        assert_eq!(render(&mut gpu), defaults);
     }
 
     #[test]
@@ -1897,6 +2570,29 @@ mod ownership_tests {
 #[cfg(test)]
 mod filter_work_tests {
     use super::{LYRIC_BLUR_SIGMA_SCALE, required_blur_tiers};
+
+    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
+    #[test]
+    fn feature_off_compiles_the_original_compositor() {
+        use sha2::Digest;
+        assert_eq!(
+            format!("{:x}", sha2::Sha256::digest(super::composite_source())),
+            "1a41bace61845580713269a071d3b3ad28b697dbea7914f0a204fbd55776a38a"
+        );
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    fn developer_compositor_shares_the_baked_production_path() {
+        let mut common = String::new();
+        let mut tail = super::composite_source();
+        while let Some((section, optional)) = tail.split_once("/* DEV_TUNING_BEGIN */") {
+            common.push_str(section);
+            (_, tail) = optional.split_once("/* DEV_TUNING_END */").unwrap();
+        }
+        common.push_str(tail);
+        assert_eq!(common, super::BAKED_COMPOSITE);
+    }
 
     #[test]
     fn reduced_shared_sigma_cuts_kernel_taps_at_every_supported_scale() {

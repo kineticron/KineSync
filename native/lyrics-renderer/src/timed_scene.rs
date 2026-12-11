@@ -469,11 +469,17 @@ impl TrackScene {
                     let word_y = if spicy {
                         motion.motion.y * unit
                     } else {
-                        crate::style_timing::amll_float(
-                            row.clock.word_position(time, word.start, word.end),
+                        crate::style_timing::amll_float_with_min(
+                            row.clock.word_position_with_min(
+                                time,
+                                word.start,
+                                word.end,
+                                state.timing.amll_float_min_ms,
+                            ),
                             word.start,
                             word.end,
                             background,
+                            state.timing.amll_float_min_ms,
                         ) * size
                     };
                     let word_transform = if effect.motion() {

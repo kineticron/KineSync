@@ -5,7 +5,9 @@
 @group(0) @binding(4) var<uniform> band: vec4<f32>;
 @group(0) @binding(5) var overlay: texture_2d<f32>;
 @group(0) @binding(6) var<uniform> blur: vec4<f32>;
-fn linear(c: vec3<f32>) -> vec3<f32> {
+/* DEV_TUNING_BEGIN */struct LyricTint { foreground: vec4<f32>, glow: vec4<f32> }
+@group(0) @binding(7) var<uniform> tint: LyricTint;
+/* DEV_TUNING_END */fn linear(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
 fn padded(t: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
@@ -40,12 +42,18 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         var alpha=color.r;
         // Actual glyph emission in the existing near/far Gaussian bases. The
         // 24px padded shared protected envelope exceeds the far kernel's 3 sigma.
-        if (flags & 4u) != 0u && d <= 24.0 * band.w {
+        if (flags & 4u) != 0u && d <= 24.0 * band.w/* DEV_TUNING_BEGIN */ + blur.y/* DEV_TUNING_END */ {
             let glow=clamp(reconstructed(near,gid.xy).g+reconstructed(far,gid.xy).b,0.0,1.0);
             alpha=alpha+glow*(1.0-alpha);
         }
-        color=vec4<f32>(alpha);
-    }
+/* DEV_TUNING_BEGIN */        if tint.foreground.a > 0.0 {
+            let coverage=color.r;
+            let glow_coverage=alpha-coverage;
+            color=vec4<f32>(linear(tint.foreground.rgb)*coverage + linear(tint.glow.rgb)*glow_coverage, alpha);
+        } else {
+/* DEV_TUNING_END */        color=vec4<f32>(alpha);
+/* DEV_TUNING_BEGIN */        }
+/* DEV_TUNING_END */    }
     // Attribution is ordinary RGBA, outside the lyric emission and blur passes.
     let footer = textureLoad(overlay, gid.xy, 0);
     let foreground = vec4<f32>(linear(footer.rgb) * footer.a, footer.a);

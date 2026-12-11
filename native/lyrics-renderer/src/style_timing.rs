@@ -1,5 +1,32 @@
 //! Source-equivalent Spicy/AMLL timing math (AGPL-3.0-only source helpers).
 //! Live integration is controlled by the separately measured appearance policy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    all(kinesync_development_build, feature = "dev-live-tuning"),
+    derive(Deserialize)
+)]
+#[cfg_attr(
+    all(kinesync_development_build, feature = "dev-live-tuning"),
+    serde(default, deny_unknown_fields)
+)]
+pub(crate) struct VisualTiming {
+    pub spicy_emphasis_end_lead_ms: f64,
+    pub spicy_row_opacity_ms: f64,
+    pub amll_row_opacity_ms: f64,
+    pub amll_float_min_ms: f64,
+}
+
+impl Default for VisualTiming {
+    fn default() -> Self {
+        Self {
+            spicy_emphasis_end_lead_ms: 250.0,
+            spicy_row_opacity_ms: 200.0,
+            amll_row_opacity_ms: 400.0,
+            amll_float_min_ms: 1000.0,
+        }
+    }
+}
+
 const SPICY_SCALE: Curve = Curve {
     xs: &[0.0, 0.7, 1.0],
     ys: &[0.95, 1.0505, 1.0],
@@ -192,9 +219,13 @@ impl WordState {
     /// Reveal-only stage uses the same source progress without evaluating springs
     /// or allocating motion buffers in the frame loop.
     pub fn advance_fill(&mut self, time: f64) {
+        self.advance_fill_with_lead(time, VisualTiming::default().spicy_emphasis_end_lead_ms);
+    }
+
+    pub(crate) fn advance_fill_with_lead(&mut self, time: f64, emphasis_lead_ms: f64) {
         let word = self.spec;
         let end = if word.emphasized {
-            word.end - 250.0
+            word.end - emphasis_lead_ms
         } else {
             word.end
         };
@@ -222,12 +253,16 @@ impl WordState {
         }
     }
     pub fn advance(&mut self, time: f64, dt: f64) {
+        self.advance_with_lead(time, dt, VisualTiming::default().spicy_emphasis_end_lead_ms);
+    }
+
+    pub(crate) fn advance_with_lead(&mut self, time: f64, dt: f64, emphasis_lead_ms: f64) {
         let word = self.spec;
         let snap = self.previous_position < 0.0
             || time < self.previous_position
             || (time - self.previous_position).abs() > 1000.0;
         let end = if word.emphasized {
-            word.end - 250.0
+            word.end - emphasis_lead_ms
         } else {
             word.end
         };
@@ -318,10 +353,26 @@ pub fn bezier(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
     3.0 * (1.0 - t).powi(2) * t * y1 + 3.0 * (1.0 - t) * t * t * y2 + t * t * t
 }
 pub fn amll_float(position: f64, start: f64, end: f64, background: bool) -> f64 {
+    amll_float_with_min(
+        position,
+        start,
+        end,
+        background,
+        VisualTiming::default().amll_float_min_ms,
+    )
+}
+
+pub(crate) fn amll_float_with_min(
+    position: f64,
+    start: f64,
+    end: f64,
+    background: bool,
+    minimum_ms: f64,
+) -> f64 {
     -0.05
         * if background { 2.0 } else { 1.0 }
         * bezier(
-            (position - start) / (end - start).max(1000.0),
+            (position - start) / (end - start).max(minimum_ms),
             0.0,
             0.0,
             0.58,
@@ -426,10 +477,27 @@ impl FloatClock {
         }
     }
     pub fn word_position(&self, position: f64, start: f64, end: f64) -> f64 {
+        self.word_position_with_min(
+            position,
+            start,
+            end,
+            VisualTiming::default().amll_float_min_ms,
+        )
+    }
+
+    pub(crate) fn word_position_with_min(
+        &self,
+        position: f64,
+        start: f64,
+        end: f64,
+        minimum_ms: f64,
+    ) -> f64 {
         if self.active {
             position
         } else {
-            self.release_position.min(start + (end - start).max(1000.0)) - self.elapsed
+            self.release_position
+                .min(start + (end - start).max(minimum_ms))
+                - self.elapsed
         }
     }
 }
@@ -588,6 +656,40 @@ mod tests {
         }
         eprintln!("source AMLL maximum numeric delta: {max_delta}");
     }
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    #[test]
+    fn tuned_timing_changes_presentation_with_fixed_source_intervals() {
+        let spec = WordSpec {
+            start: 1000.0,
+            end: 1300.0,
+            emphasized: true,
+            letters: 3,
+        };
+        let mut fill = WordState::new(spec);
+        let mut motion = WordState::new(spec);
+        fill.advance_fill_with_lead(1100.0, 0.0);
+        motion.advance_with_lead(1100.0, 0.016, 0.0);
+        assert!(fill.motion.gradient < 1.0);
+        assert_eq!(fill.motion.gradient, motion.motion.gradient);
+        fill.advance_fill_with_lead(1100.0, 250.0);
+        assert_eq!(fill.motion.gradient, 1.0);
+        motion.advance_with_lead(1001.0, 0.016, 500.0);
+        assert!(motion.motion.gradient.is_finite());
+        assert_eq!(
+            (motion.spec().start, motion.spec().end),
+            (spec.start, spec.end)
+        );
+
+        let mut clock = FloatClock::default();
+        clock.advance(true, 2500.0, 0.0);
+        clock.advance(false, 2500.0, 50.0);
+        let value = |minimum| {
+            let position = clock.word_position_with_min(2500.0, spec.start, spec.end, minimum);
+            amll_float_with_min(position, spec.start, spec.end, false, minimum)
+        };
+        assert_ne!(value(500.0), value(1800.0));
+    }
+
     #[test]
     fn motion_update_reuses_all_buffers_with_no_allocations() {
         let mut state = WordState::new(WordSpec {

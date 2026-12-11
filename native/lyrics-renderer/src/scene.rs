@@ -1,4 +1,5 @@
 //! Shape whole lines once. Frames reuse encoded white glyph scenes and byte-range clips.
+use crate::typography::GeometryTuning;
 use crate::{Line, progress};
 use parley::{
     Alignment, AlignmentOptions, FontFamily, FontWeight, LayoutContext, LineHeight,
@@ -129,6 +130,7 @@ pub struct TrackScene {
     diagnostics_json: Option<Vec<u8>>,
     fonts: Option<crate::typography::Fonts>,
     settings: Option<crate::typography::Settings>,
+    geometry_tuning: GeometryTuning,
     pub(crate) scale: f32,
     pub plain_preparations: usize,
     pub detailed_preparations: usize,
@@ -520,6 +522,7 @@ fn row_voice_boxes(
     scale: f32,
     settings: Option<&crate::typography::Settings>,
     font_size: f32,
+    tuning: GeometryTuning,
 ) -> Vec<crate::typography::VoiceBox> {
     let Some(settings) = settings else {
         let text_width = if width < height {
@@ -552,14 +555,14 @@ fn row_voice_boxes(
     let Some(lead_voice) = line.paint.as_ref() else {
         return Vec::new();
     };
-    let lead = settings.row_voice(width, scale, lead_voice);
+    let lead = settings.tuned_row_voice(width, scale, lead_voice, tuning);
     line.voices()
         .enumerate()
         .map(|(index, source)| {
             if index == 0 {
                 lead.clone()
             } else {
-                settings.background_voice(source, &lead.geometry, scale)
+                settings.tuned_background_voice(source, &lead.geometry, scale, tuning)
             }
         })
         .collect()
@@ -612,9 +615,36 @@ impl TrackScene {
         credits: Option<&crate::live::Credits>,
         fonts: &mut crate::typography::Fonts,
     ) -> Result<Self, Error> {
+        Self::with_fonts_geometry(
+            lines,
+            width,
+            height,
+            scale,
+            settings,
+            credits,
+            fonts,
+            GeometryTuning::default(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit layout geometry and font inputs"
+    )]
+    pub(crate) fn with_fonts_geometry(
+        lines: Vec<Line>,
+        width: u32,
+        height: u32,
+        scale: f32,
+        settings: Option<&crate::typography::Settings>,
+        credits: Option<&crate::live::Credits>,
+        fonts: &mut crate::typography::Fonts,
+        tuning: GeometryTuning,
+    ) -> Result<Self, Error> {
         let Some(settings) = settings else {
-            let mut track =
-                Self::with_fonts_eager(lines, width, height, scale, None, fonts, true, false)?;
+            let mut track = Self::with_fonts_eager(
+                lines, width, height, scale, None, fonts, true, false, tuning,
+            )?;
             track.fonts = Some(fonts.clone());
             track.cues = crate::scheduling::VisualCues::new(&track.lines);
             return Ok(track);
@@ -641,22 +671,17 @@ impl TrackScene {
                 let (start, end) = background.interval();
                 background.validate(start, end)?;
             }
-            let lead = settings.row_voice(width, scale, voice);
+            let lead = settings.tuned_row_voice(width, scale, voice, tuning);
             let mut voices = Vec::with_capacity(line.voice_count());
             for (index, source) in line.voices().enumerate() {
                 let voice_box = if index == 0 {
                     lead.clone()
                 } else {
-                    settings.background_voice(source, &lead.geometry, scale)
+                    settings.tuned_background_voice(source, &lead.geometry, scale, tuning)
                 };
                 voices.push(CachedVoice::placeholder(&voice_box));
             }
-            let height = if settings.style == crate::typography::Style::Spicy {
-                84.0
-            } else {
-                72.0
-            } * settings.font_scale
-                * scale;
+            let height = tuning.min_row_height(settings, scale);
             let mut cached_line = CachedLine {
                 voices,
                 height: height.into(),
@@ -680,10 +705,11 @@ impl TrackScene {
         let footer = credits
             .and_then(|credits| crate::credits::build(credits, settings, width, scale, fonts));
         let primary_size = settings
-            .geometry(
+            .tuned_geometry(
                 width,
                 scale,
                 lines[0].paint.as_ref().expect("validated paint"),
+                tuning,
             )
             .font_size;
         let dot_glyph = (settings.style == crate::typography::Style::Spicy)
@@ -706,6 +732,7 @@ impl TrackScene {
             diagnostics_json: None,
             fonts: Some(fonts.clone()),
             settings: Some(settings.clone()),
+            geometry_tuning: tuning,
             scale,
             plain_preparations: 0,
             detailed_preparations: 0,
@@ -787,6 +814,7 @@ impl TrackScene {
                     self.fonts.as_mut().expect("lazy fonts"),
                     detailed,
                     false,
+                    self.geometry_tuning,
                 )?;
                 self.glyph_count += prepared.glyph_count;
                 self.missing_glyphs += prepared.missing_glyphs;
@@ -884,6 +912,7 @@ impl TrackScene {
                     self.fonts.as_mut().expect("lazy fonts"),
                     false,
                     false,
+                    self.geometry_tuning,
                 )?;
                 self.glyph_count += prepared.glyph_count;
                 self.missing_glyphs += prepared.missing_glyphs;
@@ -946,6 +975,7 @@ impl TrackScene {
         fonts: &mut crate::typography::Fonts,
         detailed: bool,
         collect_diagnostics: bool,
+        tuning: GeometryTuning,
     ) -> Result<Self, Error> {
         if lines.is_empty()
             || width == 0
@@ -968,7 +998,7 @@ impl TrackScene {
             if settings.is_some() && line.paint.is_none() {
                 return Err("Style packet requires prepared voice metadata".into());
             }
-            let boxes = row_voice_boxes(line, width, height, scale, settings, font_size);
+            let boxes = row_voice_boxes(line, width, height, scale, settings, font_size, tuning);
             let mut voices = Vec::with_capacity(boxes.len());
             let mut voice_diagnostics = Vec::new();
             // Row content grows by each voice's own margin and padding box, so a
@@ -1217,12 +1247,7 @@ impl TrackScene {
             let lead_right = voices[0].right;
             let (height, top) = if let Some(settings) = settings {
                 let row_padding = f64::from(boxes[0].geometry.row_padding);
-                let min = if settings.style == crate::typography::Style::Spicy {
-                    84.0
-                } else {
-                    72.0
-                } * settings.font_scale
-                    * scale;
+                let min = tuning.min_row_height(settings, scale);
                 let height = (cursor + 2.0 * row_padding).max(f64::from(min));
                 let top = if settings.style == crate::typography::Style::Spicy {
                     (height - cursor) / 2.0
@@ -1288,6 +1313,7 @@ impl TrackScene {
             diagnostics_json: None,
             fonts: None,
             settings: None,
+            geometry_tuning: tuning,
             scale,
             plain_preparations: 0,
             detailed_preparations: 0,
@@ -1320,6 +1346,7 @@ impl TrackScene {
                     fonts,
                     false,
                     true,
+                    self.geometry_tuning,
                 )?;
                 self.diagnostics[i] = receipt.diagnostics.remove(0);
                 for (index, voice) in self.cached[i].voices.iter_mut().enumerate() {
@@ -2271,6 +2298,17 @@ impl LayoutCache {
         ))?;
         Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
     }
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    pub(crate) fn take_tuning(&mut self, key: &str) -> Option<(usize, TrackScene)> {
+        let index = self.entries.iter().position(|(stored, _)| stored == key)?;
+        self.entries.remove(index).map(|(_, scene)| (index, scene))
+    }
+
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    pub(crate) fn restore_tuning(&mut self, index: usize, key: String, scene: TrackScene) {
+        self.entries.insert(index, (key, scene));
+    }
+
     pub fn take(&mut self, key: &str) -> Option<TrackScene> {
         self.entries
             .iter()
@@ -2423,6 +2461,7 @@ mod lazy_tests {
                 &mut fonts(),
                 true,
                 false,
+                GeometryTuning::default(),
             )
             .unwrap();
             assert!(track.missing_glyphs > 0);

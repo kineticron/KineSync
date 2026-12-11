@@ -6,6 +6,7 @@ import { anchorChanged, createRustRenderIdentity, encodeRustTrack, nextVisualAnc
 import { acceptsTraceSummary, applyTraceReset, type LegacyMetrics, type TraceEvent, type TraceExport, type TraceGate, type TraceReset, type TraceUpdate } from '@/lib/rust-frame-trace';
 import { createRustLyricsGesture } from '@/lib/rust-lyrics-gesture';
 import { createRustLyricsFollow, type FollowCommand } from '@/lib/rust-lyrics-follow';
+import type { TuningConnection, TuningOwner, TuningReceipt } from '@/lib/rust-lyrics-dev-tuning-client';
 import type { ScrubPreviewSource } from '@/lib/scrub-preview';
 import type { LyricLine } from '@/types/bridge';
 import { diagnosticDimension, type PlayerPhase, type PreviewPhase, type TraceScope } from '@/lib/device-diagnostics';
@@ -26,6 +27,7 @@ type NativeApi = {
   abiVersion(): number;
   monotonicMs(): number;
   frameTraceAvailable?(): boolean;
+  devTuningAvailable?(): boolean;
   contentTransitionAvailable?(): boolean;
   startRotationTrace?(): void;
   hasRotationTrace?(): boolean;
@@ -40,15 +42,92 @@ type NativeRef = {
   fling(velocity: number, epoch: number, generation: number): Promise<void>;
   hitTest(x: number, y: number): Promise<number | { unavailable: true }>;
   exportFrameTrace?(session: string): Promise<string>;
+  getDevTuningOwner?(): Promise<TuningOwner>;
+  applyDevTuning?(sequence: number, envelope: string, session: number): Promise<TuningReceipt>;
 };
 type Props = ViewProps & { trackJson: string; active: boolean; ref?: React.Ref<NativeRef>;
   onStatus(event: { nativeEvent: NativeStatus }): void;
   diagnosticScope?: string | null;
   traceSession?: string;
   tracePanelVisible?: boolean;
+  onDevTuningOwner?(event: { nativeEvent: TuningOwner }): void;
   onFrameTrace?(event: { nativeEvent: TraceEvent }): void;
   onFrameTraceReset?(event: { nativeEvent: TraceReset }): void;
   onMetrics?(event: { nativeEvent: LegacyMetrics }): void };
+function useDevTuning(native: React.RefObject<NativeRef | null>, active: boolean, supported: boolean) {
+  if (__DEV__) {
+    const [view, setView] = useState<NativeRef | null>(null);
+    const refresh = useRef<(() => void) | undefined>(undefined);
+    const attach = useCallback((instance: NativeRef | null) => {
+      native.current = instance;
+      setView(instance);
+    }, [native]);
+    // Events can be delivered after their native view is removed. Use them as
+    // wakeups and read readiness from the current ref, instead of trusting the
+    // event's view-local session number.
+    const onOwnerChange = useCallback(() => refresh.current?.(), []);
+
+    useEffect(() => {
+      const endpoint = process.env.EXPO_PUBLIC_RUST_LIVE_TUNING_URL;
+      if (!supported || !active || !endpoint || !view?.applyDevTuning || !view.getDevTuningOwner) return;
+      const apply = view.applyDevTuning.bind(view);
+      const getOwner = view.getDevTuningOwner.bind(view);
+      let lifecycle = 0;
+      let connection: TuningConnection | undefined;
+
+      function stop() {
+        refresh.current = undefined;
+        connection?.stop();
+        connection = undefined;
+      }
+
+      function update(state: string) {
+        const request = ++lifecycle;
+        stop();
+        if (state !== 'active') return;
+        const isCurrent = () => request === lifecycle && native.current === view;
+        const reportSetup = (error: unknown) => {
+          if (isCurrent()) console.warn('Rust lyric tuning setup failed', error);
+        };
+        void import('@/lib/rust-lyrics-dev-tuning-client').then(({ connectRustLyricsDevTuning }) => {
+          if (!isCurrent()) return;
+          const current = connectRustLyricsDevTuning({
+            endpoint,
+            token: process.env.EXPO_PUBLIC_RUST_LIVE_TUNING_TOKEN,
+            apply: (sequence, envelope, session) => isCurrent()
+              ? apply(sequence, envelope, session)
+              : Promise.resolve({ sequence, status: 'disposed' }),
+            report: (revision, message) => console.warn('Rust lyric tuning', revision, message),
+          });
+          connection = current;
+          let observation = 0;
+          const readOwner = () => {
+            if (!isCurrent()) return;
+            const reading = ++observation;
+            void getOwner().then(owner => {
+              if (isCurrent() && reading === observation && Number.isSafeInteger(owner?.session) &&
+                  typeof owner?.ready === 'boolean') current.setOwner(owner);
+            }).catch(reportSetup);
+          };
+          refresh.current = readOwner;
+          readOwner();
+        }).catch(reportSetup);
+      }
+
+      const subscription = AppState.addEventListener('change', update);
+      update(AppState.currentState);
+      return () => {
+        lifecycle++;
+        subscription.remove();
+        stop();
+      };
+    }, [active, native, supported, view]);
+
+    return { ref: supported ? attach : native, onOwnerChange: supported ? onOwnerChange : undefined };
+  }
+  return { ref: native, onOwnerChange: undefined };
+}
+
 // A view can be torn down while a command is in flight during a track switch.
 // Expo rejects the stale tag; that is a lifecycle race, not a renderer failure.
 const STALE_VIEW = /Unable to find[^\n]*KineSyncRustLyricsView[^\n]*tag/i;
@@ -58,11 +137,12 @@ function loadNative(): { api: NativeApi | null; view: React.ComponentType<Props>
   if (Platform.OS !== 'ios' && Platform.OS !== 'android') return { api: null, view: null, error: 'Rust native surfaces require iOS or Android' };
   try {
     const api = requireOptionalNativeModule<NativeApi>('KineSyncRustLyrics');
-    if (!api || api.abiVersion() !== 11) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
+    if (!api || api.abiVersion() !== 12) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
     return { api, view: requireNativeViewManager<Props>('KineSyncRustLyrics'), error: '' };
   } catch (error) { return { api: null, view: null, error: `Rust module unavailable: ${String(error)}` }; }
 }
 const { api, view: NativeView, error: moduleError } = loadNative();
+const devTuningSupported = __DEV__ && Platform.OS === 'ios' && api?.devTuningAvailable?.() === true;
 const contentTransitionSupported = api?.contentTransitionAvailable?.() === true;
 const frameTraceSupported = __DEV__ && Platform.OS === 'ios' && api?.frameTraceAvailable?.() === true;
 const rotationTrace = __DEV__ && Platform.OS === 'ios' && api?.startRotationTrace && api.hasRotationTrace && api.exportRotationTrace
@@ -648,6 +728,8 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
     previewTrace.record(renderNative && !showStaticLyrics ? 'native-requested' : 'native-unavailable');
     previewTrace.record(native.current ? 'ref-present' : 'ref-absent');
   }, [packetPhase, preparedLineCount, previewTrace, rawLyrics.length, renderNative, showStaticLyrics, timedLyrics.length]);
+  const tuningSurfaceActive = !!renderNative && active && !showingFallback && !showStaticLyrics && !isDemo;
+  const tuning = useDevTuning(native, tuningSurfaceActive, devTuningSupported);
   useLayoutEffect(() => {
     if (active && albumWakeID !== null && (showingFallback || showStaticLyrics || !renderNative)) {
       onAlbumWakeReady?.(albumWakeID);
@@ -689,10 +771,11 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
         {' Choose Skia in Settings → Advanced → Lyrics renderer.'}
         {__DEV__ && visibleError ? ` ${visibleError}` : null}
       </Text> : null}
-      {renderNative ? <NativeView key={surfaceEpoch} ref={native}
+      {renderNative ? <NativeView key={surfaceEpoch} ref={tuning.ref}
         style={styles.canvas} trackJson={payload.json} active={active} onStatus={onStatus}
         {...(mainTrace ? { onLayout: diagnosticNativeLayout } : {})}
         {...(Platform.OS === 'ios' && previewDiagnosticsEnabled && (diagnosticPlayer || isDemo) ? { diagnosticScope: nativeDiagnosticToken } : {})}
+        {...(__DEV__ ? { onDevTuningOwner: tuning.onOwnerChange } : {})}
         {...(frameTraceSupported ? { traceSession, tracePanelVisible: showRustDebugOverlay, onFrameTrace, onFrameTraceReset } : {})}
         onMetrics={__DEV__ && showRustDebugOverlay && Platform.OS === 'android' ? onMetrics : undefined} /> : null}
     </View>

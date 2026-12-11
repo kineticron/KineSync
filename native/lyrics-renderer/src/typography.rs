@@ -304,13 +304,71 @@ pub struct VoiceBox {
     pub unit: f32,
     pub background: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    all(kinesync_development_build, feature = "dev-live-tuning"),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    all(kinesync_development_build, feature = "dev-live-tuning"),
+    serde(default, deny_unknown_fields)
+)]
+pub(crate) struct GeometryTuning {
+    pub text_scale: f32,
+    pub weight_scale: f32,
+    pub leading_scale: f32,
+    pub horizontal_margin_scale: f32,
+    pub row_padding_scale: f32,
+    pub row_min_scale: f32,
+    pub background_spacing_scale: f32,
+}
+
+impl Default for GeometryTuning {
+    fn default() -> Self {
+        Self {
+            text_scale: 1.0,
+            weight_scale: 1.0,
+            leading_scale: 1.0,
+            horizontal_margin_scale: 1.0,
+            row_padding_scale: 1.0,
+            row_min_scale: 1.0,
+            background_spacing_scale: 1.0,
+        }
+    }
+}
+
+impl GeometryTuning {
+    pub(crate) fn min_row_height(self, settings: &Settings, dpr: f32) -> f32 {
+        (if settings.style == Style::Spicy {
+            84.0
+        } else {
+            72.0
+        }) * settings.font_scale
+            * dpr
+            * self.text_scale
+            * self.leading_scale
+            * self.row_min_scale
+    }
+}
+
 impl Settings {
     pub fn geometry(&self, width: u32, dpr: f32, voice: &PaintVoice) -> Geometry {
+        self.tuned_geometry(width, dpr, voice, GeometryTuning::default())
+    }
+
+    pub(crate) fn tuned_geometry(
+        &self,
+        width: u32,
+        dpr: f32,
+        voice: &PaintVoice,
+        tuning: GeometryTuning,
+    ) -> Geometry {
         let w = width as f32 / dpr;
         let spicy = self.style == Style::Spicy;
         let font = (if spicy || self.landscape { 32.0 } else { 36.0 })
             * self.font_scale
-            * if spicy { 1.05 } else { 1.0 };
+            * if spicy { 1.05 } else { 1.0 }
+            * tuning.text_scale;
         let line = if spicy {
             44.1 * self.font_scale
         } else {
@@ -320,7 +378,7 @@ impl Settings {
             if self.landscape { 14.0 } else { 28.0 }
         } else {
             (if self.landscape { 28.0 } else { 22.0 }) + if w <= 500.0 { 20.0 } else { font }
-        };
+        } * tuning.horizontal_margin_scale;
         let lane = (w - 2.0 * padding).max(1.0)
             * if spicy {
                 if self.landscape { 0.9 } else { 0.88 }
@@ -346,18 +404,29 @@ impl Settings {
         };
         Geometry {
             font_size: font * dpr,
-            line_height: line * dpr,
-            weight: if spicy { 700.0 } else { 800.0 },
+            line_height: line * dpr * tuning.text_scale * tuning.leading_scale,
+            weight: (if spicy { 700.0 } else { 800.0 }) * tuning.weight_scale,
             lane_width: lane * dpr,
             text_width: text.max(1.0) * dpr,
             x: x * dpr,
-            row_padding: if spicy { 12.0 * dpr } else { font * 0.4 * dpr },
+            row_padding: (if spicy { 12.0 * dpr } else { font * 0.4 * dpr })
+                * tuning.row_padding_scale,
             right,
         }
     }
     /// Lead row voice: no extra margin, padding or voice alpha.
     pub fn row_voice(&self, width: u32, dpr: f32, voice: &PaintVoice) -> VoiceBox {
-        let geometry = self.geometry(width, dpr, voice);
+        self.tuned_row_voice(width, dpr, voice, GeometryTuning::default())
+    }
+
+    pub(crate) fn tuned_row_voice(
+        &self,
+        width: u32,
+        dpr: f32,
+        voice: &PaintVoice,
+        tuning: GeometryTuning,
+    ) -> VoiceBox {
+        let geometry = self.tuned_geometry(width, dpr, voice, tuning);
         VoiceBox {
             unit: geometry.font_size,
             margin_top: 0.0,
@@ -373,6 +442,16 @@ impl Settings {
     /// 0.7x leading, the parent weight, 0.3em top margin, 0.2em inner padding
     /// and a 0.4 container opacity. Both keep the parent row's duet alignment.
     pub fn background_voice(&self, voice: &PaintVoice, lead: &Geometry, dpr: f32) -> VoiceBox {
+        self.tuned_background_voice(voice, lead, dpr, GeometryTuning::default())
+    }
+
+    pub(crate) fn tuned_background_voice(
+        &self,
+        voice: &PaintVoice,
+        lead: &Geometry,
+        dpr: f32,
+        tuning: GeometryTuning,
+    ) -> VoiceBox {
         let spicy = self.style == Style::Spicy;
         let font_size = lead.font_size * if spicy { 0.75 } else { 0.7 };
         let line_height = lead.line_height * if spicy { 0.62 } else { 0.7 };
@@ -398,14 +477,18 @@ impl Settings {
                 3.0 * dpr
             } else {
                 lead.font_size * 0.3
-            },
-            padding: if spicy { 0.0 } else { font_size * 0.2 },
+            } * tuning.background_spacing_scale,
+            padding: (if spicy { 0.0 } else { font_size * 0.2 }) * tuning.background_spacing_scale,
             alpha: if spicy { 1.0 } else { 0.4 },
             background: true,
             geometry: Geometry {
                 font_size,
                 line_height,
-                weight: if spicy { 500.0 } else { lead.weight },
+                weight: if spicy {
+                    500.0 * tuning.weight_scale
+                } else {
+                    lead.weight
+                },
                 lane_width: lead.lane_width,
                 text_width,
                 x,

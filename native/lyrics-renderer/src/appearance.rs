@@ -43,6 +43,7 @@ pub struct RowState {
 }
 #[derive(Default)]
 pub struct AppearanceState {
+    pub(crate) timing: style_timing::VisualTiming,
     pub(crate) rows: std::collections::BTreeMap<usize, RowState>,
     line_count: usize,
     pub(crate) interlude: crate::interlude::InterludeState,
@@ -50,6 +51,29 @@ pub struct AppearanceState {
     playing: bool,
 }
 impl AppearanceState {
+    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    pub(crate) fn retime(
+        &mut self,
+        timing: style_timing::VisualTiming,
+        spicy: bool,
+        native_ms: f64,
+    ) {
+        let duration = |t: style_timing::VisualTiming| {
+            if spicy {
+                t.spicy_row_opacity_ms
+            } else {
+                t.amll_row_opacity_ms
+            }
+        };
+        if duration(self.timing) != duration(timing) {
+            for row in self.rows.values_mut() {
+                row.from_outer = row.outer;
+                row.outer_start = native_ms;
+            }
+        }
+        self.timing = timing;
+    }
+
     pub fn reset(&mut self) {
         self.rows.clear();
         self.interlude.reset();
@@ -208,8 +232,12 @@ impl AppearanceState {
                 row.target_outer = target;
                 row.outer_start = native_ms;
             }
-            let fraction =
-                ((native_ms - row.outer_start) / if spicy { 200.0 } else { 400.0 }).clamp(0.0, 1.0);
+            let duration = if spicy {
+                self.timing.spicy_row_opacity_ms
+            } else {
+                self.timing.amll_row_opacity_ms
+            };
+            let fraction = ((native_ms - row.outer_start) / duration).clamp(0.0, 1.0);
             let eased = if spicy {
                 style_timing::bezier(fraction, 0.61, 1.0, 0.88, 1.0)
             } else {
@@ -221,9 +249,16 @@ impl AppearanceState {
                 for voice in &mut row.voices {
                     for word in &mut voice.words {
                         if effect.motion() {
-                            word.advance(time, dt);
+                            word.advance_with_lead(
+                                time,
+                                dt,
+                                self.timing.spicy_emphasis_end_lead_ms,
+                            );
                         } else {
-                            word.advance_fill(time);
+                            word.advance_fill_with_lead(
+                                time,
+                                self.timing.spicy_emphasis_end_lead_ms,
+                            );
                         }
                     }
                 }
@@ -272,8 +307,15 @@ impl AppearanceState {
                 } else {
                     row.voices.iter().any(|voice| {
                         voice.words.iter().any(|w| {
-                            row.clock.word_position(time, w.spec().start, w.spec().end)
-                                > w.spec().start
+                            let word = w.spec();
+                            row.clock.word_position_with_min(
+                                time,
+                                word.start,
+                                word.end,
+                                self.timing
+                                    .amll_float_min_ms
+                                    .max(style_timing::VisualTiming::default().amll_float_min_ms),
+                            ) > word.start
                         })
                     })
                 };

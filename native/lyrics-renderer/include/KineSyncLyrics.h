@@ -23,13 +23,14 @@ typedef struct {
   uint32_t visible_changes;
 } KRMetrics;
 uint32_t kr_abi_version(void);
-/* ABI 11 makes manual release carry its monotonic clock, defines the fling
+/* ABI 12 adds the developer tuning capability and apply calls.
+   ABI 11 makes manual release carry its monotonic clock, defines the fling
    recapture return and requires a ready anchored layout for release recapture.
    ABI 10 added footer hit targets and static empty packets. ABI9 added idle-frame
    scheduling metrics and a resume display step.
    Schema6 includes background voices. The ABI is the client compatibility gate. */
 /* Native owner retains CAMetalLayer (iOS) or acquired ANativeWindow (Android)
-   until kr_destroy completes. Same ABI11 contract on both platforms. */
+   until kr_destroy completes. Same ABI12 contract on both platforms. */
 uint64_t kr_create(void *retained_native_surface, uint32_t width, uint32_t height, float scale);
 /* ABI8: font bytes copied once before the first track; immutable owner font set. */
 int32_t kr_set_fonts(uint64_t handle, const uint8_t *regular, size_t regular_length, const uint8_t *bold, size_t bold_length);
@@ -53,6 +54,14 @@ int32_t kr_hit_test(uint64_t handle, double x_logical_points, double y_logical_p
 /* ABI9: resume_step_ms is one display interval on waking, zero otherwise. */
 int32_t kr_render(uint64_t handle, double target_native_ms, double sampled_native_ms, double resume_step_ms);
 int32_t kr_metrics(uint64_t handle, KRMetrics *out);
+/* Debug owner-worker API. Availability is false without dev-live-tuning.
+   Apply takes up to 8192 UTF-8 bytes, retains no pointers, and uses a monotonic
+   sequence independent of playback. now_native_ms uses the display clock.
+   0 applied, 1 stale, 2 retry after a present, 3 unavailable, -1 rejected.
+   Read kr_copy_error on the calling worker immediately after rejection. */
+bool kr_dev_tuning_available(void);
+int32_t kr_apply_dev_tuning(uint64_t handle, uint64_t sequence, double now_native_ms,
+                            const uint8_t *bytes, size_t length);
 /* Additive developer API. Available is false without dev-frame-trace.
    Set 0 succeeds, 1 means unavailable. Render returns the kr_render status
    when available and is a no-op returning 1 without the feature.
