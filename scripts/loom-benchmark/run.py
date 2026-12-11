@@ -183,9 +183,16 @@ def metro(source, variant, path):
         "EXPO_NO_TELEMETRY": "1",
         "KINESYNC_ISOLATED_LYRICS_LAB": "1",
         "KINESYNC_RENDERER": "loom" if variant == "loom" else "fabric",
+        "KINESYNC_PRIVATE_ROOT": str(source),
+        "NODE_OPTIONS": "--require=" + str(Path(__file__).resolve().parent / "retain-node-cleanup.cjs"),
+        "HOME": str(source / ".benchmark-private/home"),
+        "TMPDIR": str(source / ".benchmark-private/tmp"),
+        "TMP": str(source / ".benchmark-private/tmp"),
+        "TEMP": str(source / ".benchmark-private/tmp"),
+        "npm_config_cache": str(source / ".benchmark-private/npm-cache"),
     }
     with path.open("wb") as log, subprocess.Popen(
-        ["node", "node_modules/expo/bin/cli", "start", "--dev-client", "--localhost", "--port", str(PORT), "--offline"],
+        ["node", "node_modules/expo/bin/cli", "start", "--dev-client", "--localhost", "--port", str(PORT)],
         cwd=source / "ExpoLyrics", env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
     ) as process:
         def online():
@@ -247,7 +254,7 @@ def frame_trace(directory):
                 raise RuntimeError("The finalized Perfetto trace is empty")
 
 
-def run_trial(directory, source, apk, variant, index):
+def run_trial(directory, source, apk, variant, index, *, proof_only=False):
     directory.mkdir()
     with apk.open("rb") as stream:
         apk_hash = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -282,48 +289,59 @@ def run_trial(directory, source, apk, variant, index):
                 active = poll(lambda: proof(native_events(), after=boundaries["initial"], exclude_view=initial["view"], position=6000),
                               "the 100-line measurement view")
                 write_json(directory / "portrait-evidence.json", screenshot(directory / "portrait.png"))
-                capture(directory / "meminfo-before.txt", shell, "dumpsys", "meminfo", APP)
-                with frame_trace(directory) as window:
-                    trace_start = time.monotonic()
-                    shell("dumpsys", "gfxinfo", APP, "reset")
-                    window["workload_start_ns"] = device_boottime_ns()
-                    time.sleep(3)
-                    shell("input", "swipe", "540", "1450", "540", "620", "420")
-                    time.sleep(1)
-                    shell("input", "swipe", "540", "620", "540", "1450", "420")
-                    time.sleep(2)
-                    scrolls = [row for row in native_events() if row["state"] == "scroll" and row["view"] == active["view"]
-                               and row["generation"] == active["generation"]]
-                    write_json(directory / "scroll.json", scrolls)
-                    if {row["direction"] for row in scrolls} != {"1", "-1"}:
-                        raise RuntimeError("Both swipe directions must reach the native Rust scroll path")
-                    boundaries["seek"] = len(native_events())
-                    launch(lab_url(run_id, 38000), directory / "seek.txt")
-                    seek = poll(lambda: proof(native_events(), after=boundaries["seek"], required_view=active["view"], position=38000),
-                                "a native seek anchor on the same fixture view", seconds=12)
-                    time.sleep(3)
-                    boundaries["fixture_remount"] = len(native_events())
-                    launch(lab_url(f"remount-{index}", 81000), directory / "fixture-remount.txt")
-                    remount = poll(lambda: proof(native_events(), after=boundaries["fixture_remount"], exclude_view=active["view"], position=81000),
-                                   "native proof from the remounted fixture", seconds=12)
-                    time.sleep(3)
-                    boundaries["rotation"] = len(native_events())
-                    shell("wm", "user-rotation", "lock", "1")
-                    time.sleep(4)
-                    write_json(directory / "landscape-evidence.json", screenshot(directory / "landscape.png", landscape=True))
-                    boundaries["completion"] = len(native_events())
-                    finished = poll(lambda: proof(native_events(), after=boundaries["rotation"],
-                                                  samples_after=boundaries["completion"], landscape=True),
-                                    "fresh presents on the current landscape view", seconds=12)
-                    window["workload_end_ns"] = device_boottime_ns()
-                    if time.monotonic() - trace_start >= 50:
-                        raise RuntimeError("Workload exceeded its FrameTimeline capture window")
-                    capture(directory / "gfxinfo.txt", shell, "dumpsys", "gfxinfo", APP, "framestats")
-                    capture(directory / "surfaceflinger-layers.txt", shell, "dumpsys", "SurfaceFlinger", "--list")
-                    capture(directory / "surfaceflinger.txt", shell, "dumpsys", "SurfaceFlinger")
-                capture(directory / "meminfo-after.txt", shell, "dumpsys", "meminfo", APP)
-                write_json(directory / "native-phase-boundaries.json", boundaries)
-                write_json(directory / "native-proof.json", {"initial": active, "seek": seek, "fixture_remount": remount, "completion": finished})
+                if proof_only:
+                    rows = native_events()
+                    if any(row["state"] == "error" for row in rows):
+                        raise RuntimeError("Native error during pair initialization gate")
+                    fresh = proof(rows, after=boundaries["initial"], exclude_view=initial["view"], position=6000)
+                    if not fresh:
+                        raise RuntimeError("Presentation proof lost before pair gate completion")
+                    write_json(directory / "init-presentation-proof.json", fresh)
+                    shell("am", "force-stop", APP)
+                    shell("wm", "user-rotation", "lock", "0")
+                else:
+                    capture(directory / "meminfo-before.txt", shell, "dumpsys", "meminfo", APP)
+                    with frame_trace(directory) as window:
+                        trace_start = time.monotonic()
+                        shell("dumpsys", "gfxinfo", APP, "reset")
+                        window["workload_start_ns"] = device_boottime_ns()
+                        time.sleep(3)
+                        shell("input", "swipe", "540", "1450", "540", "620", "420")
+                        time.sleep(1)
+                        shell("input", "swipe", "540", "620", "540", "1450", "420")
+                        time.sleep(2)
+                        scrolls = [row for row in native_events() if row["state"] == "scroll" and row["view"] == active["view"]
+                                   and row["generation"] == active["generation"]]
+                        write_json(directory / "scroll.json", scrolls)
+                        if {row["direction"] for row in scrolls} != {"1", "-1"}:
+                            raise RuntimeError("Both swipe directions must reach the native Rust scroll path")
+                        boundaries["seek"] = len(native_events())
+                        launch(lab_url(run_id, 38000), directory / "seek.txt")
+                        seek = poll(lambda: proof(native_events(), after=boundaries["seek"], required_view=active["view"], position=38000),
+                                    "a native seek anchor on the same fixture view", seconds=12)
+                        time.sleep(3)
+                        boundaries["fixture_remount"] = len(native_events())
+                        launch(lab_url(f"remount-{index}", 81000), directory / "fixture-remount.txt")
+                        remount = poll(lambda: proof(native_events(), after=boundaries["fixture_remount"], exclude_view=active["view"], position=81000),
+                                       "native proof from the remounted fixture", seconds=12)
+                        time.sleep(3)
+                        boundaries["rotation"] = len(native_events())
+                        shell("wm", "user-rotation", "lock", "1")
+                        time.sleep(4)
+                        write_json(directory / "landscape-evidence.json", screenshot(directory / "landscape.png", landscape=True))
+                        boundaries["completion"] = len(native_events())
+                        finished = poll(lambda: proof(native_events(), after=boundaries["rotation"],
+                                                      samples_after=boundaries["completion"], landscape=True),
+                                        "fresh presents on the current landscape view", seconds=12)
+                        window["workload_end_ns"] = device_boottime_ns()
+                        if time.monotonic() - trace_start >= 50:
+                            raise RuntimeError("Workload exceeded its FrameTimeline capture window")
+                        capture(directory / "gfxinfo.txt", shell, "dumpsys", "gfxinfo", APP, "framestats")
+                        capture(directory / "surfaceflinger-layers.txt", shell, "dumpsys", "SurfaceFlinger", "--list")
+                        capture(directory / "surfaceflinger.txt", shell, "dumpsys", "SurfaceFlinger")
+                    capture(directory / "meminfo-after.txt", shell, "dumpsys", "meminfo", APP)
+                    write_json(directory / "native-phase-boundaries.json", boundaries)
+                    write_json(directory / "native-proof.json", {"initial": active, "seek": seek, "fixture_remount": remount, "completion": finished})
         except Exception:
             with (directory / "failure.png").open("wb") as stream:
                 subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=stream, check=False, timeout=10)
@@ -336,9 +354,62 @@ def run_trial(directory, source, apk, variant, index):
             write_json(directory / "native-events.json", final_events)
         if any(row["state"] == "error" for row in final_events):
             raise RuntimeError("Rust reported a native error during the measured trial")
+        if proof_only:
+            return
         if not proof(final_events, after=boundaries["rotation"],
                      samples_after=boundaries["completion"], landscape=True):
             raise RuntimeError("The current landscape view lost native proof before trial completion")
+
+
+def validate_pair_inputs(output, paths, apk_dir):
+    """Verify both variant source overlays and exact invocation H before device actions."""
+    import importlib.util
+    harness_root = Path(__file__).resolve().parents[2]
+    helper_path = harness_root / "scripts/loom-benchmark/android-pair-policy.py"
+    spec = importlib.util.spec_from_file_location("android_pair_provenance", helper_path)
+    pair = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pair)
+    expected_harness = os.environ.get("KINESYNC_EXPECTED_HARNESS_SHA", "")
+    policy_bytes = (harness_root / "scripts/loom-benchmark/android-pair-policy.json").read_bytes()
+    patch = (harness_root / "scripts/loom-benchmark/android-pair-policy.patch").read_bytes()
+    child_bytes = (harness_root / "scripts/loom-benchmark/android-pair-child.json").read_bytes()
+    policy = pair.provenance(harness_root, expected_harness, policy_bytes, patch, child_bytes)
+    for path in (Path(__file__).resolve(), helper_path,
+                 harness_root / "scripts/loom-benchmark/android-pair-policy.json",
+                 harness_root / "scripts/loom-benchmark/android-pair-policy.patch",
+                 harness_root / "scripts/loom-benchmark/android-pair-child.json"):
+        if path.is_symlink() or path.read_bytes() != pair.git(
+                harness_root, "show", expected_harness + ":" + str(path.relative_to(harness_root))):
+            raise RuntimeError("executed gate dependency differs from committed H")
+    for variant in ("baseline", "loom"):
+        record = policy["variants"][variant]
+        source = paths[variant]
+        head = pair.git(source, "rev-parse", "HEAD").decode().strip()
+        if head != record["source_sha"] or pair.parents(source, head) != record["parents"]:
+            raise RuntimeError("immutable original source identity mismatch")
+        actual_receipt = pair.strict_json((output / f"{variant}-metro/android-pair-policy.json").read_bytes())
+        expected = pair.receipt(policy, policy_bytes, variant, expected_harness, helper_path.read_bytes())
+        build = {}
+        for line in (output / f"{variant}-build-info.txt").read_text().splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                if key in build:
+                    raise RuntimeError("Duplicate build receipt field")
+                build[key] = value
+        pair.validate_receipts(actual_receipt, build, expected, head, expected_harness)
+        gpu_path = source / pair.GPU
+        if gpu_path.is_symlink() or not gpu_path.is_file():
+            raise RuntimeError("Metro GPU must be a regular file")
+        pair.validate_checkout(source, head)
+        original = pair.git(source, "show", head + ":" + pair.GPU)
+        pair.validate_result(original, gpu_path.read_bytes(), patch, policy, variant)
+        changes = pair.git(source, "diff", "HEAD", "--name-only").decode().splitlines()
+        if changes != [pair.GPU]:
+            raise RuntimeError("Unexpected tracked Metro source changes")
+        apk = apk_dir / variant / f"{variant}.apk"
+        with apk.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        write_json(output / f"{variant}-validated-input.json", dict(expected, apk_sha256=digest))
 
 
 def main():
@@ -348,6 +419,7 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     paths = {variant: getattr(args, variant).resolve() for variant in set(ORDER)}
+    validate_pair_inputs(args.output, paths, args.apk_dir)
     shell("wm", "size", "1080x1920")
     shell("wm", "density", "420")
     for name, words in {
@@ -369,12 +441,28 @@ def main():
     if not session or not identity:
         raise RuntimeError("Could not identify the single emulator")
     write_json(args.output / "emulator-identity.json", {"avd": session, "boot_id": identity, "order": ORDER})
+    run_pair(args.output, paths, args.apk_dir, identity)
+
+
+def run_pair(output, paths, apk_dir, identity):
+    # Both sides use exactly the same install, Metro prime, cold process and
+    # presentation proof path. This warms both sides before any timed trial.
+    for variant in ("baseline", "loom"):
+        if text_shell("cat", "/proc/sys/kernel/random/boot_id").strip() != identity:
+            raise RuntimeError("The emulator changed before pair gate completion")
+        run_trial(output / f"gate-{variant}", paths[variant],
+                  apk_dir / variant / f"{variant}.apk", variant, 0, proof_only=True)
+    write_json(output / "pair-init-gate.json", {
+        "baseline": "PASS", "loom": "PASS",
+        "cache_condition": "both sides gate-warmed, each trial reinstalls and Metro-primes before cold-process launch",
+        "performance_claim": False,
+    })
     for index, variant in enumerate(ORDER, 1):
         if text_shell("cat", "/proc/sys/kernel/random/boot_id").strip() != identity:
             raise RuntimeError("The emulator changed between trials")
         print(f"Trial {index}: {variant}", flush=True)
-        run_trial(args.output / f"{index:02d}-{variant}", paths[variant],
-                  args.apk_dir / variant / f"{variant}.apk", variant, index)
+        run_trial(output / f"{index:02d}-{variant}", paths[variant],
+                  apk_dir / variant / f"{variant}.apk", variant, index)
 
 
 if __name__ == "__main__":

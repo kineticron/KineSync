@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "patch_commit": "f59b2424ee0893dbed5ccc17e4fd7deaaca39688",
+  "patch_sha256": "ef5698124581d1b3321b864c5b119a98b7863496e9e76ad62de26b6d676f5345",
+  "android_block_sha256": "fcdcb85cb32f8b9bab7750c47a74a8dea6570eb6984e138e5dfbe7101d29b41f",
+  "child_attestation_sha256": "9da2b618477696951821269c75040b50b8d5c8f20d7e63f2cfee304ed8ae9b49",
+  "variants": {
+    "baseline": {
+      "source_sha": "630b3f75146f6dad7f49cd98284f72f1d0cdc0e2",
+      "parents": [
+        "2fcd0603f1e1677931864aaf914955127fee0486"
+      ],
+      "original_blob": "f6790ce84b6fcda52ea0636410c1ede3c3cb4422",
+      "original_sha256": "64f5bc1f78d26a91f6f98c47517739c0bdbd3d4e4a0e04037096bcb88bba1afa",
+      "result_blob": "7acd91f4dc4486254f79777f7656b2f3ebb426fa",
+      "result_sha256": "c27a34e8905e734b28aab9240ef171d81e5a0717a68db9b327638bc8b64964ba"
+    },
+    "loom": {
+      "source_sha": "951b97e6036c2e5a6bf3f13df4dfbeca221ca699",
+      "parents": [
+        "011ecfd651e6b291d3fbf166e4df5db9288559dd",
+        "7cd894748e56a720d4cc22b3b7008dceaadef4f7"
+      ],
+      "original_blob": "80ea4fc38fc967cef3a2cbbb5071c815b8ed9177",
+      "original_sha256": "383c0c2dfc0a53ce3d841705a08565620c598f30782f8b164f0dedd26fd85060",
+      "result_blob": "2900a03076350d31543a6cd33e1199e174a2aaa1",
+      "result_sha256": "e0e090e010ed41df36af3d3403730bd664776bdf82982625d0391f551ca658f6"
+    }
+  }
+}

@@ -9,12 +9,24 @@ fi
 version=1.0.0
 sha256=78b86a47dfdf7697c9bd15da78983fd80da7247d6e02fc106bdf07e0388b60a8
 directory="$1/org/gradle/toolchains/foojay-resolver/$version"
+if [[ "${KINESYNC_BENCHMARK_RETAIN_OUTPUTS:-0}" == 1 ]]; then
+  test ! -e "$directory/foojay-resolver-$version.jar" || {
+    echo 'Refusing existing retained Foojay destination' >&2
+    exit 1
+  }
+fi
 mkdir -p "$directory"
 temporary=$(mktemp "$directory/.download.XXXXXX")
-trap 'rm -f -- "$temporary"' EXIT
+if [[ "${KINESYNC_BENCHMARK_RETAIN_OUTPUTS:-0}" != 1 ]]; then
+  trap 'rm -f -- "$temporary"' EXIT
+fi
 curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
   --connect-timeout 20 --max-time 180 \
   "https://plugins.gradle.org/m2/org/gradle/toolchains/foojay-resolver/$version/foojay-resolver-$version.jar" \
   --output "$temporary"
 echo "$sha256  $temporary" | sha256sum --check
-mv -- "$temporary" "$directory/foojay-resolver-$version.jar"
+if [[ "${KINESYNC_BENCHMARK_RETAIN_OUTPUTS:-0}" == 1 ]]; then
+  (set -o noclobber; cat "$temporary" > "$directory/foojay-resolver-$version.jar")
+else
+  mv -- "$temporary" "$directory/foojay-resolver-$version.jar"
+fi

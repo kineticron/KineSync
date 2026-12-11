@@ -1,0 +1,41 @@
+diff --git a/native/lyrics-renderer/src/gpu.rs b/native/lyrics-renderer/src/gpu.rs
+index f6790ce..7acd91f 100644
+--- a/native/lyrics-renderer/src/gpu.rs
++++ b/native/lyrics-renderer/src/gpu.rs
+@@ -404,6 +404,36 @@ impl Gpu {
+         required_limits.max_inter_stage_shader_variables = required_limits
+             .max_inter_stage_shader_variables
+             .min(adapter.limits().max_inter_stage_shader_variables);
++        #[cfg(target_os = "android")]
++        {
++            const REQUIRED_UNIFORM_BINDING_SIZE: u64 = 656;
++            let allowed_limits = adapter.limits();
++            if allowed_limits.max_uniform_buffer_binding_size < REQUIRED_UNIFORM_BINDING_SIZE {
++                return Err(format!(
++                    "Android GPU uniform policy unsupported on {adapter_name}: max_uniform_buffer_binding_size requested={} allowed={}",
++                    REQUIRED_UNIFORM_BINDING_SIZE, allowed_limits.max_uniform_buffer_binding_size
++                )
++                .into());
++            }
++            required_limits.max_uniform_buffer_binding_size = required_limits
++                .max_uniform_buffer_binding_size
++                .min(allowed_limits.max_uniform_buffer_binding_size);
++            let mut failures = Vec::new();
++            required_limits.check_limits_with_fail_fn(
++                &allowed_limits,
++                false,
++                |name, requested, allowed| {
++                    failures.push(format!("{name} requested={requested} allowed={allowed}"));
++                },
++            );
++            if !failures.is_empty() {
++                return Err(format!(
++                    "Android GPU limits unsupported on {adapter_name}: {}",
++                    failures.join(", ")
++                )
++                .into());
++            }
++        }
+         let (device, queue) = adapter
+             .request_device(&DeviceDescriptor {
+                 label: Some("lyrics-renderer"),

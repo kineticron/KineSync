@@ -9,9 +9,46 @@ task=$1
 variant=$2
 harness_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 harness=$(cd "$(dirname "${BASH_SOURCE[0]}")" && git rev-parse HEAD)
+: "${KINESYNC_EXPECTED_HARNESS_SHA:?Explicit coordinated invocation H is required}"
+test "$harness" = "$KINESYNC_EXPECTED_HARNESS_SHA"
 repo=$(realpath "$3")
 mkdir -p "$4"
 output=$(realpath "$4")
+# Source IDs remain original checkout IDs. Only gpu.rs may be injected.
+source_sha=$(git -C "$repo" rev-parse HEAD)
+policy="$harness_dir/scripts/loom-benchmark/android-pair-policy.json"
+patch="$harness_dir/scripts/loom-benchmark/android-pair-policy.patch"
+python3 "$harness_dir/scripts/loom-benchmark/android-pair-policy.py" \
+  --source "$repo" --variant "$variant" --expected-source "$source_sha" \
+  --harness "$harness_dir" --expected-harness "$KINESYNC_EXPECTED_HARNESS_SHA" \
+  --child "$harness_dir/scripts/loom-benchmark/android-pair-child.json" \
+  --policy "$policy" --patch "$patch" --scratch "$output/policy-staging" \
+  --evidence "$output/android-pair-policy.json"
+export KINESYNC_BENCHMARK_RETAIN_OUTPUTS=1 KINESYNC_ANDROID_RETAIN_OUTPUTS=1
+# npm and Expo may remove files internally even in otherwise fresh trees.
+# This route is deliberately blocked until the reviewed Linux guard is present.
+node_guard="$harness_dir/scripts/loom-benchmark/retain-node-cleanup.cjs"
+test -f "$node_guard" || { echo 'Reviewed Node retention guard is required' >&2; exit 1; }
+export KINESYNC_PRIVATE_ROOT="$repo"
+# Confine cooperative Node cleanup and cache writes to this fresh checkout.
+private="$repo/.benchmark-private"
+test ! -e "$private" && test ! -L "$private" || { echo 'Refusing existing private environment' >&2; exit 1; }
+mkdir "$private"
+mkdir "$private/home" "$private/tmp" "$private/npm-cache" \
+  "$private/cargo" "$private/rustup" "$private/gradle" "$private/android-user"
+export HOME="$private/home" TMPDIR="$private/tmp" TMP="$private/tmp" TEMP="$private/tmp"
+export npm_config_cache="$private/npm-cache"
+# Never inherit shared native cache homes. Keep job-owned caches after the run.
+export CARGO_HOME="$private/cargo" RUSTUP_HOME="$private/rustup"
+export GRADLE_USER_HOME="$private/gradle" ANDROID_USER_HOME="$private/android-user"
+export PATH="$CARGO_HOME/bin:$PATH"
+# All JVM startups, including the wrapper and inherited worker environments,
+# use this job-owned temp path. Do not inherit higher-precedence JVM options.
+unset JAVA_OPTS GRADLE_OPTS JDK_JAVA_OPTIONS _JAVA_OPTIONS
+export JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=\"$private/tmp\""
+export NODE_OPTIONS="--require=$node_guard"
+test ! -e "$repo/ExpoLyrics/node_modules"
+test ! -e "$repo/ExpoLyrics/android"
 cd "$repo/ExpoLyrics"
 export CI=1 EXPO_OFFLINE=1 KINESYNC_ISOLATED_LYRICS_LAB=1 KINESYNC_RENDERER=fabric
 template=58.0.16
@@ -20,7 +57,7 @@ peer_flags=(--legacy-peer-deps=false --strict-peer-deps)
 if [[ "$variant" == loom ]]; then
   export KINESYNC_RENDERER=loom
   template=58.0.35
-  echo "b4e6dd100958100e6e7ab1abd46a7e3971ecf17d11fdce308cce704a2a5ab661  ../vendor/react-native-loom-$loom_commit.tgz" | sha256sum --check
+  echo "e5534969a550cd63b299393852f5b150c860cf147dbb6b026e6ae890d0bd33dc  ../vendor/react-native-loom-$loom_commit.tgz" | sha256sum --check
 elif [[ "${BASELINE_PEER_POLICY:-strict}" == recorded-baseline ]]; then
   # The exact RC baseline has an incompatible prerelease peer range. Honor its
   # checked-in npm policy only for the explicitly configured baseline.
@@ -36,6 +73,11 @@ fi
   printf 'peer_policy=%s\ntemplate=expo-template-bare-minimum@%s\nabi=x86_64\n' "${peer_flags[*]}" "$template"
   sha256sum package-lock.json
 } > "$output/build-info.txt"
+python3 - "$output/android-pair-policy.json" <<'PINS' >> "$output/build-info.txt"
+import json, sys
+for key, value in sorted(json.load(open(sys.argv[1])).items()):
+    print("android_pair_" + key + "=" + value)
+PINS
 npm ci --ignore-scripts "${peer_flags[@]}" --no-audit --no-fund 2>&1 | tee "$output/npm.log"
 node - <<'JS' >> "$output/build-info.txt"
 const fs = require('node:fs');
@@ -64,49 +106,88 @@ cp "$harness_dir/scripts/loom-benchmark/foojay.gradle" "$output/"
 
 test ! -e android
 sdk_root=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK required}}
-sdkmanager_bin=$(command -v sdkmanager || true)
-sdkmanager_bin=${sdkmanager_bin:-$sdk_root/cmdline-tools/latest/bin/sdkmanager}
+sdk_root=$(realpath "$sdk_root")
+export ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root"
 sdk_value() { sed -nE "s/^$1[[:space:]]*=[[:space:]]*\"([0-9.]+)\".*/\1/p" node_modules/react-native/gradle/libs.versions.toml; }
 sdk=$(sdk_value compileSdk)
 tools=$(sdk_value buildTools)
 ndk=$(sdk_value ndkVersion)
 cmake=$(sed -nE 's/.*System.getenv\("CMAKE_VERSION"\) \?: "([0-9.]+)".*/\1/p' node_modules/react-native/ReactAndroid/build.gradle.kts)
 test -n "$sdk" && test -n "$tools" && test -n "$ndk" && test -n "$cmake"
-"$sdkmanager_bin" --sdk_root="$sdk_root" --list 2>&1 | tee "$output/android-sdk-catalog.log"
-# API 37 uses the dotted package name in the current catalog. Accept the
-# equivalent integer identifier when listed, without selecting a newer minor.
-sdk_package=$(awk -F '|' -v api="$sdk" '
-  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1) }
-  $1 == "platforms;android-" api ".0" { dotted = $1 }
-  $1 == "platforms;android-" api { integer = $1 }
-  END { if (dotted != "") print dotted; else if (integer != "") print integer; else exit 1 }
-' "$output/android-sdk-catalog.log") || {
-  echo "The runner SDK catalog has no base platform for compile SDK $sdk." >&2
-  exit 1
-}
+# Read installed metadata only. Missing packages need separate private staging review.
+# No SDK manager runs against the shared installation.
+python3 - "$sdk_root" "$sdk" "$tools" "$ndk" "$cmake" <<'SDK' 2>&1 | tee "$output/android-sdk.log"
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+root = Path(sys.argv[1])
+api, tools, ndk, cmake = sys.argv[2:]
+platforms = [root / "platforms" / ("android-" + api + suffix) for suffix in (".0", "")]
+platform = next((path for path in platforms if path.is_dir()), platforms[0])
+packages = [
+    (platform, "platforms;" + platform.name, None, ["android.jar"]),
+    (root / "build-tools" / tools, "build-tools;" + tools, tools, ["aapt2", "zipalign"]),
+    (root / "ndk" / ndk, "ndk;" + ndk, ndk, ["build/cmake/android.toolchain.cmake"]),
+    (root / "cmake" / cmake, "cmake;" + cmake, cmake, ["bin/cmake", "bin/ninja"]),
+]
+errors = []
+for directory, package, revision, files in packages:
+    try:
+        props = dict(
+            line.split("=", 1) for line in (directory / "source.properties").read_text().splitlines()
+            if "=" in line and not line.lstrip().startswith("#")
+        )
+        props = {key.strip(): value.strip() for key, value in props.items()}
+        metadata = ET.parse(directory / "package.xml")
+        paths = [item.attrib.get("path") for item in metadata.iter()
+                 if item.tag.rsplit("}", 1)[-1] == "localPackage"]
+        if paths != [package]:
+            raise ValueError("installed package identity mismatch")
+        if revision is not None and props.get("Pkg.Revision") != revision:
+            raise ValueError("installed revision mismatch")
+        if revision is None and (props.get("AndroidVersion.ApiLevel") != api
+                                 or props.get("AndroidVersion.CodeName", "REL") != "REL"):
+            raise ValueError("installed platform API mismatch or preview")
+        for name in files:
+            path = directory / name
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError("missing or empty " + name)
+        print("installed_input=" + package + " path=" + str(directory))
+    except (OSError, ValueError, ET.ParseError) as error:
+        errors.append(package + " (" + str(error) + ")")
+if errors:
+    for error in errors:
+        print("Missing or invalid exact SDK component: " + error, file=sys.stderr)
+    raise SystemExit("STOP: private SDK staging needs separate review, shared SDK unchanged")
+SDK
+if [[ -d "$sdk_root/platforms/android-$sdk.0" ]]; then
+  sdk_package="platforms;android-$sdk.0"
+else
+  sdk_package="platforms;android-$sdk"
+fi
 export KINESYNC_ANDROID_COMPILE_API="$sdk"
 export KINESYNC_ANDROID_COMPILE_TARGET="${sdk_package#platforms;}"
 export KINESYNC_ANDROID_COMPILE_JAR="$sdk_root/platforms/$KINESYNC_ANDROID_COMPILE_TARGET/android.jar"
 
 export ANDROID_NDK_HOME="$sdk_root/ndk/$ndk"
 export CARGO_TARGET_DIR="$RUNNER_TEMP/loom-benchmark-$variant-cargo"
+test ! -e "$CARGO_TARGET_DIR" || { echo 'Refusing existing Cargo target' >&2; exit 1; }
 {
   printf 'sdk=%s\nsdk_package=%s\ncompile_target=%s\nbuild_tools=%s\nndk=%s\ncmake=%s\n' \
     "$sdk" "$sdk_package" "$KINESYNC_ANDROID_COMPILE_TARGET" "$tools" "$ndk" "$cmake"
   java -version
 } >> "$output/build-info.txt" 2>&1
-"$sdkmanager_bin" --sdk_root="$sdk_root" --install "$sdk_package" "build-tools;$tools" "ndk;$ndk" "cmake;$cmake" 2>&1 | tee "$output/android-sdk.log"
 test -s "$KINESYNC_ANDROID_COMPILE_JAR"
 
 rustup toolchain install 1.97.0 --profile minimal 2>&1 | tee "$output/rust-toolchain.log"
 rustc +1.97.0 -vV >> "$output/build-info.txt"
 cargo +1.97.0 install cargo-ndk --version 4.1.2 --locked 2>&1 | tee "$output/cargo-ndk.log"
-bash "$repo/scripts/build-rust-lyrics-android.sh" x86_64 2>&1 | tee "$output/rust.log"
+KINESYNC_ANDROID_SOURCE_ROOT="$repo" bash "$harness_dir/scripts/build-rust-lyrics-android.sh" x86_64 2>&1 | tee "$output/rust.log"
 archive=modules/kinesync-rust-lyrics/android/src/main/jniLibs/x86_64/liblyrics_renderer.a
 test -s "$archive"
 sha256sum "$archive" >> "$output/build-info.txt"
-# The local static archive survives removing compiler intermediates.
-rm -rf -- "${CARGO_TARGET_DIR:?}"
+# Compiler intermediates remain available as retained build evidence.
 
 # Pin the template to each Expo/RN pair. Allow the template download only here.
 env -u EXPO_OFFLINE node node_modules/expo/bin/cli prebuild --platform android --no-install \
@@ -231,7 +312,8 @@ cp android/kinesync-benchmark-sdk.gradle "$output/"
   cd android
   ./gradlew --init-script "$harness_dir/scripts/loom-benchmark/foojay.gradle" \
     --init-script kinesync-benchmark-sdk.gradle --no-daemon --stacktrace --max-workers=2 \
-    '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g' \
+    "-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Djava.io.tmpdir=\"$private/tmp\"" \
+    -Pandroid.builder.sdkDownload=false \
     -PreactNativeArchitectures=x86_64 :app:verifyBenchmarkCompileSdk :app:assembleDebug
 ) 2>&1 | tee "$output/gradle.log"
 apk=android/app/build/outputs/apk/debug/app-debug.apk

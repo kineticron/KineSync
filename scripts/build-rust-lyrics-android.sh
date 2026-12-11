@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Build the static Rust archive consumed by the Android module's JNI shim.
 set -euo pipefail
-# Android builds never enable the iOS-only development tuning surface.
-export KINESYNC_RUST_BUILD_KIND=release
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(cd "${KINESYNC_ANDROID_SOURCE_ROOT:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)"
+# A harness-owned builder can compile a frozen source without invoking its script.
+test -f "${root}/native/lyrics-renderer/Cargo.toml"
+test -d "${root}/ExpoLyrics/modules/kinesync-rust-lyrics/android"
 crate="${root}/native/lyrics-renderer"
 output="${root}/ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/jniLibs"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${crate}/target}"
@@ -47,14 +48,21 @@ if ! cargo +1.97.0 ndk --version >/dev/null 2>&1; then
   echo 'Install cargo-ndk with cargo +1.97.0 install cargo-ndk --version 4.1.2 --locked.' >&2
   exit 1
 fi
-rustup target add --toolchain 1.97.0 "${triples[@]}"
 # cargo-ndk discovers crate metadata before forwarding Cargo build arguments.
 cd "${crate}"
 
-# Prevent an unsuccessful rebuild from leaving an old archive for Gradle to use.
+# Retention mode validates every ABI before any target setup or build.
 for abi in "${abis[@]}"; do
-  rm -f "${output}/${abi}/liblyrics_renderer.a"
+  if [[ "${KINESYNC_ANDROID_RETAIN_OUTPUTS:-0}" == 1 ]]; then
+    test ! -e "${output}/${abi}/liblyrics_renderer.a" || {
+      echo "Refusing existing retained archive: ${abi}" >&2
+      exit 1
+    }
+  else
+    rm -f "${output}/${abi}/liblyrics_renderer.a"
+  fi
 done
+rustup target add --toolchain 1.97.0 "${triples[@]}"
 for i in "${!abis[@]}"; do
   abi="${abis[$i]}"
   triple="${triples[$i]}"

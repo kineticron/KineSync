@@ -6,6 +6,8 @@ on:
 
 env:
   BASELINE_SHA: 630b3f75146f6dad7f49cd98284f72f1d0cdc0e2
+  LOOM_ORIGINAL_SHA: 951b97e6036c2e5a6bf3f13df4dfbeca221ca699
+  KINESYNC_EXPECTED_HARNESS_SHA: ${{ github.sha }}
   BASELINE_PEER_POLICY: recorded-baseline
 
 permissions:
@@ -40,11 +42,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: harness
+          fetch-depth: 0
           persist-credentials: false
       - name: Checkout APK source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ matrix.target == 'baseline' && env.BASELINE_SHA || github.sha }}
+          ref: ${{ matrix.target == 'baseline' && env.BASELINE_SHA || env.LOOM_ORIGINAL_SHA }}
           path: sources/${{ matrix.target }}
           persist-credentials: false
       - name: Set up Node
@@ -59,7 +62,7 @@ jobs:
       - name: Build debug APK and release Rust archive
         run: |
           set -euo pipefail
-          source_sha="$GITHUB_SHA"
+          source_sha="$LOOM_ORIGINAL_SHA"
           if [[ "$VARIANT" == baseline ]]; then source_sha="$BASELINE_SHA"; fi
           test "$(git -C "sources/$VARIANT" rev-parse HEAD)" = "$source_sha"
           mkdir -p "apks/$VARIANT"
@@ -98,6 +101,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: harness
+          fetch-depth: 0
           persist-credentials: false
       - name: Checkout baseline Metro source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -108,7 +112,7 @@ jobs:
       - name: Checkout Loom Metro source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.LOOM_ORIGINAL_SHA }}
           path: sources/loom
           persist-credentials: false
       - name: Download both APK artifacts
@@ -125,11 +129,11 @@ jobs:
           set -euo pipefail
           mkdir -p evidence
           printf 'runner_image=%s %s\nrun=%s\nharness=%s\nbaseline=%s\nloom=%s\n' \
-            "${ImageOS:-}" "${ImageVersion:-}" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$BASELINE_SHA" "$GITHUB_SHA" \
+            "${ImageOS:-}" "${ImageVersion:-}" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$BASELINE_SHA" "$LOOM_ORIGINAL_SHA" \
             > evidence/session.txt
           uname -a >> evidence/session.txt
           for variant in baseline loom; do
-            source_sha="$GITHUB_SHA"
+            source_sha="$LOOM_ORIGINAL_SHA"
             if [[ "$variant" == baseline ]]; then source_sha="$BASELINE_SHA"; fi
             test "$(git -C "sources/$variant" rev-parse HEAD)" = "$source_sha"
             (cd "downloaded/apk-$variant" && sha256sum --check "$variant.apk.sha256")
