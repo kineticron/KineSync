@@ -242,3 +242,38 @@ test('workflow pins the exact proof format without adding a native build',()=>{
 test('frame-only prologue cannot preserve a previously loaded class in x29',()=>{
  rejects(mutate('disassembly',s=>s.replace('mov w3, #1','mov x29, sp')));
 });
+
+function highBitSelectorFixture(id,selectors,allBytes){
+ const e=fixture(id);
+ for(const selector of selectors){
+  const raw=Buffer.from(selector,'ascii'),offset=e.bytes.indexOf(raw);
+  assert(offset>=0&&e.bytes[offset+raw.length]===0,'Exact synthetic selector and NUL required');
+  if(allBytes)for(let i=0;i<raw.length;i++)e.bytes[offset+i]|=0x80;
+  else e.bytes[offset]|=0x80;
+ }
+ e.sha256=hash(e.bytes);
+ for(const output of Object.values(e.outputs))output.inputSha256=e.sha256;
+ return e;
+}
+test('P1 high-bit registration bytes reject after proper object hash rebinding',()=>{
+ for(const id of [1,2])for(const allBytes of [false,true]){
+  const e=highBitSelectorFixture(id,['registerOwner:debug:ndebug:optimized:'],allBytes);
+  assert.throws(()=>validateOwner(e,id));
+  // An unrelated malformed registration cannot erase the four valid bindings.
+  assert.equal(Object.keys(validateBindings(e,id)).length,4);
+ }
+});
+test('P1 each high-bit lifecycle selector independently rejects after proper hash rebinding',()=>{
+ for(const id of [1,2])for(const selector of ['token:','begin:token:','end:token:reason:','tick:token:link:monitor:'])for(const allBytes of [false,true]){
+  const e=highBitSelectorFixture(id,[selector],allBytes);
+  assert.throws(()=>validateBindings(e,id));
+  assert.equal(validateOwner(e,id).owner,id);
+ }
+});
+test('P1 all five high-bit selectors reject in both production validators',()=>{
+ for(const id of [1,2])for(const allBytes of [false,true]){
+  const e=highBitSelectorFixture(id,['registerOwner:debug:ndebug:optimized:','token:','begin:token:','end:token:reason:','tick:token:link:monitor:'],allBytes);
+  assert.throws(()=>validateOwner(e,id));
+  assert.throws(()=>validateBindings(e,id));
+ }
+});

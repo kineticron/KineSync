@@ -227,7 +227,9 @@ function loadedReference(object,first,second){
   const available=Number(str.section.address+str.section.size-str.address),max=Math.min(available,128);
   const data=object.data(str.section,str.address,max),end=data.indexOf(0);
   need(end>0&&end<128,'Unsupported/unterminated selector bytes');
-  const selector=data.subarray(0,end).toString('ascii');
+  const selectorBytes=data.subarray(0,end);
+  need(selectorBytes.every(byte=>byte<0x80),'Non-ASCII raw selector bytes');
+  const selector=selectorBytes.toString('utf8');
   need(/^[A-Za-z:]+$/.test(selector),'Unsupported selector encoding');value={kind:'selector',value:selector};
  }
  return {destination:register(b[1]).id,value:{...value,object:object.sha256,section:slot.section.key,slot:slot.address.toString(16),load:second.address.toString(16)}};
