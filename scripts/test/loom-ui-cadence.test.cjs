@@ -107,7 +107,10 @@ int main() {
   assert(disabled.token(2)==0); disabled.begin(2,1); assert(!disabled.owners[1].active);
 }
 `;
-  for (const flags of [[], ['-DDEBUG=0'], ['-DDEBUG=1'], ['-DDEBUG=1', '-DNDEBUG'], ['-DDEBUG=0', '-O2'], ['-DDEBUG=1', '-O2']]) {
+  const macroMatrix = [[], ['-DDEBUG=0'], ['-DDEBUG=1']].flatMap(debug =>
+    [[], ['-DNDEBUG']].flatMap(ndebug => [[], ['-O2']].map(opt => [...debug, ...ndebug, ...opt])));
+  assert.equal(macroMatrix.length, 12);
+  for (const flags of macroMatrix) {
     // Retain NDEBUG identity in production but keep test assertions enabled.
     const input=path.join(dir,'check.cpp');
     const actual = body.replace('EXPECT_NDEBUG', flags.includes('-DNDEBUG') ? 'true' : 'false').replace('#include <cassert>', '#undef NDEBUG\n#include <cassert>');
