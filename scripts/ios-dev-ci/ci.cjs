@@ -88,11 +88,25 @@ function stage(name, command, args) {
   fs.appendFileSync(path.join(process.env.CI_EVIDENCE_DIR, 'stages.jsonl'), JSON.stringify(record) + '\n');
   if (result.error || result.status !== 0) throw new Error(`${name} failed: ${result.error?.message || result.signal || result.status}`);
 }
-function initialize(env = process.env) {
-  const paths = resolvePaths(env.GITHUB_WORKSPACE, env.HOME, env.RUNNER_TEMP);
+// A normal-mode manual prewarm must populate the same namespace as routine builds.
+// Custom epochs are only for the explicitly controlled cold/warm experiments.
+function cachePolicy(env = process.env) {
   const mode = env.CACHE_MODE || 'normal';
   if (!['cold', 'warm', 'normal'].includes(mode)) throw new Error('invalid cache mode');
-  const epoch = env.CACHE_EPOCH || 'routine';
+  const epoch = mode === 'normal' ? 'routine' : (env.CACHE_EPOCH || 'routine');
+  if (!/^[a-zA-Z0-9_-]{1,40}$/.test(epoch)) throw new Error('cache epoch must be 1..40 alphanumeric, dash or underscore characters');
+  return { mode, epoch };
+}
+function compilerCacheEnv() {
+  // https://ccache.dev/manual/4.14.3.html#_c_modules requires all three.
+  // Xcode emits -MMD. SDK/system headers are isolated by the exact toolchain key.
+  // Keep time macros, PCH definitions, index outputs and recent-file checks strict.
+  return { CCACHE_DIRECT: 'true', CCACHE_DEPEND: 'true', CCACHE_SLOPPINESS: 'modules' };
+}
+function initialize(env = process.env) {
+  const paths = resolvePaths(env.GITHUB_WORKSPACE, env.HOME, env.RUNNER_TEMP);
+  const { mode, epoch } = cachePolicy(env);
+  if (env.CACHE_EPOCH && env.CACHE_EPOCH !== epoch) console.log(`Normal-mode prewarm/routine cache epoch: ${epoch} (requested ${env.CACHE_EPOCH})`);
   const identity = {
     xcode: run('xcodebuild', ['-version']), sdk: run('xcrun', ['--sdk', 'iphoneos', '--show-sdk-version']),
     sdkBuild: run('xcrun', ['--sdk', 'iphoneos', '--show-sdk-build-version']),
@@ -116,6 +130,7 @@ function initialize(env = process.env) {
   const keys = cacheKeys(env.GITHUB_WORKSPACE, identity, epoch, branch);
   writeJson(path.join(paths.evidence, 'state.json'), { schema: 1, sha: env.GITHUB_SHA, run_id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, ref: branch, mode, epoch, identity, config: { ...config, rust: effectiveRust() }, paths, preexisting, keys, started_at: new Date().toISOString() });
   const vars = {
+    CACHE_MODE: mode, CACHE_EPOCH: epoch, ...compilerCacheEnv(),
     CI_EVIDENCE_DIR: paths.evidence, DERIVED_DATA_PATH: paths.derived, CCACHE_DIR: paths.ccache,
     CCACHE_BASEDIR: env.GITHUB_WORKSPACE, CCACHE_MAXSIZE: '2G', CCACHE_COMPILERCHECK: 'content',
     npm_config_cache: paths.npm, CI: '1', COCOAPODS_DISABLE_STATS: 'true', RCT_NO_LAUNCH_PACKAGER: '1',
@@ -271,4 +286,4 @@ function main(args) {
 if (require.main === module) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(error.stack); process.exitCode = 1; }
 }
-module.exports = { digestInputs, rustIdentity, resolvePaths, cacheKeys, buildArgs, config };
+module.exports = { digestInputs, rustIdentity, resolvePaths, cacheKeys, cachePolicy, compilerCacheEnv, buildArgs, config };

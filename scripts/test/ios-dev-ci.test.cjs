@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync, execFileSync } = require('node:child_process');
 const { test } = require('node:test');
-const { resolvePaths, cacheKeys, rustIdentity, buildArgs, config } = require('../ios-dev-ci/ci.cjs');
+const { resolvePaths, cacheKeys, cachePolicy, compilerCacheEnv, rustIdentity, buildArgs, config } = require('../ios-dev-ci/ci.cjs');
 const repo = path.resolve(__dirname, '../..');
 const cli = path.join(repo, 'scripts/ios-dev-ci/ci.cjs');
 const workflow = fs.readFileSync(path.join(repo, '.github/workflows/ios-development-build.yml'), 'utf8');
@@ -63,6 +63,33 @@ function fixture(root) {
     'scripts/ios-dev-ci/rust-device.cjs', 'scripts/ios-dev-ci/build-rust-device.sh', 'scripts/ios-dev-ci/ci.cjs',
     '.github/workflows/ios-development-build.yml', 'DesktopBridge/test/fixtures/lrc-red/ZZA0P2622376.ttml']) put(root, file);
 }
+test('normal prewarm and routine epochs match without broadening exact native keys', t => {
+  const root = temp(t); fixture(root);
+  const routine = cachePolicy({});
+  const prewarm = cachePolicy({ CACHE_MODE: 'normal', CACHE_EPOCH: 'loom-prewarm-v1' });
+  assert.deepEqual(routine, { mode: 'normal', epoch: 'routine' });
+  assert.deepEqual(prewarm, routine);
+  const keys = policy => cacheKeys(root, identity, policy.epoch, 'refs/heads/loom-spike');
+  const original = keys(routine);
+  assert.deepEqual(keys(prewarm), original);
+  for (const mode of ['cold', 'warm']) {
+    const policy = cachePolicy({ CACHE_MODE: mode, CACHE_EPOCH: 'controlled-pair' });
+    assert.equal(policy.epoch, 'controlled-pair');
+    assert.notEqual(keys(policy).derived, original.derived);
+    assert.throws(() => cachePolicy({ CACHE_MODE: mode, CACHE_EPOCH: 'bad\nvalue' }), /epoch/);
+  }
+  assert.throws(() => cachePolicy({ CACHE_MODE: 'unknown' }), /mode/);
+  put(root, 'ExpoLyrics/package-lock.json', 'new vendor integrity');
+  assert.notEqual(keys(prewarm).derived, original.derived);
+  assert.notEqual(keys(prewarm).npm, original.npm);
+  assert.equal(keys(prewarm).prebuilt, original.prebuilt);
+  assert.match(workflow, /Normal prewarm\/consumers always share routine/);
+});
+test('Clang modules use only the documented depend/direct/modules configuration', () => {
+  assert.deepEqual(compilerCacheEnv(), {
+    CCACHE_DIRECT: 'true', CCACHE_DEPEND: 'true', CCACHE_SLOPPINESS: 'modules',
+  });
+});
 test('absolute normalized cache paths and build flags survive runner paths with spaces', t => {
   const root = temp(t);
   const paths = resolvePaths(path.join(root, 'checkout path'), path.join(root, 'home path'), path.join(root, 'temp path'));
@@ -246,9 +273,24 @@ else console.log(values[command]);
   assert.ok(vars.includes(`CARGO_TARGET_DIR=${outputs['path-rustTarget']}\n`));
   const state = JSON.parse(fs.readFileSync(path.join(outputs['path-evidence'], 'state.json')));
   assert.equal(state.mode, 'cold');
+  assert.equal(state.epoch, 'test-pair');
+  for (const [key, value] of Object.entries(compilerCacheEnv())) assert.ok(vars.includes(`${key}=${value}\n`));
+  assert.ok(vars.includes('CACHE_EPOCH=test-pair\n'));
   assert.equal(state.identity.sdkBuild, '27A1');
   assert.equal(fs.statSync(path.join(runnerTemp, 'kinesync-ios-dev-compilers/clang++')).mode & 0o777, 0o755);
   assert.ok(!fs.existsSync(path.join(outputs['path-rustTarget'], 'aarch64-apple-ios')));
+  const normalTemp = path.join(root, 'normal temp'); fs.mkdirSync(normalTemp);
+  const normalEnv = { ...env, RUNNER_TEMP: normalTemp, CACHE_MODE: 'normal', CACHE_EPOCH: 'loom-prewarm-v1',
+    GITHUB_ENV: path.join(root, 'normal-env'), GITHUB_OUTPUT: path.join(root, 'normal-outputs') };
+  const normal = spawnSync(process.execPath, [cli, 'init'], { env: normalEnv });
+  assert.equal(normal.status, 0, normal.stderr.toString());
+  const normalState = JSON.parse(fs.readFileSync(path.join(normalTemp, 'kinesync-ios-dev-evidence/state.json')));
+  assert.equal(normalState.mode, 'normal');
+  assert.equal(normalState.epoch, 'routine');
+  assert.deepEqual(normalState.keys, cacheKeys(workspace, normalState.identity, 'routine', env.GITHUB_REF));
+  const normalVars = fs.readFileSync(normalEnv.GITHUB_ENV, 'utf8');
+  assert.match(normalVars, /^CACHE_EPOCH=routine$/m);
+  assert.match(normal.stdout.toString(), /requested loom-prewarm-v1/);
 });
 test('workflow shell commands pass bash syntax checks', () => {
   const blocks = [...workflow.matchAll(/^        run: \|\n((?:          .*\n|\n)+)/gm)].map(match => match[1].replace(/^          /gm, ''));

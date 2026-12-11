@@ -16,12 +16,12 @@ on:
   workflow_dispatch:
     inputs:
       cache_mode:
-        description: 'normal, cold (skip managed restores and seed), or warm (require exact hits)'
+        description: 'normal (routine builds and prewarming), cold (skip restores), or warm (require exact hits)'
         type: choice
         options: [normal, cold, warm]
         default: normal
       cache_epoch:
-        description: 'Same new alphanumeric/dash/underscore token for the controlled cold/warm pair'
+        description: 'Normal prewarm/consumers always share routine. Custom tokens only isolate controlled cold/warm pairs'
         type: string
         default: routine
       expected_sha:
