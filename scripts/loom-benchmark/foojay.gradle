@@ -11,6 +11,9 @@ if (!jar.isFile()) {
 }
 gradle.beforeSettings { settings ->
     def repositories = settings.pluginManagement.repositories
+    // Adding any repository disables Gradle's implicit plugin portal. Keep it
+    // explicit so included settings plugins can resolve their transitives.
+    repositories.gradlePluginPortal()
     repositories.maven {
         name = 'kinesyncBenchmarkFoojay'
         url = repositoryDirectory.toURI()

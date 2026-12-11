@@ -57,6 +57,7 @@ test('both variants use the harness init script without changing included settin
   const init = readFileSync(path.join(root, 'scripts/loom-benchmark/foojay.gradle'), 'utf8');
   assert.match(build, /--init-script "\$harness_dir\/scripts\/loom-benchmark\/foojay.gradle"/);
   assert.match(init, /gradle.beforeSettings/);
+  assert.match(init, /repositories\.gradlePluginPortal\(\)/);
   assert.match(init, /useModule\('org.gradle.toolchains:foojay-resolver:1.0.0'\)/);
   assert.match(init, /excludeModule\('org.gradle.toolchains', 'foojay-resolver'\)/);
   assert.match(readFileSync(helper, 'utf8'), /version=1.0.0/);
