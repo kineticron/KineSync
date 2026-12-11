@@ -11,6 +11,10 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import shutil
+import socket
+import stat
+import types
 import struct
 import subprocess
 import time
@@ -22,25 +26,114 @@ from urllib.request import urlopen
 APP = "dev.kineticron.KineSync"
 ACTIVITY = f"{APP}/.MainActivity"
 PORT = 8081
+SERIAL = None
+IS_WINDOWS = os.name == "nt"
+TRANSPORT = None
 ORDER = ("baseline", "loom") * 3
+
+
+RUNTIME_PATHS = (
+    "scripts/loom-benchmark/run.py",
+    "scripts/loom-benchmark/windows_process.py",
+    "scripts/loom-benchmark/runtime_transport.py",
+    "scripts/loom-benchmark/windows-runtime-transport.json",
+    "scripts/test/loom-benchmark-windows.py",
+    "scripts/test/loom-benchmark-windows.test.cjs",
+)
+
+
+def safe_dependency(path):
+    """Reject symlink/junction/reparse redirects in every existing component."""
+    path = Path(path).expanduser()
+    if ".." in path.parts:
+        raise RuntimeError("Parent traversal in dependency path")
+    path = path.absolute()
+    for component in (*reversed(path.parents), path):
+        info = component.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise RuntimeError("Redirected dependency path")
+    return path
+
+
+def transport_git(root, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(root), *args],
+        check=True, capture_output=True, env=env,
+    ).stdout
+
+
+def bootstrap_runtime():
+    """The external reviewed runtime commit, never a self-declared hash, is trust."""
+    root = safe_dependency(Path(__file__).absolute().parents[2])
+    expected = os.environ.get("KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", expected):
+        raise RuntimeError("External reviewed runtime H is required")
+    if transport_git(root, "rev-parse", "HEAD").decode().strip() != expected:
+        raise RuntimeError("Runtime HEAD differs from external H")
+    authenticated = {}
+    for relative in RUNTIME_PATHS:
+        path = safe_dependency(root / relative)
+        mode = transport_git(root, "ls-tree", expected, "--", relative).decode()
+        if not mode.startswith("100644 blob ") or mode.split("\t", 1)[-1].strip() != relative:
+            raise RuntimeError("Runtime dependency mode mismatch")
+        payload = path.read_bytes()
+        if payload != transport_git(root, "show", expected + ":" + relative):
+            raise RuntimeError("Runtime dependency differs from external H")
+        authenticated[relative] = payload
+    module = types.ModuleType("authenticated_runtime_transport")
+    module.__file__ = str(root / "scripts/loom-benchmark/runtime_transport.py")
+    exec(compile(authenticated["scripts/loom-benchmark/runtime_transport.py"],
+                 module.__file__, "exec"), module.__dict__)
+    return module.Transport(root, expected, authenticated, safe_dependency, transport_git)
 
 
 def command(args, *, timeout=30, **kwargs):
     return subprocess.run(args, check=True, timeout=timeout, **kwargs)
 
 
+def sdk_binary(directory, name, *, path_fallback=False):
+    filename = name + (".exe" if IS_WINDOWS else "")
+    for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(key)
+        if root:
+            binary = Path(root).expanduser().resolve() / directory / filename
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return str(binary)
+    if path_fallback:
+        binary = shutil.which(filename)
+        if binary:
+            return binary
+    raise FileNotFoundError(f"No executable SDK {name} under ANDROID_HOME or ANDROID_SDK_ROOT")
+
+
+def adb_args(*args):
+    if not IS_WINDOWS:
+        return ["adb", *args]
+    if not SERIAL or not re.fullmatch(r"emulator-[0-9]+", SERIAL):
+        raise RuntimeError("An explicit Android emulator serial is required")
+    return [sdk_binary("platform-tools", "adb", path_fallback=True), "-s", SERIAL, *args]
+
+
 def adb(*args, **kwargs):
-    return command(["adb", *args], **kwargs)
+    return command(adb_args(*args), **kwargs)
 
 
 def emulator(*args, **kwargs):
-    for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        root = os.environ.get(name)
-        if root:
-            binary = Path(root).expanduser().resolve() / "emulator" / "emulator"
-            if binary.is_file() and os.access(binary, os.X_OK):
-                return command([str(binary), *args], **kwargs)
-    raise FileNotFoundError("No executable SDK emulator under ANDROID_HOME or ANDROID_SDK_ROOT")
+    return command([sdk_binary("emulator", "emulator"), *args], **kwargs)
+
+
+def verify_target(expected_avd):
+    # Read-only checks must precede display changes, logcat clearing or uninstall.
+    if adb("get-state", capture_output=True, text=True).stdout.strip() != "device":
+        raise RuntimeError("The selected emulator is not ready")
+    avd = adb("emu", "avd", "name", capture_output=True, text=True).stdout.splitlines()[0].strip()
+    if expected_avd and avd != expected_avd:
+        raise RuntimeError(f"Wrong AVD: expected {expected_avd!r}, observed {avd!r}")
+    if IS_WINDOWS and (not expected_avd or not expected_avd.startswith("kinesync-bench-")):
+        raise RuntimeError("Windows trials require a dedicated kinesync-bench- AVD")
+    return avd
 
 
 def shell(*args, **kwargs):
@@ -175,7 +268,38 @@ def check_screenshot(path, landscape=False):
 
 
 @contextlib.contextmanager
+def metro_process(args, **kwargs):
+    if IS_WINDOWS:
+        if TRANSPORT is None:
+            raise RuntimeError("Runtime transport not authenticated")
+        module = TRANSPORT.load_windows()
+        with module.contained_process(args, **kwargs) as process:
+            yield process
+    else:
+        with subprocess.Popen(args, start_new_session=True, **kwargs) as process:
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+
+
+def check_metro_port():
+    # Never adopt or stop another Metro already listening on this port.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", PORT))
+
+
+@contextlib.contextmanager
 def metro(source, variant, path):
+    if TRANSPORT is None:
+        raise RuntimeError("Runtime transport not authenticated")
+    hook = TRANSPORT.build_dependency("scripts/loom-benchmark/retain-node-cleanup.cjs")
     env = {
         **os.environ,
         "CI": "1",
@@ -184,16 +308,26 @@ def metro(source, variant, path):
         "KINESYNC_ISOLATED_LYRICS_LAB": "1",
         "KINESYNC_RENDERER": "loom" if variant == "loom" else "fabric",
         "KINESYNC_PRIVATE_ROOT": str(source),
-        "NODE_OPTIONS": "--require=" + str(Path(__file__).resolve().parent / "retain-node-cleanup.cjs"),
+        "NODE_OPTIONS": "--require=" + str(hook),
         "HOME": str(source / ".benchmark-private/home"),
         "TMPDIR": str(source / ".benchmark-private/tmp"),
         "TMP": str(source / ".benchmark-private/tmp"),
         "TEMP": str(source / ".benchmark-private/tmp"),
         "npm_config_cache": str(source / ".benchmark-private/npm-cache"),
     }
-    with path.open("wb") as log, subprocess.Popen(
-        ["node", "node_modules/expo/bin/cli", "start", "--dev-client", "--localhost", "--port", str(PORT)],
-        cwd=source / "ExpoLyrics", env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+    if IS_WINDOWS:
+        check_metro_port()
+        node = shutil.which("node.exe")
+        if not node:
+            raise FileNotFoundError("Node executable not found")
+        # Reauthenticate the frozen hook immediately before Node executes it.
+        hook = TRANSPORT.build_dependency("scripts/loom-benchmark/retain-node-cleanup.cjs")
+        env["NODE_OPTIONS"] = "--require=" + json.dumps(str(hook))
+    else:
+        node = "node"
+    with path.open("wb") as log, metro_process(
+        [node, "node_modules/expo/bin/cli", "start", "--dev-client", "--localhost", "--port", str(PORT)],
+        cwd=source / "ExpoLyrics", env=env, stdout=log, stderr=subprocess.STDOUT,
     ) as process:
         def online():
             if process.poll() is not None:
@@ -204,17 +338,8 @@ def metro(source, variant, path):
             except OSError:
                 return None
 
-        try:
-            poll(online, "Metro to become available")
-            yield
-        finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+        poll(online, "Metro to become available")
+        yield
 
 
 def device_boottime_ns():
@@ -232,7 +357,7 @@ def frame_trace(directory):
     target = f"/data/misc/perfetto-traces/kinesync-{directory.name}-{uuid4().hex}.perfetto-trace"
     receipt = {"remote_trace": target, "recorder_start_ns": device_boottime_ns()}
     with config.open("rb") as source, (directory / "perfetto.log").open("wb") as log, subprocess.Popen(
-        ["adb", "shell", "-T", "perfetto", "--txt", "-c", "-", "-o", target],
+        adb_args("shell", "-T", "perfetto", "--txt", "-c", "-", "-o", target),
         stdin=source, stdout=log, stderr=subprocess.STDOUT,
     ) as recorder:
         try:
@@ -261,12 +386,12 @@ def run_trial(directory, source, apk, variant, index, *, proof_only=False):
     write_json(directory / "trial.json", {"variant": variant, "trial": index, "apk_sha256": apk_hash})
     shell("wm", "user-rotation", "lock", "0")
     time.sleep(1)
-    subprocess.run(["adb", "uninstall", APP], capture_output=True, timeout=30)
+    subprocess.run(adb_args("uninstall", APP), capture_output=True, timeout=30)
     capture(directory / "install.txt", adb, "install", str(apk), timeout=90)
     adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
     adb("logcat", "-c")
     with (directory / "logcat.txt").open("wb") as logcat, subprocess.Popen(
-        ["adb", "logcat", "-v", "threadtime"], stdout=logcat, stderr=subprocess.STDOUT,
+        adb_args("logcat", "-v", "threadtime"), stdout=logcat, stderr=subprocess.STDOUT,
     ) as logger:
         try:
             with metro(source, variant, directory / "metro.log"):
@@ -275,7 +400,7 @@ def run_trial(directory, source, apk, variant, index, *, proof_only=False):
                 launch(dev_url, directory / "prime-start.txt")
                 poll(lambda: proof(native_events()), "native proof during Metro warmup")
                 shell("am", "force-stop", APP)
-                process = subprocess.run(["adb", "shell", "pidof", APP], capture_output=True, timeout=10)
+                process = subprocess.run(adb_args("shell", "pidof", APP), capture_output=True, timeout=10)
                 if process.stdout.strip() or process.returncode != 1:
                     raise RuntimeError("App process is still running before the cold launch")
                 adb("logcat", "-c")
@@ -344,7 +469,7 @@ def run_trial(directory, source, apk, variant, index, *, proof_only=False):
                     write_json(directory / "native-proof.json", {"initial": active, "seek": seek, "fixture_remount": remount, "completion": finished})
         except Exception:
             with (directory / "failure.png").open("wb") as stream:
-                subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=stream, check=False, timeout=10)
+                subprocess.run(adb_args("exec-out", "screencap", "-p"), stdout=stream, check=False, timeout=10)
             raise
         finally:
             logger.terminate()
@@ -361,43 +486,36 @@ def run_trial(directory, source, apk, variant, index, *, proof_only=False):
             raise RuntimeError("The current landscape view lost native proof before trial completion")
 
 
-def validate_pair_inputs(output, paths, apk_dir):
+def validate_pair_inputs(output, paths, apk_dir, *, build_output=None):
     """Verify both variant source overlays and exact invocation H before device actions."""
-    import importlib.util
-    harness_root = Path(__file__).resolve().parents[2]
-    helper_path = harness_root / "scripts/loom-benchmark/android-pair-policy.py"
-    spec = importlib.util.spec_from_file_location("android_pair_provenance", helper_path)
-    pair = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pair)
+    if TRANSPORT is None:
+        raise RuntimeError("Runtime transport not authenticated")
+    harness_root = TRANSPORT.build_root
+    helper_path = TRANSPORT.build_dependency("scripts/loom-benchmark/android-pair-policy.py")
+    pair = TRANSPORT.load_build_policy()
     expected_harness = os.environ.get("KINESYNC_EXPECTED_HARNESS_SHA", "")
-    policy_bytes = (harness_root / "scripts/loom-benchmark/android-pair-policy.json").read_bytes()
-    patch = (harness_root / "scripts/loom-benchmark/android-pair-policy.patch").read_bytes()
-    child_bytes = (harness_root / "scripts/loom-benchmark/android-pair-child.json").read_bytes()
+    policy_bytes = TRANSPORT.build_dependency("scripts/loom-benchmark/android-pair-policy.json").read_bytes()
+    patch = TRANSPORT.build_dependency("scripts/loom-benchmark/android-pair-policy.patch").read_bytes()
+    child_bytes = TRANSPORT.build_dependency("scripts/loom-benchmark/android-pair-child.json").read_bytes()
     policy = pair.provenance(harness_root, expected_harness, policy_bytes, patch, child_bytes)
-    for path in (Path(__file__).resolve(), helper_path,
-                 harness_root / "scripts/loom-benchmark/android-pair-policy.json",
-                 harness_root / "scripts/loom-benchmark/android-pair-policy.patch",
-                 harness_root / "scripts/loom-benchmark/android-pair-child.json"):
-        if path.is_symlink() or path.read_bytes() != pair.git(
-                harness_root, "show", expected_harness + ":" + str(path.relative_to(harness_root))):
-            raise RuntimeError("executed gate dependency differs from committed H")
+    receipts = build_output if build_output is not None else output
     for variant in ("baseline", "loom"):
         record = policy["variants"][variant]
         source = paths[variant]
         head = pair.git(source, "rev-parse", "HEAD").decode().strip()
         if head != record["source_sha"] or pair.parents(source, head) != record["parents"]:
             raise RuntimeError("immutable original source identity mismatch")
-        actual_receipt = pair.strict_json((output / f"{variant}-metro/android-pair-policy.json").read_bytes())
+        actual_receipt = pair.strict_json((receipts / f"{variant}-metro/android-pair-policy.json").read_bytes())
         expected = pair.receipt(policy, policy_bytes, variant, expected_harness, helper_path.read_bytes())
         build = {}
-        for line in (output / f"{variant}-build-info.txt").read_text().splitlines():
+        for line in (receipts / f"{variant}-build-info.txt").read_text().splitlines():
             if "=" in line:
                 key, value = line.split("=", 1)
                 if key in build:
                     raise RuntimeError("Duplicate build receipt field")
                 build[key] = value
         pair.validate_receipts(actual_receipt, build, expected, head, expected_harness)
-        gpu_path = source / pair.GPU
+        gpu_path = safe_dependency(source / pair.GPU)
         if gpu_path.is_symlink() or not gpu_path.is_file():
             raise RuntimeError("Metro GPU must be a regular file")
         pair.validate_checkout(source, head)
@@ -413,13 +531,36 @@ def validate_pair_inputs(output, paths, apk_dir):
 
 
 def main():
+    global SERIAL, PORT, TRANSPORT
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("baseline", "loom", "apk-dir", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--build-harness", type=Path, required=True)
+    parser.add_argument("--build-output", type=Path, help="Original H6 receipt directory, read only")
+    parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    parser.add_argument("--expected-avd")
+    parser.add_argument("--metro-port", type=int, default=8081)
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True)
-    paths = {variant: getattr(args, variant).resolve() for variant in set(ORDER)}
-    validate_pair_inputs(args.output, paths, args.apk_dir)
+    if IS_WINDOWS:
+        if not args.serial or not re.fullmatch(r"emulator-[0-9]+", args.serial):
+            parser.error("--serial emulator-NNNN is required on Windows")
+        if not args.expected_avd or not args.expected_avd.startswith("kinesync-bench-"):
+            parser.error("--expected-avd kinesync-bench-NAME is required on Windows")
+        if args.output.exists():
+            parser.error("Windows evidence requires a fresh output directory")
+    if not 1024 <= args.metro_port <= 65535:
+        parser.error("--metro-port must be between 1024 and 65535")
+    SERIAL, PORT = args.serial, args.metro_port
+    TRANSPORT = bootstrap_runtime()
+    TRANSPORT.bind_build(args.build_harness)
+    paths = {variant: safe_dependency(getattr(args, variant)) for variant in set(ORDER)}
+    args.output.mkdir(parents=True, exist_ok=not IS_WINDOWS)
+    validate_pair_inputs(args.output, paths, args.apk_dir, build_output=args.build_output)
+    TRANSPORT.write_attestation(args.output)
+    if IS_WINDOWS:
+        avd = verify_target(args.expected_avd)
+        check_metro_port()
+        write_json(args.output / "target.json", {"serial": SERIAL, "avd": avd, "metro_port": PORT})
     shell("wm", "size", "1080x1920")
     shell("wm", "density", "420")
     for name, words in {

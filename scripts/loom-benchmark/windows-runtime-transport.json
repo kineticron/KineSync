@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "build_h": "71b5f3dbde2c4c8e81c8196563c0d7f316a47685",
+  "files": {
+    "scripts/loom-benchmark/run.py": {
+      "mode": "100644",
+      "blob": "c7326387897b02e8220903253b102bd11b35f71b",
+      "sha256": "b2d8323504e1c1327b5bf44f13778742f5c418628f26db3341b05e8fc7a84e4f"
+    },
+    "scripts/loom-benchmark/windows_process.py": {
+      "mode": "100644",
+      "blob": "4c8455c985e66ba59a0bff1acd18f5e99f71903a",
+      "sha256": "b4448623027c8efd16a1527eae443f1494614d0d7927e7b4f2201f168a95ebbb"
+    },
+    "scripts/loom-benchmark/runtime_transport.py": {
+      "mode": "100644",
+      "blob": "b3127792f100e6ae11dddeefd6c5df2ee57acd7e",
+      "sha256": "52379d5aa396cb47ee138f8ed4f2bb822e8d7413f7fa76e41fedf23848632976"
+    },
+    "scripts/test/loom-benchmark-windows.py": {
+      "mode": "100644",
+      "blob": "11b77cd258002f8393d81b8173897b95657bce9e",
+      "sha256": "c4788a3147a1bfc9d0d06c8b4c845df597493184cc4bf9357432f49ccb8f2a2c"
+    },
+    "scripts/test/loom-benchmark-windows.test.cjs": {
+      "mode": "100644",
+      "blob": "5a5eecf834d27a7f2bfbc00968d67b29b1bc710b",
+      "sha256": "532241d566433fb068833542a711803e764b9a11ea95f90ca58c7984ee6659ab"
+    }
+  }
+}
