@@ -213,6 +213,9 @@ jobs:
           RUST_PREBUILT_HIT: ${{ steps.prebuilt.outputs.cache-hit }}
         run: node scripts/ios-dev-ci/ci.cjs rust-prepare
 
+      - name: Prove isolated Apple tuning identity gates
+        run: node scripts/ios-dev-ci/apple-tuning-proof.cjs archive-gate
+
 
       # No pod install before the lockfile/Pods restore. No simulator or Android generation.
       - name: Generate iOS project only
@@ -337,6 +340,9 @@ jobs:
 
       - name: Package and verify unsigned IPA contents and modes
         run: node scripts/ios-dev-ci/ci.cjs package
+
+      - name: Prove linked development tuning and inventory packaged JS artifacts
+        run: node scripts/ios-dev-ci/apple-tuning-proof.cjs package-inventory
 
       - name: Verify packaged Loom development client and record source evidence
         if: github.ref == 'refs/heads/loom-spike'

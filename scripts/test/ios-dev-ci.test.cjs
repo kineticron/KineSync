@@ -1148,3 +1148,200 @@ if (name === 'cargo') {
   for (const call of calls) assert.equal(call.buildKind, 'release', call.name);
   assert.equal(fs.readFileSync(path.join(workspace, output), 'utf8'), 'fake Android static archive');
 });
+
+test('Apple proof lane isolation, exact profile and fail closed marker fixtures', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  const env = { ...process.env, RUNNER_TEMP: '/tmp/proof runner', CARGO_TARGET_DIR: '/real/device',
+    RUST_PREBUILT_DIR: '/real/framework', KINESYNC_IOS_BUILD_KIND: 'development',
+    CARGO_ENCODED_RUSTFLAGS: '--cfg=injected', RUSTFLAGS: '--cfg=injected' };
+  const root = '/tmp/proof runner/owned';
+  const lanes = p.lanes(root, env, '/SDK');
+  assert.deepEqual(lanes.map(l => [l.name, l.env.KINESYNC_RUST_BUILD_KIND, l.features]),
+    [['release-with-features', 'release', ['dev-frame-trace', 'dev-live-tuning']],
+     ['development-without-features', 'development', []]]);
+  for (const lane of lanes) {
+    assert.notEqual(lane.env.CARGO_TARGET_DIR, env.CARGO_TARGET_DIR);
+    assert.ok(lane.env.CARGO_TARGET_DIR.startsWith(root + '/'));
+    assert.equal(lane.env.RUST_PREBUILT_DIR, undefined);
+    assert.equal(lane.env.CARGO_ENCODED_RUSTFLAGS, undefined);
+    assert.equal(lane.env.RUSTFLAGS, config.rust.rustflags);
+    assert.equal(lane.env.CARGO_PROFILE_RELEASE_OPT_LEVEL, String(config.rust.optLevel));
+    assert.equal(lane.env.CARGO_PROFILE_RELEASE_LTO, config.rust.lto);
+    assert.equal(lane.env.CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS, 'false');
+    assert.ok(lane.args.includes('--locked'));
+    assert.ok(lane.args.includes('aarch64-apple-ios'));
+  }
+  const negativeExpected = {kind: 'release', features: []};
+  const positiveExpected = {kind: 'development', features: ['dev-live-tuning', 'dev-frame-trace']};
+  assert.throws(() => p.checkMarkers(' _kr_render\n', {}, negativeExpected), /normal|missing/i);
+  const normal = Object.fromEntries(p.normalMarkers.map(s => [s, true]));
+  const nm = ['kr_render', 'kr_dev_tuning_available', 'kr_apply_dev_tuning'].map(s => '000 T _' + s).join('\n');
+  p.checkMarkers(nm, normal, negativeExpected);
+  assert.throws(() => p.checkMarkers(nm, {...normal, LyricTint: true}, negativeExpected), /tuning/i);
+  assert.throws(() => p.checkMarkers(nm, normal, positiveExpected), /marker/i);
+  const positive = {...normal, ...Object.fromEntries(p.tuningMarkers.map(s => [s, true]))};
+  p.checkMarkers(nm + '\n000 T _kr_dev_live_tuning_build_marker\n000 T _kr_frame_trace_build_marker', positive, positiveExpected);
+  assert.throws(() => p.checkMarkers(nm + '\n000 T _kr_dev_live_tuning_build_marker', normal, negativeExpected), /marker/i);
+});
+
+test('Apple proof map metadata is separate and indexed maps fail closed', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  const map = {version: 3, sources: ['rust-lyrics-view.tsx'], names: [], mappings: '',
+    sourcesContent: ['if (__DEV__) connectRustLyricsDevTuning()']};
+  const result = p.mapMetadata({version: 3, sections: [{offset: {line: 0, column: 0}, map}]});
+  assert.equal(result.sources.length, 1);
+  assert.ok(result.sources[0].markers.includes('connectRustLyricsDevTuning'));
+  assert.throws(() => p.mapMetadata({version: 3, sections: [{url: 'external.map'}]}), /map|section/i);
+  assert.throws(() => p.mapMetadata({...map, sourcesContent: []}), /content/i);
+  assert.equal(p.classify('LinkMap.txt', Buffer.from('# Object files:')), null);
+  assert.equal(p.classify('opaque', Buffer.from('c61fbc03c103191f', 'hex')), 'hermes');
+  assert.equal(p.classify('main.map', Buffer.from(JSON.stringify(map))), 'sourcemap');
+});
+
+test('Apple proof workflow gates before build and inventories actual packaged IPA', () => {
+  const gate = workflow.indexOf('apple-tuning-proof.cjs archive-gate');
+  const build = workflow.indexOf('time build-and-validate');
+  const pack = workflow.indexOf('ci.cjs package');
+  const inventory = workflow.indexOf('apple-tuning-proof.cjs package-inventory');
+  assert.ok(gate > workflow.indexOf('ci.cjs rust-prepare') && gate < build);
+  assert.ok(inventory > pack);
+  const source = fs.readFileSync(path.join(repo, 'scripts/ios-dev-ci/apple-tuning-proof.cjs'), 'utf8');
+  assert.doesNotMatch(source, /rmSync|unlinkSync|rmdirSync/);
+});
+
+test('Apple proof real ZIP/filesystem fixtures preserve map metadata and bind actual image', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  // Persistent, non-deleting fixture. ZIP/file IO is real, native compilation is NOT_RUN.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apple-proof-retained-'));
+  const out = p.owned(path.join(root, 'zip-inventory'));
+  assert.throws(() => p.owned(out), /EEXIST/);
+  const map = {version: 3, sources: ['rust-lyrics-view.tsx'], names: [], mappings: '',
+    sourcesContent: ['if (__DEV__) connectRustLyricsDevTuning()']};
+  const bundle = '__d(function(){});\n//# sourceMappingURL=main.map\n';
+  put(root, 'App.app/main.jsbundle', bundle);
+  put(root, 'App.app/main.map', JSON.stringify(map));
+  put(root, 'App.app/opaque', Buffer.from('c61fbc03c103191f0011', 'hex'));
+  put(root, 'App.app/extensionless', bundle);
+  put(root, 'App.app/App', 'native image fixture');
+  fs.symlinkSync('main.map', path.join(root, 'App.app/linked.map'));
+  const ipa = path.join(root, 'fixture.ipa');
+  execFileSync('python3', ['-c', [
+    'import zipfile, sys',
+    'from pathlib import Path',
+    'root, out = map(Path, sys.argv[1:])',
+    "with zipfile.ZipFile(out, 'x') as z:",
+    "    for p in sorted(root.iterdir()):",
+    "        if not p.is_symlink(): z.write(p, 'Payload/App.app/' + p.name)",
+  ].join('\n'), path.join(root, 'App.app'), ipa]);
+  const zip = p.inventoryZip(ipa, out);
+  assert.equal(zip.entries.length, 5);
+  assert.equal(zip.artifacts.length, 4);
+  assert.equal(zip.artifacts.find(e => e.path.endsWith('/main.map')).metadata.retained_tuning_metadata, true);
+  const js = zip.artifacts.find(e => e.path.endsWith('/main.jsbundle'));
+  assert.deepEqual(js.executable_markers, []);
+  assert.equal(js.map_references[0].exists, true);
+  assert.equal(zip.artifacts.find(e => e.type === 'hermes').executable_inspection.startsWith('NOT_RUN'), true);
+  const executable = zip.entries.find(e => e.path.endsWith('/App'));
+  p.verifyPackagedExecutable(zip, executable.path, executable.sha256);
+  assert.throws(() => p.verifyPackagedExecutable(zip, executable.path, 'wrong'), /differs/);
+  assert.throws(() => p.verifyPackagedExecutable(zip, 'Payload/Other.app/App', executable.sha256), /differs/);
+  const files = p.walkArtifacts(path.join(root, 'App.app'), 'fixture-built-app');
+  assert.equal(files.enumerated_files, 5);
+  assert.equal(files.symlinks.length, 1);
+  const archive = path.join(root, 'liblyrics_renderer.a');
+  fs.writeFileSync(archive, 'archive fixture');
+  const hash = crypto.createHash('sha256').update('archive fixture').digest('hex');
+  const link = '[ 12] ' + archive + '(renderer.rcgu.o)\n0x1000 0x10 [ 12] _kr_apply_dev_tuning\n';
+  assert.equal(p.linkedArchive(link, hash).sha256, hash);
+  assert.throws(() => p.linkedArchive(link, 'unused-positive-hash'), /differs/);
+  assert.throws(() => p.linkedArchive(link.replace('[ 12] _kr_', '[ 13] _kr_'), hash), /differs/);
+  assert.throws(() => p.inventoryZip(path.join(root, 'missing.ipa'), p.owned(path.join(root, 'missing-output'))));
+});
+
+test('Apple proof records inline/missing/external maps without sanitizing and rejects stale Cargo evidence', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  const map = {version: 3, sources: ['a.ts'], names: [], mappings: '', sourcesContent: ['applyDevTuning()']};
+  const refs = p.mappingReferences(['data:application/json;base64,' + Buffer.from(JSON.stringify(map)).toString('base64'),
+    'missing.map', 'https://example.test/code.map', '../../escape.map'], 'code/main.jsbundle', new Set());
+  assert.equal(refs[0].metadata.retained_tuning_metadata, true);
+  assert.equal(refs[1].exists, false);
+  assert.equal(refs[2].kind, 'external');
+  assert.equal(refs[3].kind, 'outside-root');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apple-cargo-retained-'));
+  const file = path.join(root, 'cargo.log');
+  const lane = {name: 'release-with-features', kind: 'release', features: ['dev-live-tuning']};
+  const artifact = {reason: 'compiler-artifact', package_id: 'renderer-id', target: {name: 'lyrics_renderer'},
+    filenames: ['/isolated/liblyrics_renderer.a'], features: lane.features, fresh: false};
+  const script = {reason: 'build-script-executed', package_id: 'renderer-id', cfgs: []};
+  const putLog = (a, s) => fs.writeFileSync(file, JSON.stringify(a) + '\n' + JSON.stringify(s));
+  putLog(artifact, script);
+  assert.equal(p.cargoEvidence(file, lane, artifact.filenames[0]).artifact.fresh, false);
+  putLog({...artifact, fresh: true}, script);
+  assert.throws(() => p.cargoEvidence(file, lane, artifact.filenames[0]), /fresh/);
+  putLog(artifact, {...script, cfgs: ['kinesync_development_build']});
+  assert.throws(() => p.cargoEvidence(file, lane, artifact.filenames[0]), /identity/);
+  putLog(artifact, script);
+  assert.throws(() => p.cargoEvidence(file, lane, '/unused/liblyrics_renderer.a'), /artifact/);
+});
+
+test('Apple proof correction independent identity and feature matrix (synthetic symbols)', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  const base = ['kr_render', 'kr_dev_tuning_available', 'kr_apply_dev_tuning'];
+  const normal = Object.fromEntries(p.normalMarkers.map(s => [s, true]));
+  for (const kind of ['release', 'development']) for (const live of [false, true]) for (const trace of [false, true]) {
+    const features = [...(live ? ['dev-live-tuning'] : []), ...(trace ? ['dev-frame-trace'] : [])];
+    const expected = {kind, features};
+    const tuning = kind === 'development' && live;
+    const symbols = base.concat(tuning ? ['kr_dev_live_tuning_build_marker'] : [], trace ? ['kr_frame_trace_build_marker'] : []);
+    const nm = symbols.map(s => '000 T _' + s).join('\n');
+    const contents = {...normal, ...Object.fromEntries(p.tuningMarkers.map(s => [s, tuning]))};
+    p.checkMarkers(nm, contents, expected);
+    assert.throws(() => p.checkMarkers(nm, {...contents, LyricTint: !tuning}, expected), /tuning/i);
+    const wrongTrace = trace ? nm.replace('000 T _kr_frame_trace_build_marker', '') : nm + '\n000 T _kr_frame_trace_build_marker';
+    assert.throws(() => p.checkMarkers(wrongTrace, contents, expected), /marker/i);
+    const wrongLive = tuning ? nm.replace('000 T _kr_dev_live_tuning_build_marker', '') : nm + '\n000 T _kr_dev_live_tuning_build_marker';
+    assert.throws(() => p.checkMarkers(wrongLive, contents, expected), /marker/i);
+  }
+});
+
+test('Apple proof correction validated inline maps preserve actual payload and reject forged exemptions', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apple-inline-correction-retained-'));
+  const map = JSON.stringify({version: 3, sources: ['a.ts'], names: [], mappings: '', sourcesContent: ['connectRustLyricsDevTuning()']});
+  const urls = ['data:application/json,' + encodeURIComponent(map),
+    'data:application/json;charset=utf-8;base64,' + Buffer.from(map).toString('base64')];
+  let index = 0;
+  const inspect = text => {
+    const dir = path.join(root, String(index++)); fs.mkdirSync(dir);
+    put(dir, 'main.jsbundle', text);
+    return p.walkArtifacts(dir, 'synthetic-inline-map-fixture').artifacts[0];
+  };
+  for (const url of urls) for (const comment of ['//# sourceMappingURL=' + url, '/*# sourceMappingURL=' + url + ' */']) {
+    const entry = inspect('console.log(1);\n' + comment + '\n');
+    assert.deepEqual(entry.executable_markers, []);
+    assert.equal(entry.map_references[0].metadata.retained_tuning_metadata, true);
+    assert.equal(entry.sha256, crypto.createHash('sha256').update('console.log(1);\n' + comment + '\n').digest('hex'));
+    if (url.includes('application/json,')) {
+      const forged = inspect('const value = `\n' + comment + '\n`;');
+      assert.ok(forged.executable_markers.includes('connectRustLyricsDevTuning'));
+      assert.deepEqual(forged.map_references, []);
+    }
+    if (comment.startsWith('/*')) {
+      assert.ok(inspect(comment + ' connectRustLyricsDevTuning();').executable_markers.includes('connectRustLyricsDevTuning'));
+    }
+    for (const text of ['connectRustLyricsDevTuning();\n' + comment,
+      comment + '\nconnectRustLyricsDevTuning();',
+      'const forged = `\n' + comment + '\nconnectRustLyricsDevTuning()\n`;',
+      'const forged = "' + comment.replaceAll('"', '\\"') + '"; connectRustLyricsDevTuning();']) {
+      const actual = inspect(text);
+      assert.ok(actual.executable_markers.includes('connectRustLyricsDevTuning'));
+    }
+  }
+  for (const url of ['data:text/html,<script>connectRustLyricsDevTuning()</script>',
+    'data:application/javascript,connectRustLyricsDevTuning()',
+    'data:application/json,%7BconnectRustLyricsDevTuning',
+    'data:application/json,' + encodeURIComponent(JSON.stringify({version: 2, sourcesContent: ['connectRustLyricsDevTuning']})),
+    'data:application/json;base64,!!!connectRustLyricsDevTuning']) {
+    assert.throws(() => inspect('console.log(1);\n//# sourceMappingURL=' + url), /map|JSON|base64/i);
+  }
+});
