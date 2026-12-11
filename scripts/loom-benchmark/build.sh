@@ -7,6 +7,7 @@ if [[ $# != 4 || ! "$1" =~ ^(deps|build)$ || ! "$2" =~ ^(baseline|loom)$ ]]; the
 fi
 task=$1
 variant=$2
+harness_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 harness=$(cd "$(dirname "${BASH_SOURCE[0]}")" && git rev-parse HEAD)
 repo=$(realpath "$3")
 mkdir -p "$4"
@@ -19,7 +20,7 @@ peer_flags=(--legacy-peer-deps=false --strict-peer-deps)
 if [[ "$variant" == loom ]]; then
   export KINESYNC_RENDERER=loom
   template=58.0.35
-  echo "58d908ed0d96f540eb0f165bde4f7e2ff68ba2d96bcc7b608fa1fe58a393c2ea  ../vendor/react-native-loom-$loom_commit.tgz" | sha256sum --check
+  echo "9ad788aafd1c771c0ca165b269f6c4d645b075221f13c9ea51e20e9e8f50415f  ../vendor/react-native-loom-$loom_commit.tgz" | sha256sum --check
 elif [[ "${BASELINE_PEER_POLICY:-strict}" == recorded-baseline ]]; then
   # The exact RC baseline has an incompatible prerelease peer range. Honor its
   # checked-in npm policy only for the explicitly configured baseline.
@@ -53,6 +54,13 @@ JS
 # This package ships the x86_64 static libs directly. The esbuild platform
 # optional dependency also ships its executable, so no lifecycle is needed.
 if [[ "$task" == deps ]]; then exit 0; fi
+
+# Stage the pinned, checksum-verified implementation with bounded network
+# retries before expensive native work. Both APK variants use the same bytes.
+export KINESYNC_BENCHMARK_PLUGIN_REPO="$output/foojay-repository"
+bash "$harness_dir/scripts/loom-benchmark/prepare-foojay.sh" "$KINESYNC_BENCHMARK_PLUGIN_REPO" 2>&1 | tee "$output/foojay-download.log"
+sha256sum "$KINESYNC_BENCHMARK_PLUGIN_REPO/org/gradle/toolchains/foojay-resolver/1.0.0/foojay-resolver-1.0.0.jar" >> "$output/build-info.txt"
+cp "$harness_dir/scripts/loom-benchmark/foojay.gradle" "$output/"
 
 test ! -e android
 sdk_root=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK required}}
@@ -221,7 +229,8 @@ cp android/kinesync-benchmark-sdk.gradle "$output/"
 
 (
   cd android
-  ./gradlew --init-script kinesync-benchmark-sdk.gradle --no-daemon --stacktrace --max-workers=2 \
+  ./gradlew --init-script "$harness_dir/scripts/loom-benchmark/foojay.gradle" \
+    --init-script kinesync-benchmark-sdk.gradle --no-daemon --stacktrace --max-workers=2 \
     '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g' \
     -PreactNativeArchitectures=x86_64 :app:verifyBenchmarkCompileSdk :app:assembleDebug
 ) 2>&1 | tee "$output/gradle.log"

@@ -1,0 +1,34 @@
+// Only the benchmark invocation uses this init script. It also reaches
+// included builds, without modifying their checked-in settings.gradle.kts.
+def repositoryPath = System.getenv('KINESYNC_BENCHMARK_PLUGIN_REPO')
+if (!repositoryPath) {
+    throw new GradleException('KINESYNC_BENCHMARK_PLUGIN_REPO is required')
+}
+def repositoryDirectory = new File(repositoryPath).canonicalFile
+def jar = new File(repositoryDirectory, 'org/gradle/toolchains/foojay-resolver/1.0.0/foojay-resolver-1.0.0.jar')
+if (!jar.isFile()) {
+    throw new GradleException("Missing verified Foojay implementation: ${jar}")
+}
+gradle.beforeSettings { settings ->
+    def repositories = settings.pluginManagement.repositories
+    repositories.maven {
+        name = 'kinesyncBenchmarkFoojay'
+        url = repositoryDirectory.toURI()
+        // The pinned implementation is self-contained. Do not request remote
+        // POM/Gradle metadata or follow metadata redirects.
+        metadataSources { artifact() }
+        content { includeModule('org.gradle.toolchains', 'foojay-resolver') }
+    }
+    // Apply to repositories declared later by included settings too. Avoid
+    // exclusiveContent, which forbids later buildscript repository additions.
+    repositories.configureEach {
+        if (name != 'kinesyncBenchmarkFoojay') {
+            content { excludeModule('org.gradle.toolchains', 'foojay-resolver') }
+        }
+    }
+    settings.pluginManagement.resolutionStrategy.eachPlugin {
+        if (requested.id.id == 'org.gradle.toolchains.foojay-resolver-convention') {
+            useModule('org.gradle.toolchains:foojay-resolver:1.0.0')
+        }
+    }
+}
