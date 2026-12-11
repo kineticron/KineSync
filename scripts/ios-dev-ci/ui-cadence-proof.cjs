@@ -11,10 +11,10 @@ function strictUtf8(bytes){
  return text;
 }
 function asciiIdentity(text){
- need(typeof text==='string'&&/^[\x09\x0a\x0d\x20-\x7e]*$/.test(text),'Unsupported non-ASCII/control identity text');
+ need(typeof text==='string'&&/^[\x09\x0a\x20-\x7e]*$/.test(text),'Unsupported non-ASCII/control identity text');
  return text;
 }
-const trimAscii=text=>text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,'');
+const indentation=text=>text.replace(/^[ \t]+/,'');
 function oneLine(text){need(typeof text==='string'&&!text.includes('\0')&&strictUtf8(Buffer.from(text,'utf8'))===text&&/^[^\r\n]+\r?\n?$/.test(text),'Ambiguous line output');return text.replace(/\r?\n$/,'');}
 const read=f=>strictUtf8(fs.readFileSync(f));
 const escape=s=>s.replace(/[.*+?^$()|[\]\\{}]/g,'\\$&');
@@ -26,23 +26,41 @@ function validateIdentity(v){
 function validateCompilation(log){
  asciiIdentity(log);
  for(const name of ['RCTLoomDisplayLink','RCTScheduler'])
-  need(log.split('\n').some(l=>/^CompileC\s/.test(l)&&l.includes('/'+name+'.o ')&&l.includes('/'+name+'.mm ')&&/\barm64\b/.test(l)),'Missing compilation '+name);
+  need(log.split('\n').some(l=>/^CompileC[ \t]/.test(l)&&l.includes('/'+name+'.o ')&&l.includes('/'+name+'.mm ')&&/\barm64\b/.test(l)),'Missing compilation '+name);
  for(const name of ['KineSyncUICadenceDiagnosticsModule','ExpoModulesProvider'])
-  need(log.split('\n').some(l=>/^SwiftCompile\s/.test(l)&&/\barm64\b/.test(l)&&l.includes('/'+name+'.swift')),'Missing compilation '+name);
+  need(log.split('\n').some(l=>/^SwiftCompile[ \t]/.test(l)&&/\barm64\b/.test(l)&&l.includes('/'+name+'.swift')),'Missing compilation '+name);
 }
 function validateSwift(final,provider){
  asciiIdentity(final);asciiIdentity(provider);
  const cls='KineSyncRustLyrics.KineSyncUICadenceDiagnosticsModule';
- const lines=final.split('\n').filter(l=>/\b[TDStds]\s/.test(l));
+ const lines=final.split('\n').filter(l=>/\b[TDStds][ \t]/.test(l));
  need(lines.some(l=>l.endsWith('type metadata for '+cls)),'Missing linked Swift class');
- need(lines.some(l=>l.includes(cls+'.definition() -> ExpoModulesCore.ModuleDefinition')),'Missing linked definition');
- need(provider.split('\n').some(l=>/\bU\s/.test(l)&&l.endsWith('type metadata accessor for '+cls)),'Missing compiled provider reference');
+ need(lines.some(l=>l.endsWith(cls+'.definition() -> ExpoModulesCore.ModuleDefinition')),'Missing linked definition');
+ need(provider.split('\n').some(l=>/\bU[ \t]/.test(l)&&l.endsWith('type metadata accessor for '+cls)),'Missing compiled provider reference');
 }
 function parseLinkMap(text){
  asciiIdentity(text);
- need(text.includes('# Object files:')&&text.includes('# Symbols:'),'Malformed LinkMap');
- const objects=[...text.split('# Object files:')[1].split('# Sections:')[0].matchAll(/^\[\s*(\d+)\]\s+(.+)$/gm)].map(m=>({id:Number(m[1]),member:m[2]}));
- const symbols=[...text.split('# Symbols:')[1].split('# Dead Stripped Symbols:')[0].matchAll(/^(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+\[\s*(\d+)\]\s+(.+)$/gm)].map(m=>({address:BigInt(m[1]),size:BigInt(m[2]),id:Number(m[3]),name:m[4]}));
+ const lines=text.split('\n'),headers=['# Object files:','# Sections:','# Symbols:','# Dead Stripped Symbols:'];
+ const positions=headers.map(header=>{
+  const found=lines.flatMap((line,i)=>line===header?[i]:[]);
+  need(found.length===1,'Missing/ambiguous LinkMap header '+header);return found[0];
+ });
+ need(positions.every((n,i)=>i===0||n>positions[i-1]),'Unordered LinkMap tables');
+ const rows=(from,to)=>lines.slice(from+1,to).filter(line=>line!==''&&!line.startsWith('# '));
+ const id=value=>{const number=Number(value);need(Number.isSafeInteger(number)&&number>=0,'Unsupported object ID');return number;};
+ const objects=rows(positions[0],positions[1]).map(line=>{
+  const m=/^\[[ \t]*([0-9]+)\] (.+)$/.exec(line);need(m,'Unsupported object table row');
+  return {id:id(m[1]),member:m[2]};
+ });
+ need(objects.length>0&&new Set(objects.map(o=>o.id)).size===objects.length&&new Set(objects.map(o=>o.member)).size===objects.length,'Duplicate object ID/path');
+ const symbols=rows(positions[2],positions[3]).map(line=>{
+  const m=/^(0x[0-9a-fA-F]+)[ \t]+(0x[0-9a-fA-F]+)[ \t]+\[[ \t]*([0-9]+)\] (.+)$/.exec(line);
+  need(m,'Unsupported symbol table row');
+  const row={address:BigInt(m[1]),size:BigInt(m[2]),id:id(m[3]),name:m[4]};
+  need(objects.some(o=>o.id===row.id),'Unknown symbol object ID');return row;
+ });
+ const keys=symbols.map(s=>[s.address,s.size,s.id,s.name].join('|'));
+ need(new Set(keys).size===keys.length,'Duplicate symbol table row');
  return {live(name,symbol){
   const found=objects.filter(o=>new RegExp('(?:[/(:])'+escape(name)+'\\)?$').test(o.member));
   need(found.length===1,'Missing/ambiguous object '+name);
@@ -52,7 +70,7 @@ function parseLinkMap(text){
 }
 
 function methodList(lines,key,implementation){
- const header=new RegExp('^'+key+'\\s+0x0*[1-9a-fA-F][0-9a-fA-F]*\\s+\\(struct method_list_t \\*\\)$');
+ const header=new RegExp('^'+key+'[ \\t]+0x0*[1-9a-fA-F][0-9a-fA-F]*[ \\t]+\\(struct method_list_t \\*\\)$');
  const indices=lines.flatMap((line,i)=>header.test(line)?[i]:[]);
  need(indices.length===1,'Missing/ambiguous '+key+' method list');
  const start=indices[0]+1;
@@ -65,7 +83,7 @@ function methodList(lines,key,implementation){
  const entries=[];let entry;
  for(const line of body){
   if(/^(?:entsize|entsizeAndFlags) (?:0x[0-9a-fA-F]+|[0-9]+)$/.test(line)||line===counts[0])continue;
-  const match=/^(name|types|imp)\s+0x[0-9a-fA-F]+(?:\s+\(0x[0-9a-fA-F]+\))?\s+(.+)$/.exec(line);
+  const match=/^(name|types|imp)[ \t]+0x[0-9a-fA-F]+(?:[ \t]+\(0x[0-9a-fA-F]+\))? (.+)$/.exec(line);
   need(match,'Unsupported method-list record '+line);
   const [,field,value]=match;
   if(field==='name'){need(body.indexOf(counts[0])<body.indexOf(line),'Method entry before count');entry={name:value};entries.push(entry);}
@@ -73,7 +91,7 @@ function methodList(lines,key,implementation){
    need(entry&&!(field in entry),'Orphan/duplicate method field');
    if(field==='imp')need('types' in entry,'Implementation before ABI');
    entry[field]=value;
-   if(field==='imp')entry.impAddress=BigInt(/^imp\s+(0x[0-9a-fA-F]+)/.exec(line)[1]).toString(16);
+   if(field==='imp')entry.impAddress=BigInt(/^imp[ \t]+(0x[0-9a-fA-F]+)/.exec(line)[1]).toString(16);
   }
  }
  need(entries.length===count&&entries.every(e=>typeof e.types==='string'&&(implementation?typeof e.imp==='string':!('imp' in e))),'Method count/entry mismatch');
@@ -81,13 +99,13 @@ function methodList(lines,key,implementation){
 }
 function validateMetadata(text,finalSymbols){
  asciiIdentity(text);asciiIdentity(finalSymbols);
- const matches=[...text.matchAll(/^[0-9a-fA-F]{8,16}\s+0x[0-9a-fA-F]+\s+_OBJC_CLASS_\$_KineSyncUICadenceCollector\s*$/gm)];
+ const matches=[...text.matchAll(/^[0-9a-fA-F]{8,16}[ \t]+0x[0-9a-fA-F]+ _OBJC_CLASS_\$_KineSyncUICadenceCollector$/gm)];
  need(matches.length===1,'Missing/ambiguous collector class');
  const tail=text.slice(matches[0].index+matches[0][0].length);
- const stop=tail.search(/^(?:Contents of |[0-9a-fA-F]{8,16}\s+0x[0-9a-fA-F]+\s+_OBJC_CLASS_)/m);
+ const stop=tail.search(/^(?:Contents of |[0-9a-fA-F]{8,16}[ \t]+0x[0-9a-fA-F]+[ \t]+_OBJC_CLASS_)/m);
  const block=tail.slice(0,stop<0?undefined:stop);
- const parts=block.split(/\bMeta Class\b/);need(parts.length===2,'Missing/ambiguous metaclass');
- const lines=parts[0].split('\n').map(l=>trimAscii(l)).filter(Boolean);
+ const parts=block.split(/^[ \t]+Meta Class$/m);need(parts.length===2,'Missing/ambiguous metaclass');
+ const lines=parts[0].split('\n').map(l=>indentation(l)).filter(Boolean);
  const adoption=lines.flatMap((line,i)=>/^baseProtocols 0x0*[1-9a-fA-F][0-9a-fA-F]*$/.test(line)?[i]:[]);
  need(adoption.length===1,'Missing/ambiguous protocol adoption');
  const protocol=lines.slice(adoption[0]+1);
@@ -99,12 +117,12 @@ function validateMetadata(text,finalSymbols){
  need(names.length===1&&/^name 0x[0-9a-fA-F]+ KineSyncUICadenceSnapshot$/.test(names[0]),'Wrong adopted protocol');
  const required=methodList(protocol,'classMethods',false).filter(e=>e.name==='uiCadenceSnapshot');
  need(required.length===1&&required[0].types==='@16@0:8','Missing/ambiguous protocol class ABI');
- const implementation=methodList(parts[1].split('\n').map(l=>trimAscii(l)).filter(Boolean),'baseMethods',true)
+ const implementation=methodList(parts[1].split('\n').map(l=>indentation(l)).filter(Boolean),'baseMethods',true)
   .filter(e=>e.name==='uiCadenceSnapshot');
  need(implementation.length===1&&implementation[0].types==='@16@0:8'&&implementation[0].imp==='+[KineSyncUICadenceCollector uiCadenceSnapshot]','Missing/ambiguous typed class implementation');
  const imp=implementation[0];
  need(typeof finalSymbols==='string','Missing final-image symbol evidence');
- const definitions=[...finalSymbols.matchAll(/^([0-9a-fA-F]{16})\s+[tT]\s+(.+)$/gm)].filter(m=>m[2]===imp.imp);
+ const definitions=[...finalSymbols.matchAll(/^([0-9a-fA-F]{16})[ \t]+[tT] (.+)$/gm)].filter(m=>m[2]===imp.imp);
  need(definitions.length===1&&BigInt('0x'+definitions[0][1]).toString(16)===imp.impAddress,'Final implementation address mismatch');
 
 }
@@ -117,7 +135,7 @@ function validateToolHelp(help){
  asciiIdentity(help);
  need(typeof help==='string'&&help.length>0,'Missing decoder help');
  for(const option of ['--macho','--reloc','--full-contents'])
-  need(help.split(/\s+/).some(token=>token===option||token===option+','),'Unsupported Apple tool option '+option);
+  need(help.split(/[ \t\r\n]+/).some(token=>token===option||token===option+','),'Unsupported Apple tool option '+option);
 }
 function checkedOutput(record,input){
  need(record&&record.inputSha256===hash(input),'Tool/input hash mismatch');
@@ -128,12 +146,12 @@ function checkedOutput(record,input){
  return asciiIdentity(decoded);
 }
 function sectionsFrom(text,bytes){
- const sections=[];const parts=text.split(/^\s*Section\s*$/m);
- need(trimAscii(parts[0])===''||/^\/[^\n]+:\nLoad command [0-9]+\n/.test(parts[0]),'Unsupported section output header');
+ const sections=[];const parts=text.split(/^[ \t]*Section$/m);
+ need(/^[ \t\n]*$/.test(parts[0])||/^\/[^\n]+:\nLoad command [0-9]+\n/.test(parts[0]),'Unsupported section output header');
  const chunks=parts.slice(1).map(c=>c.split(/^Load command /m)[0]);
  need(chunks.length>0,'No decoded sections');
  for(const chunk of chunks){
-  const field=(key,pattern)=>one([...chunk.matchAll(new RegExp('^\\s*'+key+'\\s+('+pattern+')\\s*$','gm'))].map(m=>m[1]),'section '+key);
+  const field=(key,pattern)=>one([...chunk.matchAll(new RegExp('^[ \\t]*'+key+'[ \\t]+('+pattern+')$','gm'))].map(m=>m[1]),'section '+key);
   const name=field('sectname','__[A-Za-z0-9_]+'),segment=field('segname','__[A-Za-z0-9_]+');
   const address=BigInt(field('addr','0x[0-9a-fA-F]+')),size=BigInt(field('size','0x[0-9a-fA-F]+')),offset=BigInt(field('offset','[0-9]+'));
   const flags=BigInt(field('flags','0x[0-9a-fA-F]+'));
@@ -153,7 +171,7 @@ function symbolsFrom(text,sections){
   let m=/^([0-9a-fA-F]{16}) \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) (?:non-external|external|private external)(?: \[[^\]]+\])? (.+)$/.exec(line);
   if(m){const section=one(sections.filter(s=>s.key===m[2]+','+m[3]),'symbol section');const address=BigInt('0x'+m[1]);need(address>=section.address&&address<section.address+section.size,'Symbol outside section');symbols.push({name:m[4],section,address});continue;}
   // Undefined symbols are supporting references, never addresses.
-  if(/^\s*\(undefined\) external .+$/.test(line))continue;
+  if(/^[ \t]*\(undefined\) external .+$/.test(line))continue;
   throw Error('Unsupported nm -nm record '+line);
  }
  need(symbols.length>0,'Missing defined symbols');return symbols;
@@ -162,12 +180,12 @@ function relocationsFrom(text,sections){
  const result=[];let section,expected=0,count=0;
  const finish=()=>{if(section)need(count===expected,'Relocation row count mismatch');};
  for(const raw of text.split('\n')){
-  const line=trimAscii(raw);if(!line)continue;
+  const line=indentation(raw);if(line==='')continue;
   const h=/^Relocation information \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) ([0-9]+) entries$/.exec(line);
   if(h){finish();section=one(sections.filter(s=>s.key===h[1]+','+h[2]),'relocation section');expected=Number(h[3]);count=0;continue;}
-  if(/^address\s+pcrel\s+length\s+extern\s+type\s+scattered\s+symbolnum\/value$/.test(line))continue;
+  if(/^address[ \t]+pcrel[ \t]+length[ \t]+extern[ \t]+type[ \t]+scattered[ \t]+symbolnum\/value$/.test(line))continue;
   if(/^\/[^\n]+:$/.test(line)&&!section)continue;
-  const m=/^([0-9a-fA-F]{8,16})\s+(True|False)\s+(long|\?\(\s*3\))\s+(True|False)\s+([A-Z0-9_]+)\s+(True|False)\s+(\S+)$/.exec(line);
+  const m=/^([0-9a-fA-F]{8,16})[ \t]+(True|False)[ \t]+(long|\?\([ \t]*3\))[ \t]+(True|False)[ \t]+([A-Z0-9_]+)[ \t]+(True|False)[ \t]+(\S+)$/.exec(line);
   need(m&&section,'Unsupported relocation output '+line);
   const offset=BigInt('0x'+m[1]),width=m[3]==='long'?4n:8n;
   need(offset+width<=section.size,'Relocation outside section');
@@ -180,7 +198,7 @@ function relocationsFrom(text,sections){
 function methods(text,sections){
  const records=[];let current,section;
  for(const line of text.split('\n')){
-  if(!trimAscii(line))continue;
+  if(/^[ \t]*$/.test(line))continue;
   const h=/^Contents of \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) section$/.exec(line);
   if(h){section=one(sections.filter(s=>s.key===h[1]+','+h[2]),'disassembly section');current=undefined;continue;}
   if(/^\/[^\n]+:$/.test(line)&&!current)continue;
@@ -189,12 +207,15 @@ function methods(text,sections){
    const name=line.slice(0,-1);need(!records.some(r=>r.name===name),'Duplicate method');
    current={name,section,instructions:[]};records.push(current);continue;
   }
-  const m=/^\s*([0-9a-fA-F]{8,16})\s+([a-z][a-z0-9.]*)\s*(.*)$/.exec(line);
+  const m=/^[ \t]*([0-9a-fA-F]{8,16})[ \t]+([a-z][a-z0-9.]*)(?:[ \t](.*))?$/.exec(line);
   need(m&&current,'Unsupported disassembly record');
   const address=BigInt('0x'+m[1]),previous=current.instructions.at(-1);
   need(address%4n===0n&&address>=section.address&&address+4n<=section.address+section.size&&(!previous||address===previous.address+4n),'Instruction outside section/noncontiguous');
-  // Comments are never identity evidence.
-  const code=trimAscii(m[3].split(/;|\/\/|##/)[0]);
+  // One explicit ASCII space separates an optional comment from operands.
+  // Never trim operands: additional suffix bytes remain identity and fail.
+  const operands=m[3]===undefined?'':m[3];
+  const comment=/^(.*?) (?:;|\/\/|##)/.exec(operands);
+  const code=comment?comment[1]:operands;
   current.instructions.push({address,op:m[2],code,section});
  }
  need(records.length>0,'No disassembled methods');return records;
@@ -447,12 +468,12 @@ function artifact(env=process.env){
    for(const calls of Object.values(bindings))for(const call of calls){
     const live=map.live(name+'.o',call.method);
     const definition=one(live.definitions,'live caller definition');
-    const finalDefinitions=[...final.matchAll(/^([0-9a-fA-F]{16})\s+[tT]\s+(.+)$/gm)].filter(m=>m[2]===call.method);
+    const finalDefinitions=[...final.matchAll(/^([0-9a-fA-F]{16})[ \t]+[tT] (.+)$/gm)].filter(m=>m[2]===call.method);
     need(finalDefinitions.length===1&&BigInt('0x'+finalDefinitions[0][1])===definition.address,'Bound caller final/LinkMap address mismatch');
    }
    owners.push({...validateOwner(evidence,index+1),bindings});
    const loadName='+['+name+' load]',loadDefinition=one(map.live(name+'.o',loadName).definitions,'owner load LinkMap definition');
-   const loadSymbols=[...final.matchAll(/^([0-9a-fA-F]{16})\s+[tT]\s+(.+)$/gm)].filter(m=>m[2]===loadName);
+   const loadSymbols=[...final.matchAll(/^([0-9a-fA-F]{16})[ \t]+[tT] (.+)$/gm)].filter(m=>m[2]===loadName);
    need(loadSymbols.length===1&&BigInt('0x'+loadSymbols[0][1])===loadDefinition.address,'Owner load final/LinkMap address mismatch');
   }
   const vendor=path.join(root,'vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz');

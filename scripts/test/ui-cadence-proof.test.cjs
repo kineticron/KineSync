@@ -333,3 +333,63 @@ test('raw selector identity has exact case, finite length and bounded first NUL'
   assert.throws(()=>validateBindings(e,1));
  }
 });
+
+function checkedText(value){
+ const input=Buffer.from('SYNTHETIC metadata/linkmap input'),stdoutBytes=Buffer.from(value);
+ return checkedOutput({inputSha256:hash(input),toolSha256:'a'.repeat(64),toolPath:'/synthetic/tool',version:'synthetic',status:0,stderr:'',stdout:value,stdoutBytes,stdoutSha256:hash(stdoutBytes)},input);
+}
+test('metadata payload suffix and prefix whitespace remains identity in rehashed records',()=>{
+ const lines=metadata.split('\n');
+ for(let i=0;i<lines.length;i++){
+  if(!/^ (?:name|types|imp) /.test(lines[i]))continue;
+  for(const suffix of [' ','\t','  ',' \t']){
+   const mutation=[...lines];mutation[i]+=suffix;
+   assert.throws(()=>validateMetadata(checkedText(mutation.join('\n')),finalSnapshot),'suffix line '+i);
+  }
+  const mutation=[...lines];mutation[i]=mutation[i].replace(/(0x[0-9a-f]+) /,'$1  ');
+  assert.throws(()=>validateMetadata(checkedText(mutation.join('\n')),finalSnapshot),'extra payload separator '+i);
+ }
+ for(const key of ['_OBJC_CLASS_$_KineSyncUICadenceCollector','Meta Class']){
+  const mutation=metadata.replace(key+'\n',key+' \n');
+  assert.throws(()=>validateMetadata(checkedText(mutation),finalSnapshot),key);
+ }
+ assert.doesNotThrow(()=>validateMetadata(checkedText(metadata.replace(/^ /gm,'\t  ')),finalSnapshot));
+});
+const exactMap='# Object files:\n[ 1] /p/lib.a(RCTLoomDisplayLink.o)\n[ 2] /p/lib.a(RCTScheduler.o)\n# Sections:\n# Symbols:\n0x10 0x10 [ 1] +[RCTLoomDisplayLink load]\n0x20 0x10 [ 2] +[RCTScheduler load]\n# Dead Stripped Symbols:\n';
+test('LinkMap ID-to-path bijection rejects duplicate IDs, paths, rows, headers and unknown symbol IDs',()=>{
+ for(const row of ['[ 1] /wrong/Other.o','[ 1] /p/lib.a(RCTLoomDisplayLink.o)','[ 3] /p/lib.a(RCTLoomDisplayLink.o)','[ 01] /wrong/Other.o','[ 9007199254740993] /wrong/Other.o','unparsed object row']){
+  const mutation=exactMap.replace('# Sections:',row+'\n# Sections:');
+  assert.throws(()=>parseLinkMap(checkedText(mutation)).live('RCTLoomDisplayLink.o','+[RCTLoomDisplayLink load]'),row);
+ }
+ for(const mutation of [
+  exactMap.replace('[ 2] +[RCTScheduler load]','[ 3] +[RCTScheduler load]'),
+  exactMap.replace('# Symbols:','# Symbols:\n# Symbols:'),
+  exactMap.replace('# Object files:','# Object files:\n# Object files:'),
+  exactMap.replace('# Sections:','# Sections:\n# Sections:'),
+  exactMap.replace('# Dead Stripped Symbols:','# Dead Stripped Symbols:\n# Dead Stripped Symbols:'),
+  exactMap.replace('# Dead Stripped Symbols:','0x10 0x10 [ 1] +[RCTLoomDisplayLink load]\n# Dead Stripped Symbols:'),
+  exactMap.replace('# Symbols:','# Symbols:\ninvalid symbol row'),
+ ])assert.throws(()=>parseLinkMap(checkedText(mutation)));
+});
+test('section and relocation identities cannot lose suffix bytes through trim',()=>{
+ for(const key of ['sectname __text','segname __TEXT'])
+  rejects(mutate('sections',s=>s.replace(key+'\n',key+' \n')));
+ for(const suffix of [' ','\t']){
+  rejects(mutate('relocations',s=>s.replaceAll('False _classSlot','False _classSlot'+suffix)));
+  rejects(mutate('relocations',s=>s.replaceAll('False _objc_msgSend','False _objc_msgSend'+suffix)));
+ }
+});
+
+test('LF record boundaries and exact final-symbol/callee payload boundaries are not whitespace normalization',()=>{
+ for(const mutation of [
+  metadata.replaceAll('\n','\r\n'),
+  metadata.replace(' name 0x100005000 KineSyncUICadenceSnapshot',' name 0x100005000 \nKineSyncUICadenceSnapshot'),
+  metadata.replace(' name 0x100005000 KineSyncUICadenceSnapshot',' name 0x100005000\tKineSyncUICadenceSnapshot'),
+ ])assert.throws(()=>validateMetadata(checkedText(mutation),finalSnapshot));
+ for(const suffix of [' ','\t','\r']){
+  assert.throws(()=>validateMetadata(checkedText(metadata),finalSnapshot+suffix));
+  rejects(mutate('disassembly',s=>s.replaceAll('bl _objc_msgSend','bl _objc_msgSend'+suffix)));
+ }
+ assert.throws(()=>validateMetadata(metadata,finalSnapshot.replace(' t ',' t  ')));
+ rejects(mutate('disassembly',s=>s.replaceAll('bl _objc_msgSend','bl  _objc_msgSend')));
+});
