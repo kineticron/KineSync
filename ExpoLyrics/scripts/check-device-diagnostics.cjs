@@ -898,10 +898,12 @@ test('root exports before provider setup resolves, then actual provider and prev
   assert(nodes(page).some(node => node.type === 'SpotifyLoginModal' && node.props.diagnosticStep === 1));
   const previewProps = nodes(page).find(node => node.type.name === 'RendererPreview').props;
   assert.equal(previewProps.active, true);
-  const preview = h.preview(previewProps);
-  const rust = nodes(preview).find(node => node.type === 'RustLyricsView');
-  assert.equal(rust.props.demoLyrics.length, 5);
-  assert(rust.props.diagnosticPreview);
+  // Viewport gating has its own behavioral check (check-onboarding-style-previews); no geometry exists in this harness.
+  const preview = h.preview({ ...previewProps, viewport: undefined });
+  const rusts = nodes(preview).filter(node => node.type === 'RustLyricsView');
+  assert.equal(rusts.length, 2, 'both styles are live');
+  assert.equal(rusts[0].props.demoLyrics.length, 5);
+  assert.equal(rusts.filter(node => node.props.diagnosticPreview).length, 1, 'diagnostics only on the selected card');
   const during = h.snapshot();
   assert.equal(during.step, 1);
   assert(during.boot.onboarding.entered && during.boot.preview.entered);

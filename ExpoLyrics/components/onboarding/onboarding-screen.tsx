@@ -1,6 +1,6 @@
 import type { PreviewPhase, TraceScope } from '@/lib/device-diagnostics';
 import { ScannerSession } from "@/lib/scanner-session";
-import { RendererPreview } from "./renderer-preview";
+import { RendererPreview, createPreviewViewport, type PreviewViewport } from "./renderer-preview";
 import { GradientWord } from './gradient-word';
 import { BEAUTIFUL_GRADIENT, LyricReveal, MODERN_GRADIENT, SetupBackground } from './setup-motion';
 import Ionicons from "@react-native-vector-icons/ionicons";
@@ -167,6 +167,7 @@ function StepPage({
   landscape,
   children,
   onDiagnostic,
+  viewport,
 }: {
   index: number;
   itemWidth: number;
@@ -175,7 +176,13 @@ function StepPage({
   landscape: boolean;
   children: ReactNode;
   onDiagnostic?: PagerDiagnostic;
+  viewport?: PreviewViewport;
 }) {
+  const pageScroll = useRef<any>(null);
+  useEffect(() => {
+    viewport?.setContent(() => pageScroll.current?.getInnerViewRef?.() ?? null);
+    viewport?.invalidate();
+  }, [viewport]);
   const reduceMotion = useReducedMotion();
   const insets = useSafeAreaInsets();
   const animatedStyle = useAnimatedStyle(() => {
@@ -205,9 +212,12 @@ function StepPage({
 
   return (
     <ScrollView
+      ref={pageScroll}
       style={{ width: itemWidth }}
-      onLayout={onDiagnostic ? ({ nativeEvent: { layout } }) => onDiagnostic('pager-layout', 2 + index, layout.width, layout.height) : undefined}
-      onContentSizeChange={onDiagnostic ? (width, height) => onDiagnostic('pager-content', 1 + index, width, height) : undefined}
+      scrollEventThrottle={viewport ? 32 : undefined}
+      onScroll={viewport ? ({ nativeEvent: { contentOffset } }) => viewport.setOffset(contentOffset.y) : undefined}
+      onLayout={viewport || onDiagnostic ? ({ nativeEvent: { layout } }) => { viewport?.setHeight(layout.height); onDiagnostic?.('pager-layout', 2 + index, layout.width, layout.height); } : undefined}
+      onContentSizeChange={viewport || onDiagnostic ? (width, height) => { viewport?.invalidate(); onDiagnostic?.('pager-content', 1 + index, width, height); } : undefined}
       onScrollBeginDrag={onDiagnostic ? ({ nativeEvent: { contentOffset } }) => onDiagnostic('pager-scroll', 3 + index, contentOffset.x, contentOffset.y) : undefined}
       onScrollEndDrag={onDiagnostic ? ({ nativeEvent: { contentOffset } }) => onDiagnostic('pager-scroll', 6 + index, contentOffset.x, contentOffset.y) : undefined}
       onMomentumScrollEnd={onDiagnostic ? ({ nativeEvent: { contentOffset } }) => onDiagnostic('pager-scroll', 9 + index, contentOffset.x, contentOffset.y) : undefined}
@@ -330,6 +340,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const setSpotifySignedIn = useSpotifySessionStore((s) => s.setSignedIn);
   const spotifyLoginCompletedRef = useRef(false);
   const scrollRef = useRef<any>(null);
+  const previewViewport = useMemo(createPreviewViewport, []);
   const stepRef = useRef(step);
   stepRef.current = step;
 
@@ -578,6 +589,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
               active={index === step}
               landscape={landscape}
               onDiagnostic={diagnosticsEnabled ? recordPagerDiagnostic : undefined}
+              viewport={index === 1 ? previewViewport : undefined}
             >
               <View style={[index === 0 ? styles.welcomeRow : styles.stepLayout, columnLayout && styles.stepLandscape, index === 1 && threeColumns && styles.appearanceLayoutLandscape]}>
               <View style={[index === 0 ? styles.welcomeArtColumn : styles.stepHeading, columnLayout && styles.headingLandscape, index === 1 && threeColumns && styles.appearanceHeadingLandscape]}>
@@ -608,7 +620,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
                 </View>
               </>}
 
-              {index === 1 ? <RendererPreview active={step === 1} sideBySide={threeColumns} /> : null}
+              {index === 1 ? <RendererPreview active={step === 1} sideBySide={threeColumns} viewport={previewViewport} /> : null}
 
               {index === 2 && playbackMode === "unset" ? (
                 <BlurView intensity={30} tint="dark" style={[styles.inlinePanel, landscape && styles.inlinePanelLandscape]}>

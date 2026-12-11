@@ -1,5 +1,5 @@
 import Ionicons from "@react-native-vector-icons/ionicons";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AppState,
   StyleSheet,
@@ -24,8 +24,44 @@ const diagnostics = diagnosticsEnabled ? (require('@/lib/device-diagnostics') as
 
 const witness = diagnostics?.diagnosticWitness('preview');
 const PREVIEW_DURATION_MS = 25000;
+type Panel = "spicy" | "amll";
+type PanelGeometry = { top: number; height: number } | null;
 
-export function RendererPreview({ active, sideBySide = false }: { active: boolean; sideBySide?: boolean }) {
+// A positive intersection of a card with the clipped page viewport, in scroll-content coordinates.
+export function previewPanelVisible(offset: number, viewportHeight: number, top: number, height: number) {
+  return viewportHeight > 0 && height > 0 && top < offset + viewportHeight && top + height > offset;
+}
+
+// Shared by StepPage (writes scroll offset and viewport height) and RendererPreview (reads them).
+// It holds plain values and never causes React renders itself.
+export type PreviewViewport = {
+  setOffset(offset: number): void;
+  setHeight(height: number): void;
+  invalidate(): void;
+  setContent(getter: () => unknown): void;
+  getContent(): unknown;
+  read(): { offset: number; height: number };
+  subscribe(listener: (kind: "scroll" | "layout") => void): () => void;
+};
+
+export function createPreviewViewport(): PreviewViewport {
+  let offset = 0;
+  let height = 0;
+  let content: () => unknown = () => null;
+  const listeners = new Set<(kind: "scroll" | "layout") => void>();
+  const emit = (kind: "scroll" | "layout") => listeners.forEach((listener) => listener(kind));
+  return {
+    setOffset(next) { if (next !== offset) { offset = next; emit("scroll"); } },
+    setHeight(next) { if (next !== height) { height = next; emit("layout"); } },
+    invalidate() { emit("layout"); },
+    setContent(getter) { content = getter; },
+    getContent: () => content(),
+    read: () => ({ offset, height }),
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+  };
+}
+
+export function RendererPreview({ active, sideBySide = false, viewport }: { active: boolean; sideBySide?: boolean; viewport?: PreviewViewport }) {
   if (witness && !witness.entered) witness.entered = true;
   const selected = usePlaybackStore((s) => s.lyricsStyle);
   const select = usePlaybackStore((s) => s.setLyricsStyle);
@@ -38,6 +74,62 @@ export function RendererPreview({ active, sideBySide = false }: { active: boolea
   const landscape = width > height;
   const insets = useSafeAreaInsets();
   const running = active && foreground;
+  // Without a viewport source every card counts as visible. With one, visibility starts unknown (closed).
+  const [visible, setVisible] = useState<Record<Panel, boolean>>({ spicy: !viewport, amll: !viewport });
+  // A card keeps its renderer instance once it has been visible. Scrolling away only pauses it
+  // (native active=false); leaving the step or backgrounding (running=false) unmounts it.
+  const [engaged, setEngaged] = useState<Record<Panel, boolean>>({ spicy: false, amll: false });
+  const panelRefs = useRef<Record<Panel, View | null>>({ spicy: null, amll: null });
+  const geometry = useRef<Record<Panel, PanelGeometry>>({ spicy: null, amll: null });
+  const mounted = useRef(true);
+  const recompute = useCallback(() => {
+    if (!viewport) return;
+    const { offset, height: viewportHeight } = viewport.read();
+    const next = {
+      spicy: !!geometry.current.spicy && previewPanelVisible(offset, viewportHeight, geometry.current.spicy.top, geometry.current.spicy.height),
+      amll: !!geometry.current.amll && previewPanelVisible(offset, viewportHeight, geometry.current.amll.top, geometry.current.amll.height),
+    };
+    setVisible((previous) => (previous.spicy === next.spicy && previous.amll === next.amll ? previous : next));
+  }, [viewport]);
+  useEffect(() => {
+    setEngaged((previous) => {
+      const next = running ? { spicy: previous.spicy || visible.spicy, amll: previous.amll || visible.amll } : { spicy: false, amll: false };
+      return previous.spicy === next.spicy && previous.amll === next.amll ? previous : next;
+    });
+  }, [running, visible]);
+  const measure = useCallback((style: Panel) => {
+    const node = panelRefs.current[style];
+    const content = viewport?.getContent();
+    if (!viewport || !node || !content) {
+      geometry.current[style] = null;
+      recompute();
+      return;
+    }
+    node.measureLayout(
+      content as never,
+      (_x, y, _width, height) => {
+        if (!mounted.current) return;
+        geometry.current[style] = { top: y, height };
+        recompute();
+      },
+      () => {
+        if (!mounted.current) return;
+        geometry.current[style] = null;
+        recompute();
+      },
+    );
+  }, [viewport, recompute]);
+  useEffect(() => {
+    mounted.current = true;
+    if (!viewport) return () => { mounted.current = false; };
+    const unsubscribe = viewport.subscribe((kind) => {
+      if (kind === "scroll") recompute();
+      else { measure("spicy"); measure("amll"); }
+    });
+    measure("spicy");
+    measure("amll");
+    return () => { mounted.current = false; unsubscribe(); };
+  }, [viewport, measure, recompute]);
   useEffect(() => {
     const trace = diagnostics?.getDeviceDiagnostics()?.beginPreview();
     traceRef.current = trace;
@@ -92,6 +184,9 @@ export function RendererPreview({ active, sideBySide = false }: { active: boolea
         return (
           <View
             key={style}
+            ref={(node) => { panelRefs.current[style] = node; }}
+            collapsable={false}
+            onLayout={viewport ? () => measure(style) : undefined}
             style={[
               styles.panel,
               sideBySide && styles.panelSideBySide,
@@ -135,8 +230,8 @@ export function RendererPreview({ active, sideBySide = false }: { active: boolea
                 traceRef.current?.record(diagnostics.layoutPhase(layout?.width, layout?.height));
               }
               : undefined}>
-              {running && previewProps ? (
-                <RustLyricsView {...previewProps} demoStyle={style} diagnosticPreview={selected === style ? traceRef.current : undefined} />
+              {running && previewProps && (engaged[style] || visible[style]) ? (
+                <RustLyricsView {...previewProps} active={visible[style]} demoStyle={style} diagnosticPreview={selected === style ? traceRef.current : undefined} />
               ) : (
                 <View style={styles.sample}>
                   {DEMO_LYRICS.slice(0, 2).map((line) => (
