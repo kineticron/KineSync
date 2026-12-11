@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build the static Rust archive consumed by the Android module's JNI shim.
 set -euo pipefail
+# Android builds never enable the iOS-only development tuning surface.
+export KINESYNC_RUST_BUILD_KIND=release
 
 root="$(cd "${KINESYNC_ANDROID_SOURCE_ROOT:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)"
 # A harness-owned builder can compile a frozen source without invoking its script.

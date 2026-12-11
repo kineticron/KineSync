@@ -1144,7 +1144,7 @@ if (name === 'cargo') {
     { env, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   const calls = fs.readFileSync(env.TOOL_LOG, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(calls.map(call => call.name), ['cargo', 'rustup', 'rm', 'cargo']);
+  assert.deepEqual(calls.map(call => call.name), ['cargo', 'rm', 'rustup', 'cargo']);
   for (const call of calls) assert.equal(call.buildKind, 'release', call.name);
   assert.equal(fs.readFileSync(path.join(workspace, output), 'utf8'), 'fake Android static archive');
 });
@@ -1344,4 +1344,49 @@ test('Apple proof correction validated inline maps preserve actual payload and r
     'data:application/json;base64,!!!connectRustLyricsDevTuning']) {
     assert.throws(() => inspect('console.log(1);\n//# sourceMappingURL=' + url), /map|JSON|base64/i);
   }
+});
+
+
+test('Android Rust helper refuses a later retained ABI before target setup or any build', t => {
+  const root = temp(t), workspace = path.join(root, 'retained workspace with spaces');
+  const bin = path.join(root, 'tools'), ndk = path.join(root, 'fake ndk');
+  fs.mkdirSync(bin); fs.mkdirSync(ndk);
+  put(ndk, 'source.properties', 'Pkg.Revision = fixture');
+  put(workspace, 'scripts/build-rust-lyrics-android.sh',
+    fs.readFileSync(path.join(repo, 'scripts/build-rust-lyrics-android.sh')));
+  put(workspace, 'native/lyrics-renderer/Cargo.toml', '[package]');
+  const outputs = 'ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/jniLibs';
+  const first = path.join(workspace, outputs, 'arm64-v8a/liblyrics_renderer.a');
+  const conflict = path.join(workspace, outputs, 'x86_64/liblyrics_renderer.a');
+  put(workspace, path.join(outputs, 'x86_64/liblyrics_renderer.a'), 'owned retained archive');
+  const target = path.join(root, 'cargo target'), log = path.join(root, 'tools.jsonl');
+  const tool = `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const name = path.basename(process.argv[1]), args = process.argv.slice(2);
+fs.appendFileSync(process.env.TOOL_LOG, JSON.stringify({name,args,buildKind:process.env.KINESYNC_RUST_BUILD_KIND})+'\\n');
+assert.equal(process.env.KINESYNC_RUST_BUILD_KIND, 'release');
+assert.equal(name, 'cargo', 'retained conflict must precede rustup, rm and build');
+assert.deepEqual(args, ['+1.97.0','ndk','--version']);
+console.log('cargo-ndk fixture');
+`;
+  for (const name of ['cargo', 'rustup', 'rm']) fs.writeFileSync(path.join(bin, name), tool, { mode: 0o755 });
+  const result = spawnSync('/bin/bash', [path.join(workspace, 'scripts/build-rust-lyrics-android.sh'), 'arm64-v8a,x86_64'], {
+    env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
+      KINESYNC_RUST_BUILD_KIND: 'development', KINESYNC_ANDROID_RETAIN_OUTPUTS: '1',
+      KINESYNC_ANDROID_SOURCE_ROOT: workspace, ANDROID_NDK_HOME: ndk,
+      CARGO_TARGET_DIR: target, TOOL_LOG: log },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 1);
+  assert.equal(result.signal, null);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'Refusing existing retained archive: x86_64\n');
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls, [{
+    name: 'cargo', args: ['+1.97.0', 'ndk', '--version'], buildKind: 'release',
+  }]);
+  assert.equal(fs.readFileSync(conflict, 'utf8'), 'owned retained archive');
+  assert.equal(fs.existsSync(first), false, 'no first-ABI archive was published before the later conflict');
+  assert.equal(fs.existsSync(path.join(target, 'aarch64-linux-android/release/liblyrics_renderer.a')), false);
+  assert.equal(fs.existsSync(path.join(target, 'x86_64-linux-android/release/liblyrics_renderer.a')), false);
 });
