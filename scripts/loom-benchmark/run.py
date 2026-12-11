@@ -33,6 +33,16 @@ def adb(*args, **kwargs):
     return command(["adb", *args], **kwargs)
 
 
+def emulator(*args, **kwargs):
+    for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(name)
+        if root:
+            binary = Path(root).expanduser().resolve() / "emulator" / "emulator"
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return command([str(binary), *args], **kwargs)
+    raise FileNotFoundError("No executable SDK emulator under ANDROID_HOME or ANDROID_SDK_ROOT")
+
+
 def shell(*args, **kwargs):
     return adb("shell", shlex.join(args), **kwargs)
 
@@ -347,8 +357,8 @@ def main():
         capture(args.output / f"emulator-{name}.txt", shell, *words)
     capture(args.output / "adb-version.txt", adb, "version")
     capture(args.output / "adb-devices.txt", adb, "devices", "-l")
-    capture(args.output / "emulator-version.txt", command, ["emulator", "-version"])
-    capture(args.output / "kvm.txt", command, ["emulator", "-accel-check"])
+    capture(args.output / "emulator-version.txt", emulator, "-version")
+    capture(args.output / "kvm.txt", emulator, "-accel-check")
     vulkan = args.output / "emulator-vulkan.json"
     capture(vulkan, shell, "cmd", "gpu", "vkjson")
     devices = json.loads(vulkan.read_text())["devices"]
