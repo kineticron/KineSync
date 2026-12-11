@@ -449,6 +449,180 @@ function captureLinkedEvidence(root, executable, library, identity, execute = ex
   if (manifest.commands.some(c => c.status !== 'success')) throw new Error('Diagnostic tool capture failed, bytes retained');
   return manifest;
 }
+// Deliberately no relocation normalization. Unknown compiler/linker shapes fail closed.
+const arm64Template = require('./apple-tuning-arm64-template.json');
+const linkedProofs = new WeakSet();
+function *lines(file) {
+  const fd = fs.openSync(file, 'r'), buffer = Buffer.alloc(1024 * 1024);
+  let pending = '';
+  try {
+    for (;;) {
+      const size = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (!size) break;
+      const parts = (pending + buffer.toString('utf8', 0, size)).split('\n');
+      pending = parts.pop();
+      if (pending.length > 1024 * 1024) throw new Error('Unbounded tool line');
+      yield *parts;
+    }
+    if (pending) yield pending;
+  } finally { fs.closeSync(fd); }
+}
+function linkedMachO(bytes) {
+  const fail = message => { throw new Error('Linked semantic Mach-O ' + message); };
+  if (bytes.length < 32 || bytes.readUInt32LE(0) !== 0xfeedfacf ||
+      bytes.readUInt32LE(4) !== 0x100000c || bytes.readUInt32LE(8) !== 0 ||
+      bytes.readUInt32LE(12) !== 2) fail('requires thin arm64 executable');
+  const count = bytes.readUInt32LE(16), commandsEnd = 32 + bytes.readUInt32LE(20);
+  if (count > 4096 || commandsEnd > bytes.length) fail('invalid commands');
+  const integer = at => {
+    const value = bytes.readBigUInt64LE(at);
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) fail('unsafe integer');
+    return Number(value);
+  };
+  const sections = [], mappings = [];
+  let offset = 32, ios = 0;
+  for (let i = 0; i < count; i++) {
+    if (offset + 8 > commandsEnd) fail('truncated command');
+    const cmd = bytes.readUInt32LE(offset), size = bytes.readUInt32LE(offset + 4);
+    if (size < 8 || size % 8 || offset + size > commandsEnd) fail('command bounds');
+    if (cmd === 0x32) {
+      if (size < 24 || bytes.readUInt32LE(offset + 8) !== 2) fail('non-iPhoneOS platform');
+      ios++;
+    }
+    if (cmd === 0x19) {
+      if (size < 72) fail('segment bounds');
+      const address = integer(offset + 24), vmSize = integer(offset + 32);
+      const fileOffset = integer(offset + 40), fileSize = integer(offset + 48);
+      const n = bytes.readUInt32LE(offset + 64);
+      if (72 + n * 80 !== size || fileSize > vmSize || fileOffset + fileSize > bytes.length ||
+          !Number.isSafeInteger(address + vmSize)) fail('segment sizes');
+      if (fileSize) mappings.push({address, size: fileSize, offset: fileOffset});
+      for (let j = 0; j < n; j++) {
+        const at = offset + 72 + j * 80;
+        const name = bytes.subarray(at, at + 16).toString().split('\0')[0];
+        const segment = bytes.subarray(at + 16, at + 32).toString().split('\0')[0];
+        const addr = integer(at + 32), length = integer(at + 40), off = bytes.readUInt32LE(at + 48);
+        const flags = bytes.readUInt32LE(at + 64);
+        if (flags & 0x80000400) {
+          if (addr < address || addr + length > address + fileSize || off !== fileOffset + addr - address ||
+              off + length > bytes.length) fail('instruction section bounds');
+          sections.push({segment, name, address: addr, size: length, offset: off, flags});
+        }
+      }
+    }
+    offset += size;
+  }
+  if (offset !== commandsEnd || ios !== 1 || !sections.length) fail('ambiguous platform/commands');
+  for (const ranges of [mappings, sections]) {
+    const sorted = [...ranges].sort((a, b) => a.address - b.address);
+    const files = [...ranges].sort((a, b) => a.offset - b.offset);
+    for (const list of [sorted, files]) for (let i = 1; i < list.length; i++) {
+      const field = list === sorted ? 'address' : 'offset';
+      if (list[i][field] < list[i - 1][field] + list[i - 1].size) fail('overlapping mappings');
+    }
+  }
+  const at = (address, length) => {
+    const matches = mappings.filter(s => address >= s.address && address + length <= s.address + s.size);
+    if (matches.length !== 1 || length < 0) fail('unmapped/ambiguous address');
+    const off = matches[0].offset + address - matches[0].address;
+    return bytes.subarray(off, off + length);
+  };
+  return {sections, at};
+}
+function attestLinkedCode(bytes, symbolLines, instructionLines) {
+  const image = linkedMachO(bytes);
+  const required = arm64Template.symbols, symbols = new Map();
+  let parserCount = 0;
+  for (const line of symbolLines) {
+    const match = /^([a-f0-9]{16}) ([A-Za-z]) (\S+)$/.exec(line);
+    if (!match) continue;
+    const [, value, type, name] = match;
+    if (/lyrics_renderer.*dev_tuning.*Revision5parse/.test(name)) parserCount++;
+    if (Object.hasOwn(required, name)) {
+      if (symbols.has(name) || !/[Tt]/.test(type) ||
+          (name.startsWith('_kr_') && type !== 'T') || Number.parseInt(value, 16) !== required[name]) {
+        throw new Error('Semantic export/parser mismatch ' + name);
+      }
+      symbols.set(name, Number.parseInt(value, 16));
+    }
+  }
+  if (parserCount !== 1 || symbols.size !== Object.keys(required).length) throw new Error('Missing/ambiguous semantic parser/exports');
+  const observed = Object.fromEntries(Object.keys(arm64Template.functions).map(k => [k, []]));
+  for (const line of instructionLines) {
+    const match = /^([a-f0-9]+): ([a-f0-9]{8})\s/.exec(line);
+    if (!match) continue;
+    const address = Number.parseInt(match[1], 16), word = match[2];
+    for (const [name, fn] of Object.entries(arm64Template.functions)) {
+      if (address < fn.address || address >= fn.address + 4 * fn.words.length) continue;
+      const index = observed[name].length;
+      if (address !== fn.address + 4 * index || word !== fn.words[index] ||
+          image.at(address, 4).readUInt32LE(0) !== Number.parseInt(word, 16)) {
+        throw new Error('Semantic opcode/image/template mismatch ' + name + ':' + index);
+      }
+      observed[name].push(word);
+    }
+  }
+  for (const [name, fn] of Object.entries(arm64Template.functions)) {
+    if (observed[name].length !== fn.words.length) throw new Error('Truncated semantic function ' + name);
+  }
+  // Whole instruction sections additionally bind all helpers, stubs and entry paths.
+  if (image.sections.length !== arm64Template.code_sections.length) throw new Error('Semantic code section count mismatch');
+  for (let i = 0; i < image.sections.length; i++) {
+    const actual = image.sections[i], expected = arm64Template.code_sections[i];
+    if (Object.keys(actual).some(k => actual[k] !== expected[k]) ||
+        sha(image.at(actual.address, actual.size)) !== expected.sha256) throw new Error('Semantic code section mismatch');
+  }
+  const rejection = arm64Template.rejection;
+  if (!image.at(rejection.address, Buffer.byteLength(rejection.text)).equals(Buffer.from(rejection.text))) {
+    throw new Error('Semantic rejection data mismatch');
+  }
+  return true;
+}
+function linkedSemantics(executable, captured, identity) {
+  const manifest = json(path.join(captured, 'capture.json'));
+  if (JSON.stringify(manifest.identity) !== JSON.stringify(identity) ||
+      !/^[a-f0-9]{40}$/.test(identity.source) || !/^\d+$/.test(identity.run_id) ||
+      !/^\d+$/.test(identity.run_attempt) || !/^[a-f0-9]{64}$/.test(identity.archive_sha256) ||
+      digest(executable) !== identity.executable_sha256) throw new Error('Linked semantic identity mismatch');
+  const toolFiles = [
+    ['arm64-disassembly.txt', ['llvm-objdump', '--arch=arm64', '--disassemble', '--demangle']],
+    ['load-commands.txt', ['otool', '-arch', 'arm64', '-l']],
+    ['all-symbols.txt', ['nm', '-arch', 'arm64', '-an']],
+  ];
+  if (manifest.commands.length !== toolFiles.length) throw new Error('Missing semantic tools');
+  for (const [file, prefix] of toolFiles) {
+    const matches = manifest.commands.filter(c => c.file === file);
+    const expected = [...prefix, path.join(captured, 'linked-executable')];
+    if (matches.length !== 1 || matches[0].status !== 'success' || matches[0].command !== 'xcrun' ||
+        JSON.stringify(matches[0].args) !== JSON.stringify(expected) ||
+        digest(path.join(captured, file)) !== matches[0].sha256 ||
+        fs.statSync(path.join(captured, file)).size !== matches[0].bytes ||
+        digest(path.join(captured, file + '.stderr')) !== matches[0].stderr_sha256) {
+      throw new Error('Missing/failed/mismatched semantic tool ' + file);
+    }
+  }
+  for (const [file, hash] of [['linked-executable', identity.executable_sha256],
+    ['development-positive.a', identity.archive_sha256]]) {
+    if (digest(path.join(captured, file)) !== hash) throw new Error('Semantic captured bytes mismatch');
+  }
+  attestLinkedCode(fs.readFileSync(executable),
+    lines(path.join(captured, 'all-symbols.txt')), lines(path.join(captured, 'arm64-disassembly.txt')));
+  const proof = {schema: 1, identity, template_sha256: digest(path.join(__dirname, 'apple-tuning-arm64-template.json')),
+    normalization: 'NONE', functions: Object.fromEntries(Object.entries(arm64Template.functions).map(([k, f]) =>
+      [k, {address: f.address, instructions: f.words.length}])), reviewed_edges: arm64Template.reviewed_edges,
+    schema_value: 1, contract_length: 34, contract: 'kinesync-rust-lyrics-12-parameters',
+    proof: 'Exact reviewed full functions and all instruction sections, byte-bound to current image; includes input wiring, flags, rejection construction and caller failure propagation',
+    device: 'NOT_RUN', release_ipa: 'NOT_RUN'};
+  linkedProofs.add(proof);
+  return Object.freeze(proof);
+}
+function checkLinkedMarkers(nm, found, expected, semantic) {
+  if (!semantic || !linkedProofs.has(semantic) || semantic.schema_value !== 1 || semantic.contract_length !== 34 ||
+      semantic.contract !== 'kinesync-rust-lyrics-12-parameters') throw new Error('Linked semantic proof required');
+  // Only the compiled contract observation is supplemented. All other checks unchanged.
+  checkMarkers(nm, {...found, 'kinesync-rust-lyrics-12-parameters': true}, expected);
+}
+
 function packageInventory() {
   const evidence = process.env.CI_EVIDENCE_DIR;
   const build = json(path.join(evidence, 'built-app.json'));
@@ -461,15 +635,23 @@ function packageInventory() {
   }
   const plist = JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', path.join(build.app, 'Info.plist')]));
   const executable = path.join(build.app, plist.CFBundleExecutable);
-  captureLinkedEvidence(root, executable, current.library, {
+  const currentSource = run('git', ['rev-parse', 'HEAD']).trim();
+  if (state.sha !== currentSource || archiveProof.source !== currentSource ||
+      state.run_id !== process.env.GITHUB_RUN_ID || state.attempt !== process.env.GITHUB_RUN_ATTEMPT) {
+    throw new Error('Linked source/run identity mismatch');
+  }
+  const identity = {
     source: run('git', ['rev-parse', 'HEAD']).trim(),
     run_id: process.env.GITHUB_RUN_ID, run_attempt: process.env.GITHUB_RUN_ATTEMPT,
     executable_sha256: json(path.join(evidence, 'rust-link-proof.json')).sha256,
     archive_sha256: archiveProof.positive.sha256,
-  });
+  };
+  captureLinkedEvidence(root, executable, current.library, identity);
+  const semantic = linkedSemantics(executable, path.join(root, 'exact-linked-bytes'), identity);
   const nm = run('xcrun', ['nm', '-gU', executable]);
   fs.writeFileSync(path.join(root, 'linked-nm.txt'), nm, { flag: 'wx' });
-  checkMarkers(nm, scan(executable, [...normalMarkers, ...tuningMarkers]), {kind: 'development', features: [...config.developmentRustFeatures]});
+  checkLinkedMarkers(nm, scan(executable, [...normalMarkers, ...tuningMarkers]),
+    {kind: 'development', features: [...config.developmentRustFeatures]}, semantic);
   const link = json(path.join(evidence, 'rust-link-proof.json'));
   if (link.sha256 !== digest(executable)) throw new Error('Linked executable proof mismatch');
   const linkText = fs.readFileSync(path.join(evidence, 'app-rust-LinkMap.txt'), 'utf8');
@@ -483,7 +665,7 @@ function packageInventory() {
   const inventories = [walkArtifacts(build.app, 'built-app'),
     walkArtifacts(state.paths.derived, 'derived-data'), walkArtifacts(evidence, 'ci-evidence-upload')];
   write(path.join(root, 'result.json'), { source: run('git', ['rev-parse', 'HEAD']).trim(),
-    linked_image: { path: executable, sha256: link.sha256, positive: true, archive: linkedInput }, zip, inventories,
+    linked_image: { path: executable, sha256: link.sha256, positive: true, archive: linkedInput, semantic }, zip, inventories,
     swift: 'Compiled by the actual Debug iPhoneOS Xcode build',
     production_bundle_plus_map_exclusion: 'NOT_RUN here, prior host proof retains guarded source metadata',
     device: 'NOT_RUN', release_ipa: 'NOT_RUN',
@@ -495,5 +677,5 @@ if (require.main === module) {
   else if (process.argv[2] === 'package-inventory') packageInventory();
   else throw new Error('Expected archive-gate or package-inventory');
 }
-module.exports = { captureLinkedEvidence, lanes, checkMarkers, normalMarkers, tuningMarkers, mapMetadata, classify,
+module.exports = { attestLinkedCode, linkedSemantics, linkedMachO, checkLinkedMarkers, captureLinkedEvidence, lanes, checkMarkers, normalMarkers, tuningMarkers, mapMetadata, classify,
   walkArtifacts, inventoryZip, scan, owned, cargoEvidence, mappingReferences, linkedArchive, verifyPackagedExecutable };

@@ -1244,7 +1244,7 @@ test('Diagnostic capture preserves exact bytes before unchanged marker failure',
   assert.ok(failedManifest.commands.every(c => c.status === 'failure' && c.exit === 9));
   const source = fs.readFileSync(path.join(repo, 'scripts/ios-dev-ci/apple-tuning-proof.cjs'), 'utf8');
   const body = source.slice(source.indexOf('function packageInventory()'));
-  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('checkMarkers('));
+  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('checkLinkedMarkers('));
   assert.match(workflow, /if: always\(\) && steps.plan.outcome == 'success'[\s\S]*name: ios-development-ci-evidence[\s\S]*path: \$\{\{ steps.plan.outputs.path-evidence \}\}/);
 });
 
@@ -1439,4 +1439,201 @@ console.log('cargo-ndk fixture');
   assert.equal(fs.existsSync(first), false, 'no first-ABI archive was published before the later conflict');
   assert.equal(fs.existsSync(path.join(target, 'aarch64-linux-android/release/liblyrics_renderer.a')), false);
   assert.equal(fs.existsSync(path.join(target, 'x86_64-linux-android/release/liblyrics_renderer.a')), false);
+});
+
+test('Linked compiled-contract correction cannot replace archive or package gates', () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  const source = fs.readFileSync(path.join(repo, 'scripts/ios-dev-ci/apple-tuning-proof.cjs'), 'utf8');
+  const body = source.slice(source.indexOf('function packageInventory()'));
+  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('linkedSemantics('));
+  assert.ok(body.indexOf('linkedSemantics(') < body.indexOf('checkLinkedMarkers('));
+  for (const gate of ['linkedArchive(', 'verifyPackagedExecutable(', 'inventoryZip(', 'walkArtifacts(',
+    'Linked framework input mismatch', 'Linked executable proof mismatch', 'Linked source/run identity mismatch']) {
+    assert.ok(body.includes(gate), gate);
+  }
+  assert.match(source, /function archiveEvidence\([\s\S]*?checkMarkers\(nm, markers, expected\)/);
+  assert.match(source, /function checkLinkedMarkers[\s\S]*?linkedProofs\.has\(semantic\)/);
+  assert.throws(() => p.checkLinkedMarkers('', {}, {}, {schema_value: 1, contract_length: 34,
+    contract: 'kinesync-rust-lyrics-12-parameters'}), /semantic proof required/);
+  assert.throws(() => p.linkedMachO(Buffer.alloc(32)), /thin arm64/);
+  const template = require('../ios-dev-ci/apple-tuning-arm64-template.json');
+  assert.match(template.normalization, /^NONE/);
+  assert.equal(template.functions.parser.words.length, 298);
+  assert.equal(template.functions.apply.words.length, 1032);
+  assert.equal(template.provenance.executable_sha256, '8204d59beb4c119fad0261e87018a1211cb893a7cae88dec2957738d8be206ea');
+});
+
+test('Actual retained linked image and coherent semantic mutants',
+  {skip: !process.env.KINESYNC_RETAINED_LINKED_CAPTURE}, () => {
+  const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
+  const template = require('../ios-dev-ci/apple-tuning-arm64-template.json');
+  const root = process.env.KINESYNC_RETAINED_LINKED_CAPTURE;
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'capture.json'), 'utf8'));
+  const original = fs.readFileSync(path.join(root, 'linked-executable'));
+  assert.equal(crypto.createHash('sha256').update(original).digest('hex'), template.provenance.executable_sha256);
+  // Full positive uses real captured Apple output and byte hashes, not a generated oracle.
+  const proof = p.linkedSemantics(path.join(root, 'linked-executable'), root, manifest.identity);
+  assert.equal(proof.normalization, 'NONE');
+  const symbolLines = [];
+  const instructionLines = [];
+  // Stream >1 GB captured disassembly without reading it into a single JS string.
+  function forLines(file, callback) {
+    const fd = fs.openSync(file, 'r'), buf = Buffer.alloc(1024 * 1024);
+    let pending = '';
+    try {
+      for (;;) {
+        const n = fs.readSync(fd, buf, 0, buf.length, null);
+        if (!n) break;
+        const a = (pending + buf.toString('utf8', 0, n)).split('\n'); pending = a.pop();
+        for (const line of a) callback(line);
+      }
+      if (pending) callback(pending);
+    } finally { fs.closeSync(fd); }
+  }
+  forLines(path.join(root, 'all-symbols.txt'), line => {
+    if (/lyrics_renderer.*dev_tuning.*Revision5parse| _kr_/.test(line)) symbolLines.push(line);
+  });
+  forLines(path.join(root, 'arm64-disassembly.txt'), line => {
+    const m = /^([a-f0-9]+): ([a-f0-9]{8})\s/.exec(line);
+    if (m && Object.values(template.functions).some(f => parseInt(m[1], 16) >= f.address &&
+      parseInt(m[1], 16) < f.address + f.words.length * 4)) instructionLines.push(line);
+  });
+  p.attestLinkedCode(original, symbolLines, instructionLines);
+  const mutant = Buffer.from(original);
+  const image = p.linkedMachO(original);
+  const sectionOffset = address => {
+    const s = image.sections.find(s => address >= s.address && address + 4 <= s.address + s.size);
+    assert.ok(s); return s.offset + address - s.address;
+  };
+  let rejected = 0;
+  const cases = [
+    ['parser entry bypass', 0x10211c5e8], ['schema immediate', 0x10211c71c, 0x400],
+    ['schema reject polarity', 0x10211c720, 1], ['contract length', 0x10211c728, 0x400],
+    ['length reject target', 0x10211c72c], ['contract input pointer', 0x10211c730],
+    ['contract first pair load', 0x10211c734], ['contract second pair load', 0x10211c738],
+    ['contract tail width/offset', 0x10211c73c],
+    ...Array.from({length: 16}, (_, i) => ['contract chunk immediate ' + i, 0x10211c740 + 4 * (i + Math.floor(i / 4))]),
+    ...Array.from({length: 34}, (_, i) => {
+      const halfword = Math.floor(i / 2);
+      const address = halfword === 16 ? 0x10211c790 :
+        0x10211c740 + 4 * (halfword + Math.floor(halfword / 4));
+      return ['contract byte ' + i, address, i % 2 ? 0x2000 : 0x20];
+    }),
+    ['ccmp NZCV', 0x10211c764, 1], ['ccmp condition', 0x10211c764, 0x1000],
+    ['first cmp operand', 0x10211c750], ['first ccmp condition/NZCV', 0x10211c764],
+    ['second ccmp condition/NZCV', 0x10211c778], ['third ccmp condition/NZCV', 0x10211c78c],
+    ['contract tail', 0x10211c790], ['tail ccmp', 0x10211c794],
+    ['contract accept branch', 0x10211c798, 1], ['reject construction', 0x10211c79c],
+    ['rejection text address', 0x10211c7b8], ['rejection text length', 0x10211c7c4],
+    ['Err discriminant', 0x10211c7d8], ['Err store', 0x10211c7dc],
+    ['parser return edge', 0x10211c8d0], ['sequence validation', 0x10211c8dc],
+    ['caller entry bypass', 0x102132024], ['caller hidden result', 0x102132124],
+    ['caller input bytes', 0x102132128], ['caller input length', 0x10213212c],
+    ['caller parse target', 0x102132130], ['caller result read', 0x102132134],
+    ['caller Err test', 0x102132138], ['caller Err edge', 0x10213213c],
+    ['caller failure reporting', 0x102132338], ['caller failure branch', 0x10213233c],
+    ['caller reject return', 0x1021320e8], ['helper code mutation', 0x102134238],
+  ];
+  for (const [name, address, mask = 0x20] of cases) {
+    const off = sectionOffset(address), saved = mutant.readUInt32LE(off);
+    const changed = (saved ^ mask) >>> 0;
+    mutant.writeUInt32LE(changed, off);
+    // Coherent changed tool instruction plus changed raw image, not just stale output/hash.
+    const changedLines = instructionLines.map(line => line.startsWith(address.toString(16) + ':') ?
+      line.replace(/: [a-f0-9]{8}/, ': ' + changed.toString(16).padStart(8, '0')) : line);
+    assert.throws(() => p.attestLinkedCode(mutant, symbolLines, changedLines), /Semantic/i, name);
+    // A literal pasted elsewhere cannot rescue mutated control flow.
+    if (name === 'schema immediate') {
+      assert.throws(() => p.attestLinkedCode(Buffer.concat([mutant,
+        Buffer.from('kinesync-rust-lyrics-12-parameters')]), symbolLines, changedLines), /Semantic/i);
+    }
+    mutant.writeUInt32LE(saved, off); rejected++;
+  }
+  for (const key of Object.keys(template.symbols)) {
+    assert.throws(() => p.attestLinkedCode(original,
+      symbolLines.filter(line => !line.endsWith(' ' + key)), instructionLines), /Semantic/i);
+    rejected++;
+  }
+  const parser = Object.keys(template.symbols).find(s => s.includes('Revision5parse'));
+  for (const [name, syms, instructions] of [
+    ['unrelated correct decoy parser', [...symbolLines, '0000000102000000 t ' + parser.replace('Csf5kMgJnRf4d', 'DEC0Y')], instructionLines],
+    ['duplicate parser', [...symbolLines, symbolLines.find(l => l.endsWith(' ' + parser))], instructionLines],
+    ['wrong parser address', symbolLines.map(l => l.endsWith(' ' + parser) ? l.replace(/^[a-f0-9]+/, '0000000102000000') : l), instructionLines],
+    ['missing instruction', symbolLines, instructionLines.slice(1)],
+    ['duplicate instruction', symbolLines, [instructionLines[0], ...instructionLines]],
+    ['unrelated instruction constants', symbolLines, instructionLines.map(l => l.replace(/^[a-f0-9]+:/, '102000000:'))],
+    ['undefined export', symbolLines.map(l => l.endsWith(' _kr_apply_dev_tuning') ? l.replace(' T ', ' U ') : l), instructionLines],
+  ]) { assert.throws(() => p.attestLinkedCode(original, syms, instructions), /Semantic/i, name); rejected++; }
+  const rejectText = Buffer.from(template.rejection.text), rejectAt = original.indexOf(rejectText);
+  assert.ok(rejectAt >= 0); mutant[rejectAt] ^= 1;
+  assert.throws(() => p.attestLinkedCode(mutant, symbolLines, instructionLines), /rejection data/i);mutant[rejectAt] ^= 1;rejected++;
+  for (const [at, value] of [[0, 0], [4, 0x1000007], [8, 2], [12, 1], [16, 0xffffffff], [20, 0xffffffff]]) {
+    const saved = mutant.readUInt32LE(at);mutant.writeUInt32LE(value, at);
+    assert.throws(() => p.attestLinkedCode(mutant, symbolLines, instructionLines), /Mach-O/i);
+    mutant.writeUInt32LE(saved, at);rejected++;
+  }
+  const nm = Object.keys(template.symbols).filter(s => s.startsWith('_kr_')).map(s => '000 T ' + s).join('\n');
+  const found = Object.fromEntries([...p.normalMarkers, ...p.tuningMarkers].map(s => [s, true]));
+  const expected = {kind: 'development', features: ['dev-live-tuning', 'dev-frame-trace']};
+  for (const literal of [true, false]) p.checkLinkedMarkers(nm,
+    {...found, 'kinesync-rust-lyrics-12-parameters': literal}, expected, proof);
+  for (const marker of [...p.normalMarkers, ...p.tuningMarkers].filter(s => s !== 'kinesync-rust-lyrics-12-parameters')) {
+    assert.throws(() => p.checkLinkedMarkers(nm, {...found, [marker]: false}, expected, proof), /shader|content/i);rejected++;
+  }
+  assert.throws(() => p.checkLinkedMarkers(nm, found, {kind: 'release', features: []}, proof), /marker|content/);rejected++;
+  assert.throws(() => p.linkedSemantics(path.join(root, 'linked-executable'), root,
+    {...manifest.identity, source: '0'.repeat(40)}), /identity mismatch/);rejected++;
+  for (const key of Object.keys(manifest.identity)) {
+    assert.throws(() => p.linkedSemantics(path.join(root, 'linked-executable'), root,
+      {...manifest.identity, [key]: 'mismatch'}), /identity mismatch/);rejected++;
+  }
+  function manifestMutant(name, mutate) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semantic-' + name + '-retained-'));
+    for (const f of fs.readdirSync(root)) if (f !== 'capture.json') fs.linkSync(path.join(root, f), path.join(dir, f));
+    const changed = structuredClone(manifest);
+    for (const c of changed.commands) c.args[c.args.length - 1] = path.join(dir, 'linked-executable');
+    mutate(changed);
+    fs.writeFileSync(path.join(dir, 'capture.json'), JSON.stringify(changed));
+    assert.throws(() => p.linkedSemantics(path.join(dir, 'linked-executable'), dir, changed.identity),
+      /semantic|captured bytes/i, name);rejected++;
+  }
+  manifestMutant('missing-tool', m => m.commands.pop());
+  manifestMutant('failed-tool', m => m.commands[0].status = 'failure');
+  manifestMutant('wrong-tool', m => m.commands[0].command = 'other-tool');
+  manifestMutant('wrong-tool-args', m => m.commands[0].args[0] = 'strings');
+  manifestMutant('truncated-tool', m => m.commands[0].bytes--);
+  manifestMutant('stale-tool-hash', m => m.commands[0].sha256 = '0'.repeat(64));
+  manifestMutant('duplicate-tool', m => m.commands[1] = structuredClone(m.commands[0]));
+  manifestMutant('wrong-current-executable-hash', m => m.identity.executable_sha256 = 'f'.repeat(64));
+  manifestMutant('wrong-current-archive-hash', m => m.identity.archive_sha256 = 'f'.repeat(64));
+  let loadOffset = 32;
+  for (let i = 0; i < original.readUInt32LE(16); i++) {
+    if (original.readUInt32LE(loadOffset) === 0x32) {
+      const platform = loadOffset + 8, saved = mutant.readUInt32LE(platform);
+      mutant.writeUInt32LE(7, platform);
+      assert.throws(() => p.attestLinkedCode(mutant, symbolLines, instructionLines), /platform/i);
+      mutant.writeUInt32LE(saved, platform);rejected++;
+    }
+    loadOffset += original.readUInt32LE(loadOffset + 4);
+  }
+  const archiveRoot = process.env.KINESYNC_RETAINED_ARCHIVE_EVIDENCE;
+  assert.ok(archiveRoot, 'Actual archive evidence is required with retained linked evidence');
+  const archiveResult = JSON.parse(fs.readFileSync(path.join(archiveRoot, 'apple-tuning/result.json')));
+  const archiveCases = [
+    [path.join(root, 'development-positive.a'), path.join(archiveRoot, 'apple-tuning/development-positive/symbols.txt'), archiveResult.positive],
+    ...archiveResult.negative.map(lane => [path.join(archiveRoot, 'apple-tuning', lane.lane, 'liblyrics_renderer.a'),
+      path.join(archiveRoot, 'apple-tuning', lane.lane, 'symbols.txt'), lane]),
+  ];
+  for (const [library, symbolFile, record] of archiveCases) {
+    assert.equal(crypto.createHash('sha256').update(fs.readFileSync(library)).digest('hex'), record.sha256);
+    const markers = p.scan(library, [...p.normalMarkers, ...p.tuningMarkers]);
+    assert.deepEqual(markers, record.markers);
+    p.checkMarkers(fs.readFileSync(symbolFile, 'utf8'), markers, record.expected);
+    for (const marker of p.tuningMarkers) {
+      assert.throws(() => p.checkMarkers(fs.readFileSync(symbolFile, 'utf8'),
+        {...markers, [marker]: !markers[marker]}, record.expected), /content/);rejected++;
+    }
+  }
+  p.attestLinkedCode(original, symbolLines, instructionLines);
+  console.log('Retained actual image and three real archive lanes PASS, coherent negative cases rejected: ' + rejected);
 });
