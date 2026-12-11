@@ -8,7 +8,7 @@ import { createRustLyricsGesture } from '@/lib/rust-lyrics-gesture';
 import { createRustLyricsFollow, type FollowCommand } from '@/lib/rust-lyrics-follow';
 import type { ScrubPreviewSource } from '@/lib/scrub-preview';
 import type { LyricLine } from '@/types/bridge';
-import type { PreviewPhase, TraceScope } from '@/lib/device-diagnostics';
+import { diagnosticDimension, type PlayerPhase, type PreviewPhase, type TraceScope } from '@/lib/device-diagnostics';
 
 import type { PreviewPlaybackAnchor } from '@/components/lyrics/use-playback-timeline-clock';
 
@@ -140,12 +140,14 @@ const emptyScrubPreview: ScrubPreviewSource = {
 };
 
 export const RustLyricsView = memo(function RustLyricsView({ active, deferPlaybackAnchors = false, albumWakeID = null, onAlbumWakeReady, onWakeDrawSupported, previewPositionMs: seekPreviewPositionMs, previewPositionSource, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
-  demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, diagnosticPreview, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
+  demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, diagnosticPreview, diagnosticPlayer, diagnosticOrientation, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
   active: boolean; deferPlaybackAnchors?: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
   albumWakeID?: number | null; onAlbumWakeReady?: (wakeID: number) => void; onWakeDrawSupported?: (supported: boolean) => void;
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
   demoInteractive?: boolean;
   diagnosticPreview?: TraceScope<PreviewPhase>;
+  diagnosticPlayer?: TraceScope<PlayerPhase>;
+  diagnosticOrientation?: 'portrait' | 'landscape';
   fontScale?: number; showTranslatedText?: boolean;
   shouldRevealTap?: (pageY: number) => boolean;
   onRevealOwnershipChange?: (ownsReveal: boolean) => void;
@@ -267,8 +269,15 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   const traceSubscription = useRef<((update: TraceUpdate) => void) | null>(null);
   const identity = useRef({ generation: revision.generation, epoch: revision.epoch, surfaceEpoch });
   identity.current = { generation: revision.generation, epoch: revision.epoch, surfaceEpoch };
-  const previewTrace = useMemo(() => isDemo ? diagnosticPreview?.fork() : undefined,
-    [diagnosticPreview, isDemo, revision.generation, surfaceEpoch]);
+  const previewTrace = useMemo(() => previewDiagnosticsEnabled
+    ? diagnosticPlayer?.fork() ?? (isDemo ? diagnosticPreview?.fork() : undefined) : undefined,
+    [diagnosticPlayer, diagnosticPreview, isDemo, revision.generation, surfaceEpoch]);
+  const mainTrace = diagnosticPlayer ? previewTrace as TraceScope<PlayerPhase> | undefined : undefined;
+  const nativeDiagnosticToken = previewTrace
+    ? previewTrace.token + (diagnosticPlayer ? diagnosticOrientation === 'landscape' ? '-l' : '-p' : '') : null;
+  useLayoutEffect(() => {
+    mainTrace?.record(diagnosticOrientation === 'landscape' ? 'landscape' : 'portrait');
+  }, [mainTrace, diagnosticOrientation]);
   const tracedAnchor = useRef<typeof previewTrace>(undefined);
   const latest = useRef({ shouldRevealTap, tapToSeekEnabled, onLinePress, onLineLongPress, onAutoFollowChange, onUserInteraction, onCreditsTimestampPress, metadata, lyrics });
   latest.current = { shouldRevealTap, tapToSeekEnabled, onLinePress, onLineLongPress, onAutoFollowChange, onUserInteraction, onCreditsTimestampPress, metadata, lyrics };
@@ -633,7 +642,8 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   const preparedLineCount = prepared.body?.lines.length ?? 0;
   useLayoutEffect(() => {
     if (!previewTrace) return;
-    previewTrace.record(packetPhase, rawLyrics.length, timedLyrics.length, preparedLineCount);
+    const count = (value: number) => Math.min(1000, value);
+    previewTrace.record(packetPhase, count(rawLyrics.length), count(timedLyrics.length), count(preparedLineCount));
     if (showStaticLyrics) previewTrace.record('static-sample');
     previewTrace.record(renderNative && !showStaticLyrics ? 'native-requested' : 'native-unavailable');
     previewTrace.record(native.current ? 'ref-present' : 'ref-absent');
@@ -643,6 +653,17 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
       onAlbumWakeReady?.(albumWakeID);
     }
   }, [active, albumWakeID, onAlbumWakeReady, renderNative, showingFallback, showStaticLyrics]);
+  useLayoutEffect(() => {
+    mainTrace?.record('branch', Number(showingFallback), Number(showStaticLyrics), Number(!untimed),
+      Number(!!renderNative), Number(failed), Number(active), Number(isDemo));
+  }, [mainTrace, showingFallback, showStaticLyrics, untimed, renderNative, failed, active, isDemo]);
+  const diagnosticLayout = useCallback(({ nativeEvent }: { nativeEvent: { layout: { width: number; height: number } } }) => {
+    mainTrace?.record('layout', diagnosticDimension(nativeEvent.layout.width), diagnosticDimension(nativeEvent.layout.height));
+  }, [mainTrace]);
+  const diagnosticNativeLayout = useCallback(({ nativeEvent }: { nativeEvent: { layout: { width: number; height: number } } }) => {
+    mainTrace?.record('native-layout', diagnosticDimension(nativeEvent.layout.width), diagnosticDimension(nativeEvent.layout.height));
+    mainTrace?.record(native.current ? 'ref-present' : 'ref-absent');
+  }, [mainTrace]);
   const rotationOnly = showStaticLyrics || !!unavailable;
   const debugOverlay = __DEV__ && showRustDebugOverlay && (!rotationOnly || rotationTrace)
     ? <RustFpsOverlay key={`${revision.generation}:${surfaceEpoch}:${traceRun}`}
@@ -661,7 +682,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
     const content = debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
     return renderContainer ? renderContainer(content, false) : content;
   }
-  const content = <View style={styles.root}>
+  const content = <View style={styles.root} {...(mainTrace ? { onLayout: diagnosticLayout } : {})}>
     <View style={styles.gestureWrap} pointerEvents={interactive ? undefined : 'none'} {...(nativeGestureReady ? panResponder.panHandlers : {})}>
       {(unavailable || failed) ? <Text style={styles.rendererError}>
         {isDemo && !demoInteractive ? 'Lyrics preview unavailable.' : 'Lyrics renderer unavailable.'}
@@ -670,7 +691,8 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
       </Text> : null}
       {renderNative ? <NativeView key={surfaceEpoch} ref={native}
         style={styles.canvas} trackJson={payload.json} active={active} onStatus={onStatus}
-        {...(Platform.OS === 'ios' && previewDiagnosticsEnabled && isDemo ? { diagnosticScope: previewTrace?.token ?? null } : {})}
+        {...(mainTrace ? { onLayout: diagnosticNativeLayout } : {})}
+        {...(Platform.OS === 'ios' && previewDiagnosticsEnabled && (diagnosticPlayer || isDemo) ? { diagnosticScope: nativeDiagnosticToken } : {})}
         {...(frameTraceSupported ? { traceSession, tracePanelVisible: showRustDebugOverlay, onFrameTrace, onFrameTraceReset } : {})}
         onMetrics={__DEV__ && showRustDebugOverlay && Platform.OS === 'android' ? onMetrics : undefined} /> : null}
     </View>

@@ -29,6 +29,16 @@ const PREVIEW_PHASES = {
   waiting: 0, ready: 0, error: 0, presented: 0,
 } as const;
 
+// Main player has its own ring even while it renders tour demo content.
+const PLAYER_PHASES = {
+  ...PREVIEW_PHASES, branch: 7, gates: 8, layout: 2, 'native-layout': 2,
+  portrait: 0, landscape: 0, committed: 0, unmounted: 0,
+} as const;
+export type PlayerPhase = keyof typeof PLAYER_PHASES;
+export function diagnosticDimension(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.ceil(Math.min(value, 2048) / 16) : 0;
+}
+
 export type AuthPhase = keyof typeof AUTH_PHASES;
 export type PreviewPhase = keyof typeof PREVIEW_PHASES;
 export type AuthObserver = (phase: AuthPhase) => void;
@@ -92,12 +102,14 @@ export function createDeviceDiagnostics(
   const nextScope = () => scope < MAX_COUNTER ? ++scope : 0;
   const auth = createLane(AUTH_PHASES, 128, id, next, nextScope);
   const preview = createLane(PREVIEW_PHASES, 64, id, next, nextScope);
+  const player = createLane(PLAYER_PHASES, 24, id, next, nextScope);
   const owner = { exporting: false, nativePending: false, captures: 0 };
   return {
     owner: runtime ?? owner,
     freezeBuild: build,
     beginAuth: () => auth.begin(),
     beginPreview: () => preview.begin(),
+    beginPlayer: () => player.begin(),
     setStep(scope: TraceScope<PreviewPhase>, value: number | null) {
       if (value === null) {
         if (currentStep?.scope === scope.token) currentStep = undefined;
@@ -120,8 +132,12 @@ export function createDeviceDiagnostics(
           host: HOSTS, association: WEB_ASSOCIATIONS,
           document: ['unavailable', 'loading', 'interactive', 'complete', 'other', 'deadline', 'busy', 'unassociated'],
           dimensionPointsPerUnit: 16,
+          playerBranch: ['fallback', 'static', 'timed', 'nativeAvailable', 'failed', 'active', 'demo'],
+          playerGates: ['mounted', 'empty', 'onboarding', 'showRenderer', 'visible', 'occluded', 'fullscreen', 'parked'],
+          rustAssociation: ['unavailable', 'preview', 'main-portrait', 'main-landscape', 'ambiguous'],
+          alpha: ['zero', 'partial', 'opaque'],
         },
-        auth: auth.snapshot(), preview: preview.snapshot(),
+        auth: auth.snapshot(), preview: preview.snapshot(), player: player.snapshot(),
       };
     },
     snapshot() { return JSON.stringify(this.freeze('root')); },
@@ -261,6 +277,9 @@ const NATIVE_FIELDS = {
   rustScope: MAX_COUNTER, rustAttached: 1, rustWidth: 128, rustHeight: 128, metalWidth: 128, metalHeight: 128,
   rustOwner: 1, rustPacket: 2, rustAnchor: 1, rustWaiting: 1, rustFailed: 1, rustReady: 1, rustSubmission: 1,
   rustSurfaceVisible: 1, rustMetalHidden: 1,
+  rustAssociationCode: 4, rustActive: 1, rustOwnHidden: 1, rustOwnAlpha: 2,
+  rustAncestorHidden: 1, rustAncestorAlpha: 2, rustPresentationAlpha: 2,
+  rustAncestorDepth: 32, rustAncestorTruncated: 1,
 };
 const NATIVE_NAMES = Object.keys(NATIVE_FIELDS);
 const NATIVE_LIMITS = Object.values(NATIVE_FIELDS);
@@ -293,7 +312,7 @@ async function nativeSnapshot(owner: Recorder['owner'], probe: NonNullable<Expor
         ...fields,
         webAssociation: WEB_ASSOCIATIONS[fields.webAssociation],
         webHost: ['unrecognized', 'login', 'player', 'challenge'][fields.webHost],
-        rustAssociation: fields.rustScope ? 'preview' : 'unavailable',
+        rustAssociation: ['unavailable', 'preview', 'main-portrait', 'main-landscape', 'ambiguous'][fields.rustAssociationCode],
         rustPacket: ['not-observed', 'accepted', 'rejected'][fields.rustPacket],
         rustReady: fields.rustReady ? 'observed' : 'not-observed',
         rustSubmission: fields.rustSubmission ? 'observed' : 'not-observed',

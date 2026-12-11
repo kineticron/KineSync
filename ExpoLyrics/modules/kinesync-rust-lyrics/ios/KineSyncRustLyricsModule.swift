@@ -1060,7 +1060,11 @@ private enum DeviceViewDiagnostics {
   private static var login: String?
   private static weak var previousWeb: WKWebView?
   private static weak var retiredWeb: WKWebView?
-  private static weak var rust: KineSyncRustLyricsView?
+  private final class RustEntry {
+    weak var view: KineSyncRustLyricsView?
+    init(_ view: KineSyncRustLyricsView) { self.view = view }
+  }
+  private static var rustViews: [RustEntry] = []
   private static var documentTicket: UInt64 = 0
   private static var pendingDocument: (ticket: UInt64, promise: Promise)?
   private static var documentPending: Bool { pendingDocument != nil }
@@ -1073,7 +1077,7 @@ private enum DeviceViewDiagnostics {
     login = nil
     retiredWeb = previousWeb ?? retiredWeb
     previousWeb = nil
-    rust = nil
+    rustViews.removeAll()
     remainingReads = 0
     // A replaced runtime invalidates the reply, but does not cancel WebKit's pending call.
   }
@@ -1100,10 +1104,54 @@ private enum DeviceViewDiagnostics {
     previousWeb = nil
   }
 
-  static func registerRust(_ view: KineSyncRustLyricsView, token: String?) {
-    if let token, scope(token) != nil { rust = view }
-    else if rust === view { rust = nil }
+  // Legacy preview tokens remain unchanged. Main player suffix is validated
+  // separately, so auth scopes cannot accidentally be accepted as player scopes.
+  static func rustScope(_ token: String) -> (scope: Int, association: Int)? {
+    if token.hasSuffix("-p") || token.hasSuffix("-l") {
+      guard let value = scope(String(token.dropLast(2))) else { return nil }
+      return (value, token.hasSuffix("-p") ? 2 : 3)
+    }
+    guard let value = scope(token) else { return nil }
+    return (value, 1)
   }
+
+  static func registerRust(_ view: KineSyncRustLyricsView, token: String?) {
+    rustViews.removeAll { $0.view == nil || $0.view === view }
+    if let token, rustScope(token) != nil, rustViews.count < 8 { rustViews.append(RustEntry(view)) }
+  }
+
+  private static func rustSnapshot() -> [Int] {
+    rustViews.removeAll { $0.view == nil }
+    let snapshots = rustViews.compactMap { $0.view?.diagnosticSnapshot() }
+    // Never pick the last registered view. Rotation can leave two surfaces
+    // attached together. Prefer a unique active main player, else report ambiguity.
+    let active = snapshots.filter { $0[1] == 1 && $0[16] == 1 }
+    let main = active.filter { $0[15] == 2 || $0[15] == 3 }
+    let candidates = !main.isEmpty ? main : !active.isEmpty ? active : snapshots
+    if candidates.count == 1 { return candidates[0] }
+    var empty = Array(repeating: 0, count: 24)
+    if candidates.count > 1 { empty[15] = 4 }
+    return empty
+  }
+
+  static func ancestorVisibility(_ root: UIView) -> [Int] {
+    var current: UIView? = root
+    var hidden = false
+    var alpha: CGFloat = 1
+    var presentationAlpha: CGFloat = 1
+    var depth = 0
+    for _ in 0..<32 {
+      guard let view = current else { break }
+      hidden = hidden || view.isHidden
+      alpha *= view.alpha
+      presentationAlpha *= CGFloat(view.layer.presentation()?.opacity ?? view.layer.opacity)
+      depth += 1
+      current = view.superview
+    }
+    return [hidden ? 1 : 0, alphaClass(alpha), alphaClass(presentationAlpha), depth, current == nil ? 0 : 1]
+  }
+
+  static func ownAlpha(_ view: UIView) -> Int { alphaClass(view.alpha) }
 
   private static func hostClass(_ web: WKWebView) -> Int {
     guard let url = web.url, url.scheme == "https",
@@ -1245,7 +1293,7 @@ private enum DeviceViewDiagnostics {
         web.isHidden ? 1 : 0, alphaClass(web.alpha),
       ]
     }
-    result += rust?.diagnosticSnapshot() ?? Array(repeating: 0, count: 15)
+    result += rustSnapshot()
     return result
   }
 
@@ -1357,23 +1405,24 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   private var diagnosticRejectedPacket = false
 
   func setDiagnosticScope(_ token: String?) {
-    if let token, DeviceViewDiagnostics.scope(token) != nil { diagnosticScope = token }
+    if let token, DeviceViewDiagnostics.rustScope(token) != nil { diagnosticScope = token }
     else { diagnosticScope = nil }
     DeviceViewDiagnostics.registerRust(self, token: diagnosticScope)
   }
 
   func diagnosticSnapshot() -> [Int]? {
-    guard let token = diagnosticScope, let scope = DeviceViewDiagnostics.scope(token) else { return nil }
+    guard let token = diagnosticScope, let scope = DeviceViewDiagnostics.rustScope(token) else { return nil }
     let packet = diagnosticRejectedPacket ? 2 : generation != 0 ? 1 : 0
     // Existing main-queue draw completion sets displayedGeneration after a validated submission.
     let submitted = owner != nil && generation != 0 && displayedGeneration == generation
     return [
-      scope, window == nil ? 0 : 1, DeviceViewDiagnostics.dimension(bounds.width), DeviceViewDiagnostics.dimension(bounds.height),
+      scope.scope, window == nil ? 0 : 1, DeviceViewDiagnostics.dimension(bounds.width), DeviceViewDiagnostics.dimension(bounds.height),
       DeviceViewDiagnostics.dimension(metal.bounds.width), DeviceViewDiagnostics.dimension(metal.bounds.height),
       owner == nil ? 0 : 1, packet, anchor == nil ? 0 : 1, surfaceWaiting ? 1 : 0, failed ? 1 : 0,
       owner != nil && diagnosticReadyGeneration == generation ? 1 : 0, submitted ? 1 : 0,
       surfaceVisible ? 1 : 0, metal.isHidden ? 1 : 0,
-    ]
+      scope.association, enabled && foreground ? 1 : 0, isHidden ? 1 : 0, DeviceViewDiagnostics.ownAlpha(self),
+    ] + DeviceViewDiagnostics.ancestorVisibility(self)
   }
 
   private var displayedGeneration: UInt64 = 0

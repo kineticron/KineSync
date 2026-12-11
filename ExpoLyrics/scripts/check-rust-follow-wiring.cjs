@@ -173,6 +173,7 @@ const imports = {
   '@/lib/lyrics-timing': timing.exports,
   '@/lib/lyrics-arrival-trace': { arrivalHandle: () => undefined },
   '@/lib/rust-frame-trace': {},
+  '@/lib/device-diagnostics': { diagnosticDimension: value => Number.isFinite(value) && value > 0 ? Math.ceil(Math.min(value, 2048) / 16) : 0 },
   './static-lyrics-view': { StaticLyricsView: 'StaticLyricsView' },
   './rust-fps-overlay': { RustFpsOverlay: 'RustFpsOverlay' },
 };

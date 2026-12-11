@@ -144,7 +144,8 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
   const handler = () => {};
   const context = {
     jsx: (type, props) => ({ type, props }),
-    RustLyricsView: 'rust',
+    RustLyricsView: 'rust', playerDiagnostic: undefined,
+    cloneElement: (node, props) => ({ ...node, props: { ...node.props, ...props } }),
     isLandscape, lyricsStyle, lyricsMounted: true, showEmptyState: false, isScreenFocused: true,
     fullscreenAlbumMode: false, albumLyricsParked: false, scannerCoversPlayer: false,
     wakeDrawSupported: true, albumWakeID: null, completeAlbumWake: handler, setWakeDrawSupported: handler,

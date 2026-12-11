@@ -1,3 +1,4 @@
+import { getDeviceDiagnostics } from '@/lib/device-diagnostics';
 import MaskedView from "@react-native-masked-view/masked-view";
 import { controlsAppIsForeground, controlsShowEdge } from '@/lib/controls-motion';
 import { RustLyricsView } from "@/components/lyrics/rust/rust-lyrics-view";
@@ -1347,6 +1348,11 @@ export default function HomeScreen() {
     setTopBarMounted(true);
   }, []);
   const showLyricsRenderer = lyricsMounted && !showEmptyState && !tour.onboardingVisible;
+  const playerDiagnostic = useMemo(() => getDeviceDiagnostics()?.beginPlayer(), []);
+  useLayoutEffect(() => {
+    playerDiagnostic?.record('committed');
+    return () => playerDiagnostic?.record('unmounted');
+  }, [playerDiagnostic]);
   const completeAlbumWake = useCallback((wakeID: number) => {
     if (pendingAlbumWake.current !== wakeID || !playerVisible || isLandscape || !controlsForeground.current) return;
     cancelAlbumWake();
@@ -1392,8 +1398,16 @@ export default function HomeScreen() {
   // Older clients lack the receipt. Keep their renderer warm throughout the hold.
   const lyricsOccluded = scannerCoversPlayer ||
     (wakeDrawSupported && !isLandscape && fullscreenAlbumMode && albumLyricsParked && albumWakeID === null);
+  useLayoutEffect(() => {
+    playerDiagnostic?.record(isLandscape ? 'landscape' : 'portrait');
+    playerDiagnostic?.record('gates', Number(lyricsMounted), Number(showEmptyState), Number(tour.onboardingVisible),
+      Number(showLyricsRenderer), Number(playerVisible), Number(lyricsOccluded), Number(fullscreenAlbumMode), Number(albumLyricsParked));
+  }, [playerDiagnostic, isLandscape, lyricsMounted, showEmptyState, tour.onboardingVisible,
+    showLyricsRenderer, playerVisible, lyricsOccluded, fullscreenAlbumMode, albumLyricsParked]);
   const rustLyricsView = (
     <RustLyricsView
+      diagnosticPlayer={playerDiagnostic}
+      diagnosticOrientation="portrait"
       active={playerVisible && !lyricsOccluded && (!tour.active || tour.foreground)}
       deferPlaybackAnchors={lyricsOccluded}
       albumWakeID={playerVisible && !isLandscape ? albumWakeID : null}
@@ -1418,7 +1432,7 @@ export default function HomeScreen() {
       demoInteractive
     />
   );
-  const lyricsRenderer = showLyricsRenderer ? rustLyricsView : null;
+  const lyricsRenderer = showLyricsRenderer ? cloneElement(rustLyricsView, { diagnosticOrientation: isLandscape ? "landscape" : "portrait" }) : null;
   const listeningEmptyState = showEmptyState ? (
     <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
   ) : null;

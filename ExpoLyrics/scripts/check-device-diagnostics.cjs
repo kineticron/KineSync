@@ -300,11 +300,12 @@ test('stock interactive path has no diagnostic listeners and preserves login eff
   assert.equal(h.writes.filter(([key]) => key === durableMarker).at(-1)[1], 'false');
 });
 
-for (const enabled of [true, false]) test(enabled
-  ? 'actual Rust preview accepts only current native status and drops stale anchor completion'
-  : 'stock Rust preview mounts without sending a diagnostics prop', async () => {
+for (const lane of ['preview', 'player', 'live']) for (const orientation of (lane === 'live' ? ['portrait', 'landscape'] : ['portrait'])) for (const enabled of [true, false]) test(enabled
+  ? 'actual Rust ' + lane + ' ' + orientation + ' accepts only current native status and drops stale anchor completion'
+  : 'stock Rust ' + lane + ' ' + orientation + ' mounts without sending a diagnostics prop', async () => {
   const host = createComponentHost({ effects: true });
   const responses = [];
+  const state = { currentTrack: { id: secret, durationMs: 25000 }, lyrics: [], lyricsStyle: 'spicy', lyricsSource: 'local-vault', positionMs: 0, positionUpdatedAt: performance.now(), isPlaying: true };
   const nativeView = {
     setFollowing: async () => {},
     setAnchor: value => { const done = deferred(); responses.push({ ...done, generation: JSON.parse(value).generation }); return done.promise; },
@@ -322,25 +323,37 @@ for (const enabled of [true, false]) test(enabled
       requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 100 }),
       requireNativeViewManager: () => 'NativeRust',
     },
-    '@/store/playback-store': { usePlaybackStore: { getState: () => ({}), subscribe: () => () => {} } },
+    '@/store/playback-store': { usePlaybackStore: { getState: () => state, subscribe: () => () => {} } },
   }, { Intl, process: { env: enabled ? env : {} }, globalThis: {} });
   const diagnostics = load('lib/device-diagnostics.ts').exports;
   diagnostics.initializeDeviceDiagnostics();
   const recorder = diagnostics.getDeviceDiagnostics();
-  const trace = recorder?.beginPreview();
+  const trace = lane !== 'preview' ? recorder?.beginPlayer() : recorder?.beginPreview();
   const { RustLyricsView } = load('components/lyrics/rust/rust-lyrics-view.tsx').exports;
   const { DEMO_LYRICS } = load('lib/onboarding-demo-lyrics.ts').exports;
   const playback = { anchorPositionMs: 0, anchorMonotonicMs: performance.now(), isPlaying: true };
-  const render = demoStyle => nodes(host.render(RustLyricsView, {
-    active: true, tapToSeekEnabled: false, demoLyrics: DEMO_LYRICS, demoPlayback: playback, demoStyle, diagnosticPreview: trace,
+  state.lyrics = DEMO_LYRICS;
+  const render = demoStyle => {
+    state.lyricsStyle = demoStyle;
+    return nodes(host.render(RustLyricsView, {
+    active: true, tapToSeekEnabled: false, demoLyrics: lane === 'live' ? undefined : DEMO_LYRICS, demoPlayback: playback, demoStyle,
+    ...(lane !== 'preview' ? { diagnosticPlayer: trace, diagnosticOrientation: orientation } : { diagnosticPreview: trace }),
   })).find(n => n.type === 'NativeRust').props;
+  };
   const old = render('spicy');
   if (!enabled) {
     assert.equal(Object.hasOwn(old, 'diagnosticScope'), false);
     host.unmount();
     return;
   }
-  assert.match(old.diagnosticScope, /^[0-9a-f]{16}-[1-9][0-9]{0,6}$/);
+  assert.match(old.diagnosticScope, lane !== 'preview'
+    ? new RegExp('^[0-9a-f]{16}-[1-9][0-9]{0,6}-' + (orientation === 'portrait' ? 'p' : 'l') + '$') : /^[0-9a-f]{16}-[1-9][0-9]{0,6}$/);
+  if (lane !== 'preview') {
+    old.onLayout({ nativeEvent: { layout: { width: 390, height: 500 } } });
+    assert(JSON.parse(recorder.snapshot()).player.entries.some(event =>
+      event.phase === 'native-layout' && event.counts[0] === 25 && event.counts[1] === 32));
+    assert.equal(JSON.parse(recorder.snapshot()).preview.entries.length, 0);
+  }
   old.ref.current = nativeView;
   const oldGeneration = JSON.parse(old.trackJson).generation;
   old.onStatus({ nativeEvent: { state: 'ready', generation: oldGeneration, message: secret } });
@@ -352,7 +365,7 @@ for (const enabled of [true, false]) test(enabled
   fresh.onStatus({ nativeEvent: { state: 'error', generation: oldGeneration } });
   for (const response of responses.filter(response => response.generation === oldGeneration)) response.resolve(true);
   await flush();
-  const snapshot = () => JSON.parse(recorder.snapshot()).preview.entries;
+  const snapshot = () => JSON.parse(recorder.snapshot())[lane === 'preview' ? 'preview' : 'player'].entries;
   assert(!snapshot().some(event => ['presented', 'error', 'anchor-completed'].includes(event.phase)));
   fresh.onStatus({ nativeEvent: { state: 'presented', generation, message: secret } });
   assert.equal(snapshot().at(-1).phase, 'presented');
@@ -712,6 +725,7 @@ test('actual export freezes JS history, bounds malformed native responses and ho
   recorder.setStep(trace, 1);
   for (let i = 0; i < 256; i++) recorder.beginAuth().fork().record('guard-non-exact', 15, 17, 2);
   for (let i = 0; i < 128; i++) recorder.beginPreview().fork().record('packet-present', 1000, 1000, 1000);
+  for (let i = 0; i < 64; i++) recorder.beginPlayer().fork().record('gates', 1, 0, 0, 1, 1, 0, 0, 0);
   const native = deferred();
   const captures = [];
   const boundary = {
@@ -728,7 +742,8 @@ test('actual export freezes JS history, bounds malformed native responses and ho
   assert.equal(root.native.state, 'deadline');
   assert.equal(root.auth.entries.length, 128);
   assert.equal(root.preview.entries.length, 64);
-  assert(root.auth.dropped && root.preview.dropped);
+  assert(root.auth.dropped && root.preview.dropped && root.player.dropped);
+  assert.equal(root.player.entries.length, 24);
   assert(Buffer.byteLength(captures[0]) <= 32 * 1024);
   native.resolve({ url: secret });
   await flush();
@@ -736,7 +751,7 @@ test('actual export freezes JS history, bounds malformed native responses and ho
   assert.equal(JSON.parse(captures[1]).native.state, 'invalid');
   assert.equal(captures[1].includes(secret), false);
   assert.equal(JSON.parse(captures[1]).origin, 'scanner');
-  const tuple = Array(33).fill(0);
+  const tuple = Array(42).fill(0);
   tuple[0] = 2;
   tuple[1] = 1;
   tuple[6] = 1;
@@ -748,6 +763,15 @@ test('actual export freezes JS history, bounds malformed native responses and ho
   assert.equal(observed.step, null);
   assert.equal(observed.native.values.rustAssociation, 'unavailable');
   assert.equal(observed.native.values.rustSubmission, 'not-observed');
+  for (const [code, association] of [[1, 'preview'], [2, 'main-portrait'], [3, 'main-landscape'], [4, 'ambiguous']]) {
+    tuple[33] = code;
+    tuple[18] = code === 4 ? 0 : 7;
+    assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
+    assert.equal(JSON.parse(captures.at(-1)).native.values.rustAssociation, association);
+  }
+  tuple[41] = 2; // Truncation is a boolean, not arbitrary native data.
+  assert.equal(await diagnostics.exportDeviceDiagnostics(recorder, 'root', undefined, boundary), 'finished');
+  assert.equal(JSON.parse(captures.at(-1)).native.state, 'invalid');
   const size = Buffer.byteLength(captures[2]);
   assert(size <= 32 * 1024);
   t.diagnostic(`Full rings and native fields serialized to ${size} UTF-8 bytes`);
@@ -965,4 +989,22 @@ test('pinned Loom compiler preserves opted-in recorder behavior and removes disa
   assert.equal(enabled.activations[1][0], 'login');
   assert.equal(stock.webview().props.nativeConfig, undefined);
   assert.deepEqual(stock.activations, []);
+});
+
+test('main-player schema rejects free text and invalid counts without contaminating preview', () => {
+  const load = createLoader({}, { process: { env }, globalThis: {} });
+  const diagnostics = load('lib/device-diagnostics.ts').exports;
+  diagnostics.initializeDeviceDiagnostics();
+  const recorder = diagnostics.getDeviceDiagnostics();
+  const trace = recorder.beginPlayer();
+  trace.record(secret);
+  trace.record('branch', 0, 0, 1, 1, 0, 1, 0);
+  trace.record('gates', 1, 0, 0, 1, 1, 0, 0, Infinity);
+  const snapshot = JSON.parse(recorder.snapshot());
+  assert.equal(snapshot.player.rejected, 2);
+  assert.equal(snapshot.player.entries.length, 1);
+  assert.equal(snapshot.preview.entries.length, 0);
+  assert.equal(JSON.stringify(snapshot).includes(secret), false);
+  assert.equal(diagnostics.diagnosticDimension(Infinity), 0);
+  assert.equal(diagnostics.diagnosticDimension(9000), 128);
 });
