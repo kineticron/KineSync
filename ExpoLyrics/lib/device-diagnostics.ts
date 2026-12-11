@@ -334,35 +334,148 @@ type ExportBoundary = {
   probe?: () => Promise<unknown> | undefined;
 };
 
-async function nativeSnapshot(owner: Recorder['owner'], probe: NonNullable<ExportBoundary['probe']>, deadline: number, ownerId: string | null) {
-  owner.nativePending = true;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const pending = Promise.resolve().then(probe).then(value => {
-    if (value === undefined) return { state: 'unavailable' };
-    if (!Array.isArray(value) || value.length > 3256) return { state: 'invalid' };
-    const tuple = boundedTuple(value.slice(0, NATIVE_NAMES.length), NATIVE_LIMITS);
-    const mountTrace = decodeMountTrace(value.slice(NATIVE_NAMES.length));
-    if (mountTrace === null) return { state: 'invalid' };
-    if (!tuple) return { state: 'invalid' };
-    const fields = Object.fromEntries(NATIVE_NAMES.map((name, index) => [name, tuple[index]]));
-    return {
-      state: 'observed', owner: ownerId, ...(mountTrace ? { mountTrace } : {}),
-      values: {
-        ...fields,
-        webAssociation: WEB_ASSOCIATIONS[fields.webAssociation],
-        webHost: ['unrecognized', 'login', 'player', 'challenge'][fields.webHost],
-        rustAssociation: ['unavailable', 'preview', 'main-portrait', 'main-landscape', 'ambiguous'][fields.rustAssociationCode],
-        rustPacket: ['not-observed', 'accepted', 'rejected'][fields.rustPacket],
-        rustReady: fields.rustReady ? 'observed' : 'not-observed',
-        rustSubmission: fields.rustSubmission ? 'observed' : 'not-observed',
-      },
-    };
-  }).catch(() => ({ state: 'unavailable' })).finally(() => { owner.nativePending = false; });
+function decodeViewSnapshot(value: unknown, ownerId: string | null): ProbeResult {
+  if (value === undefined) return { state: 'unavailable' };
+  if (!Array.isArray(value) || value.length > 3256) return { state: 'invalid' };
+  const tuple = boundedTuple(value.slice(0, NATIVE_NAMES.length), NATIVE_LIMITS);
+  const mountTrace = decodeMountTrace(value.slice(NATIVE_NAMES.length));
+  if (mountTrace === null) return { state: 'invalid' };
+  if (!tuple) return { state: 'invalid' };
+  const fields = Object.fromEntries(NATIVE_NAMES.map((name, index) => [name, tuple[index]]));
+  return {
+    state: 'observed', owner: ownerId, ...(mountTrace ? { mountTrace } : {}),
+    values: {
+      ...fields,
+      webAssociation: WEB_ASSOCIATIONS[fields.webAssociation],
+      webHost: ['unrecognized', 'login', 'player', 'challenge'][fields.webHost],
+      rustAssociation: ['unavailable', 'preview', 'main-portrait', 'main-landscape', 'ambiguous'][fields.rustAssociationCode],
+      rustPacket: ['not-observed', 'accepted', 'rejected'][fields.rustPacket],
+      rustReady: fields.rustReady ? 'observed' : 'not-observed',
+      rustSubmission: fields.rustSubmission ? 'observed' : 'not-observed',
+    },
+  };
+}
+
+// Optional bounded callback diagnostics. This is neither renderer nor visible UI FPS.
+// Native payload is exactly 154 finite numeric scalars, below an 8 KiB native cap.
+function decodeUICadence(value: unknown) {
+  const invalid = { state: 'invalid' };
+  if (value === undefined || value === null) return { state: 'unavailable' };
+  if (!Array.isArray(value) || value.length > 154 || value[0] !== 1) return invalid;
+  if (value.length === 2 && Number.isInteger(value[1]) && value[1] >= 1 && value[1] <= 4) {
+    return { state: 'unavailable' };
+  }
+  if (value.length !== 154 || value[1] !== 0) return invalid;
+  // Indexed validation rejects sparse arrays too, Array.every skips holes.
+  for (let i = 0; i < value.length; i++) {
+    const n = value[i];
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return invalid;
+  }
+  const data = value as number[];
+  const integer = (n: number, max: number) => Number.isInteger(n) && n <= max;
+  const owners = [];
+  for (let owner = 0; owner < 2; owner++) {
+    const offset = 2 + owner * 76;
+    const [id, registered, debug, ndebug, optimized, conflict, used, active] = data.slice(offset, offset + 8);
+    if (id !== owner + 1 || ![registered, debug, ndebug, optimized, conflict, active].every(n => integer(n, 1)) ||
+        !integer(used, 4) || (!registered && (debug || ndebug || optimized || used || active || conflict)) ||
+        (!debug && (used || active) && !conflict)) return invalid;
+    const windows = [];
+    let previousGeneration = 0;
+    for (let i = 0; i < 4; i++) {
+      const row = data.slice(offset + 8 + i * 17, offset + 8 + (i + 1) * 17);
+      const [state, reason, generation, callbacks, intervals, span, sum, minimum, maximum,
+        nominalSum, nominalCount, low, high, preferred, screen, monitor, mixed] = row;
+      if (i >= used) {
+        if (row.some(n => n !== 0)) return invalid;
+        continue;
+      }
+      if (!integer(state, 4) || !state || !integer(reason, 7) ||
+          !integer(generation, MAX_COUNTER) || generation <= previousGeneration ||
+          !integer(callbacks, 257) || callbacks < 1 || !integer(intervals, 256) || intervals !== callbacks - 1 ||
+          span > 2 || sum > 2 + 1e-9 || Math.abs(span - sum) > 1e-8 ||
+          minimum > 0.25 || maximum > 0.25 || minimum > maximum ||
+          (intervals === 0 ? (sum !== 0 || minimum !== 0 || maximum !== 0 || span !== 0) :
+            (minimum <= 0 || sum + 1e-9 < minimum * intervals || sum - 1e-9 > maximum * intervals)) ||
+          !integer(nominalCount, callbacks) || nominalSum > nominalCount * 0.25 ||
+          (nominalCount === 0 ? nominalSum !== 0 : nominalSum <= 0) ||
+          ![low, high, preferred, screen].every(n => n <= 1000) || !integer(monitor, 2) || !integer(mixed, 1) ||
+          (state === 1 && (reason !== 0 || !active || i !== used - 1 || conflict)) ||
+          (state === 2 && ![1, 2, 3, 4, 7].includes(reason)) ||
+          (state === 3 && reason !== 5) || (state === 4 && (reason !== 6 || !conflict))) return invalid;
+      previousGeneration = generation;
+      const usable = !conflict && state !== 3 && state !== 4;
+      windows.push({
+        state: ['unused', 'collecting', 'closed', 'invalid', 'conflict'][state],
+        closeReason: ['ongoing', 'pause', 'duration-cap', 'interval-cap', 'background', 'timestamp-or-metadata-anomaly', 'owner-conflict', 'destroy'][reason],
+        generation, callbackCount: callbacks, intervalCount: intervals, activeDurationSeconds: span,
+        meanIntervalSeconds: usable && intervals ? sum / intervals : null,
+        minimumIntervalSeconds: usable && intervals ? minimum : null, maximumIntervalSeconds: usable && intervals ? maximum : null,
+        nominalIntervalCount: nominalCount, meanNominalIntervalSeconds: usable && nominalCount ? nominalSum / nominalCount : null,
+        requestedRangeHz: { minimum: low, maximum: high, preferred }, // Zero means system default, not zero Hz.
+        associatedScreenMaximumHz: screen || null,
+        monitorPresence: ['unknown', 'absent', 'present'][monitor], mixedMetadata: !!mixed,
+        cadenceUsable: !conflict && state !== 3 && state !== 4 && intervals > 0,
+      });
+    }
+    owners.push({
+      id, role: owner === 0 ? 'shared Loom callback' : 'RN shared animation choreographer callback',
+      attribution: 'unknown', state: !registered ? 'not-registered' : !debug ? 'disabled' : conflict ? 'conflict' : used ? 'observed' : 'not-observed',
+      identity: { registered: !!registered, debug: !!debug, ndebug: !!ndebug, optimized: !!optimized },
+      lifetimeWindowsUsed: used, active: !!active, conflict: !!conflict, windows,
+    });
+  }
+  return {
+    state: owners.every(o => !o.identity.registered) ? 'unavailable' :
+      owners.every(o => !o.identity.registered || !o.identity.debug) ? 'disabled' : 'observed',
+    version: 1, metric: 'callback intervals, not presented frames', owners,
+  };
+}
+
+function probeUICadence() {
   try {
-    return await Promise.race([pending, new Promise<{ state: string }>(resolve => {
-      timer = setTimeout(() => resolve({ state: 'deadline' }), deadline);
+    // No dependency on Swift DEBUG or JS __DEV__. Each native TU reports its own gate.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { Platform } = require('react-native') as typeof import('react-native');
+    if (Platform.OS !== 'ios') return;
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { requireOptionalNativeModule } = require('expo-modules-core') as typeof import('expo-modules-core');
+    const module = requireOptionalNativeModule<{ uiCadenceSnapshot?: () => Promise<unknown> }>('KineSyncUICadenceDiagnostics');
+    return module?.uiCadenceSnapshot?.();
+  } catch { return; }
+}
+
+type ProbeResult = { state: string; [key: string]: unknown };
+const captureGenerations = new WeakMap<object, number>();
+// One outstanding operation across BOTH probes. The shared timer is a best-effort
+// response deadline, not preemption of native work, main queue, or blocked JavaScript.
+async function captureNative(
+  owner: Recorder['owner'], probe: ExportBoundary['probe'], deadline: number, ownerId: string | null,
+) {
+  owner.nativePending = true;
+  const generation = (captureGenerations.get(owner) ?? 0) + 1;
+  captureGenerations.set(owner, generation);
+  let frozen = false;
+  const results: { native: ProbeResult; uiCadence: ProbeResult } = {
+    native: { state: probe ? 'deadline' : 'unavailable' }, uiCadence: { state: 'deadline' },
+  };
+  const native = Promise.resolve().then(() => probe?.()).then(value => decodeViewSnapshot(value, ownerId)).catch(() => ({ state: 'unavailable' }));
+  const cadence = Promise.resolve().then(probeUICadence).then(decodeUICadence).catch(() => ({ state: 'unavailable' }));
+  const keep = (key: 'native' | 'uiCadence', value: ProbeResult) => { if (!frozen) results[key] = value; };
+  const settled = Promise.all([
+    native.then(value => keep('native', value)), cadence.then(value => keep('uiCadence', value)),
+  ]).finally(() => {
+    if (captureGenerations.get(owner) === generation) owner.nativePending = false;
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([settled, new Promise<void>(resolve => {
+      timer = setTimeout(resolve, Number.isFinite(deadline) ? Math.max(0, Math.min(deadline, 10_000)) : 750);
     })]);
+    frozen = true;
+    return { ...results };
   } finally {
+    frozen = true;
     if (timer !== undefined) clearTimeout(timer);
   }
 }
@@ -378,8 +491,10 @@ export async function exportDeviceDiagnostics(
   let result: 'finished' | 'unavailable' | 'failed' = 'failed';
   try {
     const frozen = recorder.freeze(origin, step);
-    const snapshot = { ...frozen, native: boundary.probe && frozen.ownership === 'root'
-      ? await nativeSnapshot(owner, boundary.probe, deadline, frozen.owner) : { state: 'unavailable' } };
+    const probes = frozen.ownership === 'root'
+      ? await captureNative(owner, boundary.probe, deadline, frozen.owner)
+      : { native: { state: 'unavailable' }, uiCadence: { state: 'unavailable' } };
+    const snapshot = { ...frozen, ...probes };
     const bytes = JSON.stringify(snapshot);
     if (bytes.length > MAX_EXPORT_BYTES) return 'failed';
     if (await boundary.available()) {

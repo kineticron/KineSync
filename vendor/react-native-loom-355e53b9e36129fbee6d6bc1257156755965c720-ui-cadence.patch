@@ -1,0 +1,318 @@
+--- a/src/React/Fabric/RCTLoomDisplayLink.mm
++++ b/src/React/Fabric/RCTLoomDisplayLink.mm
+@@ -24,0 +25,237 @@
++
++// KINESYNC_UI_CADENCE_HOST_BEGIN
++// Fixed storage, main-queue only in the Objective-C facade. No clock, allocation or owner retention.
++// A real active interval gets at most one window. First valid callback consumes quota.
++// Foreground does not reopen a background-closed window. Only real pause/resume may do so.
++#include <cmath>
++#include <cstdint>
++#include <initializer_list>
++namespace KineSyncUICadence {
++#if defined(DEBUG) && DEBUG
++constexpr bool collecting = true;
++#else
++constexpr bool collecting = false;
++#endif
++#if defined(NDEBUG)
++constexpr bool ndebug = true;
++#else
++constexpr bool ndebug = false;
++#endif
++#if defined(__OPTIMIZE__)
++constexpr bool optimized = true;
++#else
++constexpr bool optimized = false;
++#endif
++constexpr unsigned maxGeneration = 1000000;
++struct Metadata {
++  double low = 0, high = 0, preferred = 0, screen = 0;
++  unsigned monitor = 0;
++};
++struct Window {
++  unsigned state = 0, reason = 0, generation = 0, callbacks = 0, intervals = 0;
++  double span = 0, sum = 0, minimum = 0, maximum = 0, nominalSum = 0;
++  unsigned nominalCount = 0;
++  Metadata metadata;
++  bool mixed = false;
++  // Internal anchors never exported.
++  double first = 0, previous = 0;
++};
++struct Owner {
++  bool registered = false, debug = false, nd = false, opt = false, conflict = false;
++  unsigned nextToken = 0, claim = 0, generation = 0, used = 0;
++  bool active = false, stopped = false;
++  Window windows[4];
++};
++struct Aggregate {
++  Owner owners[2];
++  bool foreground = true;
++  void identity(unsigned id, bool debug, bool nd, bool opt) {
++    if (id < 1 || id > 2) return;
++    auto &o = owners[id - 1];
++    // Conflicting build identities are fail-closed, not last-writer-wins.
++    if (o.registered && (o.debug != debug || o.nd != nd || o.opt != opt)) {
++      conflict(o); o.debug = false; return;
++    }
++    o.registered = true; o.debug = debug; o.nd = nd; o.opt = opt;
++  }
++  unsigned token(unsigned id) {
++    if (id < 1 || id > 2) return 0;
++    auto &o = owners[id - 1];
++    if (!o.registered || !o.debug || o.conflict || o.nextToken == maxGeneration) return 0;
++    return ++o.nextToken;
++  }
++  static void close(Owner &o, unsigned state, unsigned reason) {
++    if (o.used && !o.stopped && o.windows[o.used - 1].state == 1) {
++      auto &w = o.windows[o.used - 1];
++      w.state = state; w.reason = reason;
++    }
++    o.stopped = true;
++  }
++  static void conflict(Owner &o) {
++    close(o, 4, 6); o.conflict = true;
++  }
++  void begin(unsigned id, unsigned token) {
++    if (id < 1 || id > 2 || !token) return;
++    auto &o = owners[id - 1];
++    if (!o.debug || o.conflict || token > o.nextToken) return;
++    if (o.active) {
++      if (o.claim != token) conflict(o);
++      return;
++    }
++    if (o.generation == maxGeneration) return;
++    o.claim = token; ++o.generation; o.active = true;
++    o.stopped = !foreground || o.used == 4;
++  }
++  void end(unsigned id, unsigned token, unsigned reason) {
++    if (id < 1 || id > 2 || !token) return;
++    auto &o = owners[id - 1];
++    if (!o.active || o.claim != token) return;
++    close(o, 2, reason); o.active = false; o.claim = 0;
++  }
++  void background() {
++    foreground = false;
++    for (auto &o : owners) if (o.active) close(o, 2, 4);
++  }
++  static bool validMetadata(const Metadata &m) {
++    return std::isfinite(m.low) && std::isfinite(m.high) &&
++        std::isfinite(m.preferred) && std::isfinite(m.screen) &&
++        m.low >= 0 && m.low <= 1000 && m.high >= 0 && m.high <= 1000 &&
++        m.preferred >= 0 && m.preferred <= 1000 && m.screen >= 0 && m.screen <= 1000 &&
++        m.monitor <= 2;
++  }
++  static bool same(const Metadata &a, const Metadata &b) {
++    return a.low == b.low && a.high == b.high && a.preferred == b.preferred &&
++        a.screen == b.screen && a.monitor == b.monitor;
++  }
++  // Read-only numeric projection, shared verbatim with the portable host harness.
++  // 0 screen means unknown; 0 requested rates preserve raw system defaults.
++  void snapshot(double (&out)[154]) const {
++    unsigned at = 0;
++    out[at++] = 1; out[at++] = 0;
++    for (unsigned i = 0; i < 2; ++i) {
++      const auto &o = owners[i];
++      for (double n : {double(i + 1), double(o.registered), double(o.debug), double(o.nd), double(o.opt),
++          double(o.conflict), double(o.used), double(o.active)}) out[at++] = n;
++      for (const auto &w : o.windows) {
++        for (double n : {double(w.state), double(w.reason), double(w.generation), double(w.callbacks),
++            double(w.intervals), w.span, w.sum, w.minimum, w.maximum, w.nominalSum,
++            double(w.nominalCount), w.metadata.low, w.metadata.high, w.metadata.preferred,
++            w.metadata.screen, double(w.metadata.monitor), double(w.mixed)}) out[at++] = n;
++      }
++    }
++  }
++  void tick(unsigned id, unsigned token, double timestamp, double nominal, Metadata metadata) {
++    if (id < 1 || id > 2 || !token) return;
++    auto &o = owners[id - 1];
++    if (!o.debug || o.conflict || !o.active || !foreground || o.stopped) return;
++    if (o.claim != token) { conflict(o); return; }
++    // Invalid first callbacks freeze this active interval but do not consume quota.
++    if (!std::isfinite(timestamp) || timestamp < 0 || !validMetadata(metadata)) {
++      close(o, 3, 5); return;
++    }
++    if (!o.used || o.windows[o.used - 1].generation != o.generation) {
++      if (o.used == 4) { o.stopped = true; return; }
++      auto &w = o.windows[o.used++];
++      w.state = 1; w.generation = o.generation; w.callbacks = 1;
++      w.first = w.previous = timestamp; w.metadata = metadata;
++      if (std::isfinite(nominal) && nominal > 0 && nominal <= 0.25) {
++        w.nominalSum = nominal; w.nominalCount = 1;
++      }
++      return;
++    }
++    auto &w = o.windows[o.used - 1];
++    const double dt = timestamp - w.previous, span = timestamp - w.first;
++    if (!std::isfinite(dt) || dt <= 0 || dt > 0.25 || !std::isfinite(span)) {
++      close(o, 3, 5); return;
++    }
++    // No out-of-window interval. Exactly two seconds is inside; greater closes.
++    if (span > 2) { close(o, 2, 2); return; }
++    w.mixed = w.mixed || !same(w.metadata, metadata);
++    ++w.callbacks; ++w.intervals; w.span = span;
++    w.sum += dt; w.minimum = w.intervals == 1 ? dt : std::fmin(w.minimum, dt);
++    w.maximum = std::fmax(w.maximum, dt); w.previous = timestamp;
++    if (std::isfinite(nominal) && nominal > 0 && nominal <= 0.25) {
++      w.nominalSum += nominal; ++w.nominalCount;
++    }
++    if (w.intervals == 256) close(o, 2, 3);
++    else if (span == 2) close(o, 2, 2);
++  }
++};
++} // namespace KineSyncUICadence
++// KINESYNC_UI_CADENCE_HOST_END
++
++
++@protocol KineSyncUICadenceSnapshot <NSObject>
+++ (NSArray<NSNumber *> *)uiCadenceSnapshot;
++@end
++
++// Identity remains linked and callable even when collection is compiled out.
++@interface KineSyncUICadenceCollector : NSObject <KineSyncUICadenceSnapshot>
+++ (void)registerOwner:(NSUInteger)owner debug:(BOOL)debug ndebug:(BOOL)nd optimized:(BOOL)opt;
+++ (NSUInteger)token:(NSUInteger)owner;
+++ (void)begin:(NSUInteger)owner token:(NSUInteger)token;
+++ (void)end:(NSUInteger)owner token:(NSUInteger)token reason:(NSUInteger)reason;
+++ (void)tick:(NSUInteger)owner token:(NSUInteger)token link:(CADisplayLink *)link monitor:(NSUInteger)monitor;
+++ (void)background;
+++ (void)foreground;
++@end
++
++static KineSyncUICadence::Aggregate KineSyncUICadenceStorage;
++
++@implementation KineSyncUICadenceCollector
+++ (void)registerOwner:(NSUInteger)owner debug:(BOOL)debug ndebug:(BOOL)nd optimized:(BOOL)opt
++{
++  if (![NSThread isMainThread]) return;
++  KineSyncUICadenceStorage.identity((unsigned)owner, debug, nd, opt);
++}
+++ (NSUInteger)token:(NSUInteger)owner
++{
++  if (![NSThread isMainThread]) return 0;
++  return KineSyncUICadenceStorage.token((unsigned)owner);
++}
+++ (void)begin:(NSUInteger)owner token:(NSUInteger)token
++{
++  if (![NSThread isMainThread]) return;
++  KineSyncUICadenceStorage.begin((unsigned)owner, (unsigned)token);
++}
+++ (void)end:(NSUInteger)owner token:(NSUInteger)token reason:(NSUInteger)reason
++{
++  if (![NSThread isMainThread]) return;
++  KineSyncUICadenceStorage.end((unsigned)owner, (unsigned)token, (unsigned)reason);
++}
+++ (void)tick:(NSUInteger)owner token:(NSUInteger)token link:(CADisplayLink *)link monitor:(NSUInteger)monitor
++{
++  if (![NSThread isMainThread] || !token) return;
++  KineSyncUICadence::Metadata metadata;
++  // CADisplayLink has no public associated-screen accessor. Never substitute mainScreen.
++  metadata.preferred = link.preferredFramesPerSecond;
++  if (@available(iOS 15.0, *)) {
++    const CAFrameRateRange range = link.preferredFrameRateRange;
++    metadata.low = range.minimum; metadata.high = range.maximum;
++    metadata.preferred = range.preferred;
++  }
++  metadata.monitor = (unsigned)monitor;
++  KineSyncUICadenceStorage.tick((unsigned)owner, (unsigned)token,
++      link.timestamp, link.targetTimestamp - link.timestamp, metadata);
++}
+++ (void)background
++{
++  if (![NSThread isMainThread]) return;
++  KineSyncUICadenceStorage.background();
++}
+++ (void)foreground
++{
++  if (![NSThread isMainThread]) return;
++  KineSyncUICadenceStorage.foreground = true;
++}
+++ (NSArray<NSNumber *> *)uiCadenceSnapshot
++{
++  if (![NSThread isMainThread]) return @[@1, @1];
++  double scalars[154];
++  KineSyncUICadenceStorage.snapshot(scalars);
++  NSMutableArray<NSNumber *> *out = [NSMutableArray arrayWithCapacity:154];
++  for (double scalar : scalars) [out addObject:@(scalar)];
++  return out;
++}
++@end
++
+@@ -146,0 +384 @@
++  NSUInteger _cadenceToken;
+@@ -167,0 +406,10 @@
++  [KineSyncUICadenceCollector registerOwner:1 debug:KineSyncUICadence::collecting
++      ndebug:KineSyncUICadence::ndebug optimized:KineSyncUICadence::optimized];
++  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillResignActiveNotification
++      object:nil queue:nil usingBlock:^(NSNotification *) {
++        [KineSyncUICadenceCollector background];
++      }];
++  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
++      object:nil queue:nil usingBlock:^(NSNotification *) {
++        [KineSyncUICadenceCollector foreground];
++      }];
+@@ -186,0 +435,5 @@
++#if defined(DEBUG) && DEBUG
++  if (!_cadenceToken) _cadenceToken = [KineSyncUICadenceCollector token:1];
++  if (run) [KineSyncUICadenceCollector begin:1 token:_cadenceToken];
++  else [KineSyncUICadenceCollector end:1 token:_cadenceToken reason:1];
++#endif
+@@ -198,0 +452,5 @@
++#if defined(DEBUG) && DEBUG
++  // Passive presence only. This does not establish transition-only attribution.
++  [KineSyncUICadenceCollector tick:1 token:_cadenceToken link:link
++      monitor:LoomFrameMonitor::active() ? 2 : 1];
++#endif
+--- a/src/React/Fabric/RCTScheduler.mm
++++ b/src/React/Fabric/RCTScheduler.mm
+@@ -25,0 +26,10 @@
++// Real Objective-C class references make this TU depend on the collector archive member.
++// No dynamic lookup, linker flags, extra clocks or changed driver preferences here.
++@interface KineSyncUICadenceCollector : NSObject
+++ (void)registerOwner:(NSUInteger)owner debug:(BOOL)debug ndebug:(BOOL)nd optimized:(BOOL)opt;
+++ (NSUInteger)token:(NSUInteger)owner;
+++ (void)begin:(NSUInteger)owner token:(NSUInteger)token;
+++ (void)end:(NSUInteger)owner token:(NSUInteger)token reason:(NSUInteger)reason;
+++ (void)tick:(NSUInteger)owner token:(NSUInteger)token link:(CADisplayLink *)link monitor:(NSUInteger)monitor;
++@end
++
+@@ -146,0 +157 @@
++@property (nonatomic, assign) NSUInteger cadenceToken;
+@@ -152,0 +164,3 @@
++#if defined(DEBUG) && DEBUG
++  [KineSyncUICadenceCollector tick:2 token:_cadenceToken link:sender monitor:0];
++#endif
+@@ -169,0 +184,3 @@
++#if defined(DEBUG) && DEBUG
++    [KineSyncUICadenceCollector end:2 token:_displayLinkTarget.cadenceToken reason:7];
++#endif
+@@ -177,0 +195,4 @@
++#if defined(DEBUG) && DEBUG
++    if (!_displayLinkTarget.cadenceToken) _displayLinkTarget.cadenceToken = [KineSyncUICadenceCollector token:2];
++    [KineSyncUICadenceCollector begin:2 token:_displayLinkTarget.cadenceToken];
++#endif
+@@ -186,0 +208,3 @@
++#if defined(DEBUG) && DEBUG
++    [KineSyncUICadenceCollector end:2 token:_displayLinkTarget.cadenceToken reason:1];
++#endif
+@@ -198,0 +223,20 @@
+++ (void)load
++{
++#if defined(DEBUG) && DEBUG
++  const BOOL debug = YES;
++#else
++  const BOOL debug = NO;
++#endif
++#if defined(NDEBUG)
++  const BOOL nd = YES;
++#else
++  const BOOL nd = NO;
++#endif
++#if defined(__OPTIMIZE__)
++  const BOOL opt = YES;
++#else
++  const BOOL opt = NO;
++#endif
++  [KineSyncUICadenceCollector registerOwner:2 debug:debug ndebug:nd optimized:opt];
++}
++
