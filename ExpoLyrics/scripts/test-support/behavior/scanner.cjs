@@ -47,7 +47,7 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
     '@/components/ui/motion-pressable': { MotionPressable: 'MotionPressable' },
     '@/components/spotify-login-modal': { SpotifyLoginModal: 'SpotifyLoginModal' },
     '@/components/lyrics/spotify-browser-fallback': {},
-    './renderer-preview': { RendererPreview: 'RendererPreview' },
+    './renderer-preview': { RendererPreview: 'RendererPreview', createPreviewViewport: () => ({}) },
     './gradient-word': { GradientWord: 'GradientWord' },
     './setup-motion': { SetupBackground: 'SetupBackground', LyricReveal: 'LyricReveal' },
   }, { setTimeout, clearTimeout, URL, process: { env: diagnostics ? {

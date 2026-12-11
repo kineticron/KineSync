@@ -31,6 +31,7 @@
     {"args":["scripts/check-app-js-work.cjs"]},
     {"args":["scripts/check-player-tour.cjs"]},
     {"args":["scripts/check-onboarding-previews.cjs"]},
+    {"args":["scripts/check-onboarding-style-previews.cjs"]},
     {"args":["scripts/check-tour-tracker.cjs"]},
     {"args":["scripts/artwork-packet-check.mjs"]},
     {"args":["scripts/check-artwork-search-performance.cjs"]},
