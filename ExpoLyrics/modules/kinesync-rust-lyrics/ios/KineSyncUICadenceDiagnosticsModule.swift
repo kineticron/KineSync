@@ -43,8 +43,8 @@ public final class KineSyncUICadenceDiagnosticsModule: Module {
           let candidate = NSClassFromString("KineSyncUICadenceCollector"),
           let collector = candidate as? KineSyncUICadenceSnapshot.Type,
           let method = class_getClassMethod(candidate, NSSelectorFromString("uiCadenceSnapshot")),
-          method_getNumberOfArguments(method) == 2,
-          let returnType = method_copyReturnType(method) else { return [2, 3] }
+          method_getNumberOfArguments(method) == 2 else { return [2, 3] }
+    let returnType = method_copyReturnType(method)
     defer { free(returnType) }
     guard returnType.pointee == 64 else { return [2, 3] } // Objective-C object return, '@'.
     let result = collector.uiCadenceSnapshot()
