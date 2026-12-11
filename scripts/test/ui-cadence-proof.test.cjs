@@ -41,10 +41,10 @@ function fixture(id=1){
  }).join('\n');
  const e={bytes,sha256:hash(bytes),outputs:{}};
  for(const [kind,stdout] of Object.entries({sections:sectionText,symbols:symbols.join('\n'),relocations:relocationText,disassembly:dis.join('\n')}))
-  e.outputs[kind]={inputSha256:e.sha256,toolSha256:'a'.repeat(64),toolPath:'/synthetic/AppleTool',version:'SYNTHETIC Apple fixture v1',status:0,stderr:'',stdout,stdoutSha256:hash(stdout)};
+  e.outputs[kind]={inputSha256:e.sha256,toolSha256:'a'.repeat(64),toolPath:'/synthetic/AppleTool',version:'SYNTHETIC Apple fixture v1',status:0,stderr:'',stdout,stdoutBytes:Buffer.from(stdout,'utf8'),stdoutSha256:hash(stdout)};
  return e;
 }
-function text(e,key,fn){e.outputs[key].stdout=fn(e.outputs[key].stdout);e.outputs[key].stdoutSha256=hash(e.outputs[key].stdout);return e;}
+function text(e,key,fn){e.outputs[key].stdout=fn(e.outputs[key].stdout);e.outputs[key].stdoutBytes=Buffer.from(e.outputs[key].stdout,'utf8');e.outputs[key].stdoutSha256=hash(e.outputs[key].stdoutBytes);return e;}
 function mutate(key,fn){return text(fixture(),key,fn);}
 const rejects=e=>{assert.throws(()=>validateOwner(e,1));};
 test('synthetic exact raw records prove separate registration and four owner bindings',()=>{
@@ -275,5 +275,61 @@ test('P1 all five high-bit selectors reject in both production validators',()=>{
   const e=highBitSelectorFixture(id,['registerOwner:debug:ndebug:optimized:','token:','begin:token:','end:token:reason:','tick:token:link:monitor:'],allBytes);
   assert.throws(()=>validateOwner(e,id));
   assert.throws(()=>validateBindings(e,id));
+ }
+});
+
+function rawToolMutation(kind,transform){
+ const e=fixture(),record=e.outputs[kind];
+ record.stdoutBytes=transform(Buffer.from(record.stdoutBytes));
+ record.stdout=record.stdoutBytes.toString('utf8'); // Deliberately untrusted claimed text.
+ record.stdoutSha256=hash(record.stdoutBytes);
+ e.sha256=hash(e.bytes);for(const output of Object.values(e.outputs))output.inputSha256=e.sha256;
+ return e;
+}
+test('raw tool evidence rejects malformed UTF8, NUL, high-bit and normalized/trimmed identities with hashes rebound',()=>{
+ for(const kind of ['sections','symbols','relocations','disassembly']){
+  for(const bytes of [
+   Buffer.from([0x80]),Buffer.from([0xc0,0xaf]),Buffer.from([0xe2,0x82]),
+   Buffer.from([0]),Buffer.from('\u00a0'),Buffer.from('\u212a'),
+   Buffer.from('\uFFFD'),Buffer.from([0xef,0xbb,0xbf]),
+  ]){
+   const e=rawToolMutation(kind,raw=>Buffer.concat([bytes,raw]));
+   assert.throws(()=>validateOwner(e,1),kind+' '+bytes.toString('hex'));
+   assert.throws(()=>validateBindings(e,1),kind+' '+bytes.toString('hex'));
+  }
+ }
+});
+test('raw versus supplied tool text is checked independently of correct hash fields',()=>{
+ const e=fixture();e.outputs.symbols.stdoutBytes=Buffer.from(e.outputs.symbols.stdout.replace('_classSlot','_wrongSlot'));
+ e.outputs.symbols.stdoutSha256=hash(e.outputs.symbols.stdoutBytes);
+ assert.throws(()=>validateOwner(e,1));
+});
+test('fatal UTF8 preserves valid path codepoints but never replacement, BOM removal or silent truncation',()=>{
+ for(const raw of [Buffer.from([0x80]),Buffer.from([0xc0,0xaf]),Buffer.from([0xf0,0x9f]),Buffer.from('x\0y'),Buffer.from('\uFFFD')])
+  assert.throws(()=>proof.strictUtf8(raw));
+ for(const text of ['/tmp/caf\u00e9','/tmp/cafe\u0301','/tmp/ full width \uff21'])
+  assert.equal(proof.strictUtf8(Buffer.from(text)),text);
+ assert.equal(proof.strictUtf8(Buffer.from([0xef,0xbb,0xbf,65])),'\uFEFFA');
+ assert.throws(()=>proof.asciiIdentity('\uFEFFA'));
+ assert.equal(proof.oneLine('/tmp/ name \n'),'/tmp/ name ');
+ for(const text of ['/tmp/a\n/tmp/b\n','/tmp/a\0b\n'])assert.throws(()=>proof.oneLine(text));
+});
+test('ABI class/protocol and defined symbol records reject NUL/high-bit/Unicode whitespace without normalization',()=>{
+ for(const bad of [
+  metadata.replace('@16@0:8','@16@0:8\0junk'),
+  metadata.replace('KineSyncUICadenceSnapshot','\u212aineSyncUICadenceSnapshot'),
+  metadata.replace(' types','\u00a0types'),
+  metadata.replace('uiCadenceSnapshot','uiCadenceSnapsho\u00f4'),
+  metadata.replace('Meta Class','Meta\u00a0Class'),
+ ])assert.throws(()=>validateMetadata(bad,finalSnapshot));
+ for(const bad of [finalSnapshot+'\0',finalSnapshot.replace(' t ','\u00a0t '),finalSnapshot.replace('Snapshot','Snapsho\u00f4')])
+  assert.throws(()=>validateMetadata(metadata,bad));
+});
+test('raw selector identity has exact case, finite length and bounded first NUL',()=>{
+ for(const replacement of ['Token:','token','token:X','to\0en:']){
+  const e=fixture(),offset=e.bytes.indexOf(Buffer.from('token:\0'));
+  e.bytes.fill(0,offset,offset+8);e.bytes.write(replacement,offset,'ascii');
+  e.sha256=hash(e.bytes);for(const output of Object.values(e.outputs))output.inputSha256=e.sha256;
+  assert.throws(()=>validateBindings(e,1));
  }
 });

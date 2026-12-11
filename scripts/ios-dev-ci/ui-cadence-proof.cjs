@@ -3,7 +3,20 @@ const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypt
 const {execFileSync,spawnSync}=require('node:child_process');
 const need=(ok,message)=>{if(!ok)throw Error(message);};
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
-const read=f=>fs.readFileSync(f,'utf8');
+// Preserve raw byte identity. UTF-8 decoding never substitutes or strips a BOM.
+function strictUtf8(bytes){
+ need(Buffer.isBuffer(bytes),'Raw UTF-8 bytes required');
+ const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+ need(!text.includes('\0')&&!text.includes('\uFFFD'),'NUL/replacement character in text evidence');
+ return text;
+}
+function asciiIdentity(text){
+ need(typeof text==='string'&&/^[\x09\x0a\x0d\x20-\x7e]*$/.test(text),'Unsupported non-ASCII/control identity text');
+ return text;
+}
+const trimAscii=text=>text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,'');
+function oneLine(text){need(typeof text==='string'&&!text.includes('\0')&&strictUtf8(Buffer.from(text,'utf8'))===text&&/^[^\r\n]+\r?\n?$/.test(text),'Ambiguous line output');return text.replace(/\r?\n$/,'');}
+const read=f=>strictUtf8(fs.readFileSync(f));
 const escape=s=>s.replace(/[.*+?^$()|[\]\\{}]/g,'\\$&');
 function validateIdentity(v){
  need(/^[a-f0-9]{40}$/.test(v.event)&&v.event===v.checkout&&v.event===v.diagnostics,'Source SHA mismatch');
@@ -11,12 +24,14 @@ function validateIdentity(v){
  need(/^[a-f0-9]{64}$/.test(v.built)&&v.built===v.packaged,'Packaged executable mismatch');
 }
 function validateCompilation(log){
+ asciiIdentity(log);
  for(const name of ['RCTLoomDisplayLink','RCTScheduler'])
   need(log.split('\n').some(l=>/^CompileC\s/.test(l)&&l.includes('/'+name+'.o ')&&l.includes('/'+name+'.mm ')&&/\barm64\b/.test(l)),'Missing compilation '+name);
  for(const name of ['KineSyncUICadenceDiagnosticsModule','ExpoModulesProvider'])
   need(log.split('\n').some(l=>/^SwiftCompile\s/.test(l)&&/\barm64\b/.test(l)&&l.includes('/'+name+'.swift')),'Missing compilation '+name);
 }
 function validateSwift(final,provider){
+ asciiIdentity(final);asciiIdentity(provider);
  const cls='KineSyncRustLyrics.KineSyncUICadenceDiagnosticsModule';
  const lines=final.split('\n').filter(l=>/\b[TDStds]\s/.test(l));
  need(lines.some(l=>l.endsWith('type metadata for '+cls)),'Missing linked Swift class');
@@ -24,6 +39,7 @@ function validateSwift(final,provider){
  need(provider.split('\n').some(l=>/\bU\s/.test(l)&&l.endsWith('type metadata accessor for '+cls)),'Missing compiled provider reference');
 }
 function parseLinkMap(text){
+ asciiIdentity(text);
  need(text.includes('# Object files:')&&text.includes('# Symbols:'),'Malformed LinkMap');
  const objects=[...text.split('# Object files:')[1].split('# Sections:')[0].matchAll(/^\[\s*(\d+)\]\s+(.+)$/gm)].map(m=>({id:Number(m[1]),member:m[2]}));
  const symbols=[...text.split('# Symbols:')[1].split('# Dead Stripped Symbols:')[0].matchAll(/^(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+\[\s*(\d+)\]\s+(.+)$/gm)].map(m=>({address:BigInt(m[1]),size:BigInt(m[2]),id:Number(m[3]),name:m[4]}));
@@ -64,13 +80,14 @@ function methodList(lines,key,implementation){
  return entries;
 }
 function validateMetadata(text,finalSymbols){
+ asciiIdentity(text);asciiIdentity(finalSymbols);
  const matches=[...text.matchAll(/^[0-9a-fA-F]{8,16}\s+0x[0-9a-fA-F]+\s+_OBJC_CLASS_\$_KineSyncUICadenceCollector\s*$/gm)];
  need(matches.length===1,'Missing/ambiguous collector class');
  const tail=text.slice(matches[0].index+matches[0][0].length);
  const stop=tail.search(/^(?:Contents of |[0-9a-fA-F]{8,16}\s+0x[0-9a-fA-F]+\s+_OBJC_CLASS_)/m);
  const block=tail.slice(0,stop<0?undefined:stop);
  const parts=block.split(/\bMeta Class\b/);need(parts.length===2,'Missing/ambiguous metaclass');
- const lines=parts[0].split('\n').map(l=>l.trim()).filter(Boolean);
+ const lines=parts[0].split('\n').map(l=>trimAscii(l)).filter(Boolean);
  const adoption=lines.flatMap((line,i)=>/^baseProtocols 0x0*[1-9a-fA-F][0-9a-fA-F]*$/.test(line)?[i]:[]);
  need(adoption.length===1,'Missing/ambiguous protocol adoption');
  const protocol=lines.slice(adoption[0]+1);
@@ -82,7 +99,7 @@ function validateMetadata(text,finalSymbols){
  need(names.length===1&&/^name 0x[0-9a-fA-F]+ KineSyncUICadenceSnapshot$/.test(names[0]),'Wrong adopted protocol');
  const required=methodList(protocol,'classMethods',false).filter(e=>e.name==='uiCadenceSnapshot');
  need(required.length===1&&required[0].types==='@16@0:8','Missing/ambiguous protocol class ABI');
- const implementation=methodList(parts[1].split('\n').map(l=>l.trim()).filter(Boolean),'baseMethods',true)
+ const implementation=methodList(parts[1].split('\n').map(l=>trimAscii(l)).filter(Boolean),'baseMethods',true)
   .filter(e=>e.name==='uiCadenceSnapshot');
  need(implementation.length===1&&implementation[0].types==='@16@0:8'&&implementation[0].imp==='+[KineSyncUICadenceCollector uiCadenceSnapshot]','Missing/ambiguous typed class implementation');
  const imp=implementation[0];
@@ -97,6 +114,7 @@ function validateMetadata(text,finalSymbols){
 function register(s){const m=/^([wx])([0-9]|[12][0-9]|30)$/.exec(s||'');return m?{id:Number(m[2]),width:m[1]==='w'?32:64}:null;}
 function immediate(s){return /^#?(?:0x[0-9a-f]+|[0-9]+)$/i.test(s||'')?BigInt(s.replace(/^#/,'')):undefined;}
 function validateToolHelp(help){
+ asciiIdentity(help);
  need(typeof help==='string'&&help.length>0,'Missing decoder help');
  for(const option of ['--macho','--reloc','--full-contents'])
   need(help.split(/\s+/).some(token=>token===option||token===option+','),'Unsupported Apple tool option '+option);
@@ -104,12 +122,14 @@ function validateToolHelp(help){
 function checkedOutput(record,input){
  need(record&&record.inputSha256===hash(input),'Tool/input hash mismatch');
  need(/^[a-f0-9]{64}$/.test(record.toolSha256||'')&&record.toolPath?.startsWith('/')&&typeof record.version==='string'&&record.version.length>0,'Missing tool identity');
- need(record.status===0&&record.stderr===''&&typeof record.stdout==='string'&&record.stdoutSha256===hash(record.stdout),'Failed/ambiguous tool output');
- return record.stdout;
+ need(record.status===0&&record.stderr===''&&Buffer.isBuffer(record.stdoutBytes)&&typeof record.stdout==='string'&&record.stdoutSha256===hash(record.stdoutBytes),'Failed/ambiguous tool output');
+ const decoded=strictUtf8(record.stdoutBytes);
+ need(decoded===record.stdout,'Raw/output text mismatch');
+ return asciiIdentity(decoded);
 }
 function sectionsFrom(text,bytes){
  const sections=[];const parts=text.split(/^\s*Section\s*$/m);
- need(parts[0].trim()===''||/^\/[^\n]+:\nLoad command [0-9]+\n/.test(parts[0]),'Unsupported section output header');
+ need(trimAscii(parts[0])===''||/^\/[^\n]+:\nLoad command [0-9]+\n/.test(parts[0]),'Unsupported section output header');
  const chunks=parts.slice(1).map(c=>c.split(/^Load command /m)[0]);
  need(chunks.length>0,'No decoded sections');
  for(const chunk of chunks){
@@ -142,7 +162,7 @@ function relocationsFrom(text,sections){
  const result=[];let section,expected=0,count=0;
  const finish=()=>{if(section)need(count===expected,'Relocation row count mismatch');};
  for(const raw of text.split('\n')){
-  const line=raw.trim();if(!line)continue;
+  const line=trimAscii(raw);if(!line)continue;
   const h=/^Relocation information \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) ([0-9]+) entries$/.exec(line);
   if(h){finish();section=one(sections.filter(s=>s.key===h[1]+','+h[2]),'relocation section');expected=Number(h[3]);count=0;continue;}
   if(/^address\s+pcrel\s+length\s+extern\s+type\s+scattered\s+symbolnum\/value$/.test(line))continue;
@@ -160,7 +180,7 @@ function relocationsFrom(text,sections){
 function methods(text,sections){
  const records=[];let current,section;
  for(const line of text.split('\n')){
-  if(!line.trim())continue;
+  if(!trimAscii(line))continue;
   const h=/^Contents of \((__[A-Za-z0-9_]+),(__[A-Za-z0-9_]+)\) section$/.exec(line);
   if(h){section=one(sections.filter(s=>s.key===h[1]+','+h[2]),'disassembly section');current=undefined;continue;}
   if(/^\/[^\n]+:$/.test(line)&&!current)continue;
@@ -174,7 +194,7 @@ function methods(text,sections){
   const address=BigInt('0x'+m[1]),previous=current.instructions.at(-1);
   need(address%4n===0n&&address>=section.address&&address+4n<=section.address+section.size&&(!previous||address===previous.address+4n),'Instruction outside section/noncontiguous');
   // Comments are never identity evidence.
-  const code=m[3].split(/;|\/\/|##/)[0].trim();
+  const code=trimAscii(m[3].split(/;|\/\/|##/)[0]);
   current.instructions.push({address,op:m[2],code,section});
  }
  need(records.length>0,'No disassembled methods');return records;
@@ -227,10 +247,10 @@ function loadedReference(object,first,second){
   const available=Number(str.section.address+str.section.size-str.address),max=Math.min(available,128);
   const data=object.data(str.section,str.address,max),end=data.indexOf(0);
   need(end>0&&end<128,'Unsupported/unterminated selector bytes');
-  const selectorBytes=data.subarray(0,end);
-  need(selectorBytes.every(byte=>byte<0x80),'Non-ASCII raw selector bytes');
-  const selector=selectorBytes.toString('utf8');
-  need(/^[A-Za-z:]+$/.test(selector),'Unsupported selector encoding');value={kind:'selector',value:selector};
+  const selectorBytes=data.subarray(0,end+1);
+  const supported=['registerOwner:debug:ndebug:optimized:','token:','begin:token:','end:token:reason:','tick:token:link:monitor:'];
+  const selector=one(supported.filter(name=>selectorBytes.equals(Buffer.from(name+'\0','ascii'))),'Exact raw selector bytes');
+  value={kind:'selector',value:selector};
  }
  return {destination:register(b[1]).id,value:{...value,object:object.sha256,section:slot.section.key,slot:slot.address.toString(16),load:second.address.toString(16)}};
 }
@@ -302,7 +322,7 @@ function validateBindings(evidence,id){
  for(const [selector,calls] of Object.entries(found))need(calls.length>0,'Missing supported binding '+selector);
  return found;
 }
-module.exports={validateMetadata,validateOwner,validateBindings,validateSwift,parseLinkMap,validateCompilation,validateIdentity,parseObject,checkedOutput,validateToolHelp};
+module.exports={validateMetadata,validateOwner,validateBindings,validateSwift,parseLinkMap,validateCompilation,validateIdentity,parseObject,checkedOutput,validateToolHelp,strictUtf8,asciiIdentity,oneLine};
 
 function walk(dir,predicate){
  const found=[];
@@ -322,35 +342,37 @@ function artifact(env=process.env){
  const out=path.join(evidence,'ui-cadence');
  fs.mkdirSync(out); // Existing proof directories are never replaced.
  const save=(name,data)=>fs.writeFileSync(path.join(out,name),data,{flag:'wx'});
- const run=(cmd,args,options={})=>execFileSync(cmd,args,{encoding:'utf8',maxBuffer:128*1024*1024,...options});
+ const run=(cmd,args,options={})=>strictUtf8(execFileSync(cmd,args,{encoding:null,maxBuffer:128*1024*1024,...options}));
  const toolRecords={},toolIdentities={};
  let xcodeVersion='',decoderVersion='';
  const tool=(name,args,file,input,inputBytes)=>{
-  const resolved=fs.realpathSync(run('xcrun',['--find',name]).trim());
+  const resolved=fs.realpathSync(oneLine(run('xcrun',['--find',name])));
   const toolSha256=hash(fs.readFileSync(resolved));
   const identity={toolPath:resolved,toolSha256,version:xcodeVersion+(name==='llvm-objdump'?decoderVersion:'')};
   if(toolIdentities[name])need(toolIdentities[name].toolSha256===toolSha256&&toolIdentities[name].toolPath===resolved,'Tool changed during inspection');
   toolIdentities[name]=identity;
   const command=[resolved,...args];save(file+'.command.json',JSON.stringify(command));
-  const processResult=spawnSync(resolved,args,{encoding:'utf8',maxBuffer:128*1024*1024,...(input===undefined?{}:{input}),stdio:['pipe','pipe','pipe']});
-  const result=processResult.stdout||'',stderr=processResult.stderr||'',status=processResult.error||processResult.signal?-1:processResult.status;
-  save(file,result);save(file+'.stderr.txt',stderr);
-  const record={...identity,argv:command,status,stderr,stdout:result,stdoutSha256:hash(result),
+  const processResult=spawnSync(resolved,args,{encoding:null,maxBuffer:128*1024*1024,...(input===undefined?{}:{input}),stdio:['pipe','pipe','pipe']});
+  const stdoutBytes=processResult.stdout||Buffer.alloc(0),stderrBytes=processResult.stderr||Buffer.alloc(0),status=processResult.error||processResult.signal?-1:processResult.status;
+  save(file,stdoutBytes);save(file+'.stderr.txt',stderrBytes);
+  const result=strictUtf8(stdoutBytes),stderr=strictUtf8(stderrBytes);
+  const record={...identity,argv:command,status,stderr,stdout:result,stdoutBytes,stdoutSha256:hash(stdoutBytes),stderrSha256:hash(stderrBytes),
    inputSha256:inputBytes===undefined?(input===undefined?null:hash(input)):hash(inputBytes)};
-  toolRecords[file]=record;save(file+'.record.json',JSON.stringify(record,null,2));
+  toolRecords[file]=record;save(file+'.record.json',JSON.stringify(record,(key,value)=>key==='stdoutBytes'?undefined:value,2));
   need(status===0&&stderr==='','Apple inspection failed '+name);
   need(hash(fs.readFileSync(resolved))===toolSha256,'Tool bytes changed');
   return result;
  };
  try{
   const setup=(name,args,file)=>{
-   const resolved=fs.realpathSync(run('xcrun',['--find',name]).trim()),toolSha256=hash(fs.readFileSync(resolved));
-   const r=spawnSync(resolved,args,{encoding:'utf8',maxBuffer:128*1024*1024});
-   const stdout=r.stdout||'',stderr=r.stderr||'',status=r.error||r.signal?-1:r.status;
+   const resolved=fs.realpathSync(oneLine(run('xcrun',['--find',name]))),toolSha256=hash(fs.readFileSync(resolved));
+   const r=spawnSync(resolved,args,{encoding:null,maxBuffer:128*1024*1024});
+   const stdoutBytes=r.stdout||Buffer.alloc(0),stderrBytes=r.stderr||Buffer.alloc(0),status=r.error||r.signal?-1:r.status;
+   save(file,stdoutBytes);save(file+'.stderr.txt',stderrBytes);
+   const stdout=strictUtf8(stdoutBytes),stderr=strictUtf8(stderrBytes);
    if(toolIdentities[name])need(toolIdentities[name].toolSha256===toolSha256&&toolIdentities[name].toolPath===resolved,'Setup tool identity mismatch');
    toolIdentities[name]={toolPath:resolved,toolSha256,version:'Raw version/help probes retained'};
-   save(file,stdout);save(file+'.stderr.txt',stderr);
-   save(file+'.record.json',JSON.stringify({argv:[resolved,...args],toolPath:resolved,toolSha256,status,stdoutSha256:hash(stdout),stderrSha256:hash(stderr),inputSha256:null},null,2));
+   save(file+'.record.json',JSON.stringify({argv:[resolved,...args],toolPath:resolved,toolSha256,status,stdoutSha256:hash(stdoutBytes),stderrSha256:hash(stderrBytes),inputSha256:null},null,2));
    need(status===0&&stderr==='','Apple setup command failed '+name);
    need(hash(fs.readFileSync(resolved))===toolSha256,'Setup tool changed');
    return stdout;
@@ -369,14 +391,14 @@ function artifact(env=process.env){
   need(typeof plist.CFBundleExecutable==='string'&&!/[\\/]/.test(plist.CFBundleExecutable),'Invalid executable');
   const builtBinary=path.join(app,plist.CFBundleExecutable),ipa=state.paths.ipa;
   save('built-executable',fs.readFileSync(builtBinary));const binary=path.join(out,'built-executable');
-  const arch=tool('lipo',['-archs',binary],'architecture.txt',undefined,fs.readFileSync(binary)).trim();
+  const arch=oneLine(tool('lipo',['-archs',binary],'architecture.txt',undefined,fs.readFileSync(binary)));
   const uuid=tool('dwarfdump',['--uuid',binary],'uuid.txt',undefined,fs.readFileSync(binary));
   need(/^UUID: [A-Fa-f0-9-]{36} \(arm64\) .+/m.test(uuid),'Missing executable UUID');
-  const entries=run('unzip',['-Z1',ipa]).trim().split('\n');
+  const entries=run('unzip',['-Z1',ipa]).replace(/\n$/,'').split('\n');
   const entry=one(entries.filter(n=>/^Payload\/[^/]+\.app\/[^/]+$/.test(n)&&n.endsWith('/'+plist.CFBundleExecutable)),'packaged executable');
   const packaged=execFileSync('unzip',['-p',ipa,entry],{maxBuffer:512*1024*1024});
   save('packaged-executable',packaged);
-  const identity={event:env.GITHUB_SHA,checkout:run('git',['rev-parse','HEAD'],{cwd:root}).trim(),
+  const identity={event:env.GITHUB_SHA,checkout:oneLine(run('git',['rev-parse','HEAD'],{cwd:root})),
    diagnostics:env.EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA,configuration:built.configuration,platform:built.platform,
    arch,built:hash(fs.readFileSync(binary)),packaged:hash(packaged)};
   save('identity.json',JSON.stringify(identity,null,2));validateIdentity(identity);
@@ -389,7 +411,7 @@ function artifact(env=process.env){
    const bytes=fs.readFileSync(object);
    if(member.member.endsWith('('+name+'.o)')){
     const archive=member.member.slice(0,-('('+name+'.o)').length);
-    const members=run('ar',['-t',archive]).trim().split('\n');
+    const members=run('ar',['-t',archive]).replace(/\n$/,'').split('\n');
     need(members.filter(m=>m===name+'.o').length===1,'Ambiguous archive member');
     need(hash(execFileSync('ar',['-p',archive,name+'.o'],{maxBuffer:128*1024*1024}))===hash(bytes),'Archive/object mismatch');
    }else need(fs.realpathSync(member.member)===fs.realpathSync(object),'Linked object path mismatch');
