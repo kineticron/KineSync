@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -194,6 +195,174 @@ class PolicyTests(unittest.TestCase):
     def test_child_attestation_tamper(self):
         with self.assertRaises(ValueError):
             pair.validate_child(self.root, b"tampered", self.policy)
+
+
+
+class ResourceHookTests(unittest.TestCase):
+    def run_hook(self, values):
+        source = (ROOT / "scripts/loom-benchmark/build.sh").read_text()
+        block = source.split("# Validate resource hooks", 1)[1].split("# End bounded resource hooks.", 1)[0]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("KINESYNC_GRADLE_")
+               and k not in ("KINESYNC_CARGO_BUILD_JOBS", "CARGO_BUILD_JOBS")}
+        env.update(values)
+        return subprocess.run(["bash", "-c", "set -eu\n# Validate resource hooks" + block +
+            '\nprintf "%s|%s|%s|%s|%s|%s" "$gradle_heap" "$gradle_meta" "$gradle_workers" "${CARGO_BUILD_JOBS-unset}" "$kotlin_strategy" "$wrapper_heap"'],
+            env=env, capture_output=True, text=True)
+
+    def test_defaults_and_profile(self):
+        self.assertEqual(self.run_hook({}).stdout, "5g|1g|2|unset|default|default")
+        self.assertEqual(self.run_hook({"CARGO_BUILD_JOBS": "7"}).stdout,
+                         "5g|1g|2|7|default|default")
+        profile = dict(KINESYNC_GRADLE_HEAP_MB="1536", KINESYNC_GRADLE_METASPACE_MB="384",
+                       KINESYNC_GRADLE_WORKERS="1", KINESYNC_CARGO_BUILD_JOBS="1")
+        self.assertEqual(self.run_hook(profile).stdout, "1536m|384m|1|1|in-process|1536m")
+
+    def test_bounds_and_bad_values(self):
+        for key, low, high in (("KINESYNC_GRADLE_HEAP_MB",512,5120),
+                               ("KINESYNC_GRADLE_METASPACE_MB",128,1024),
+                               ("KINESYNC_GRADLE_WORKERS",1,2),
+                               ("KINESYNC_CARGO_BUILD_JOBS",1,2)):
+            for value in (str(low), str(high)):
+                self.assertEqual(self.run_hook({key:value}).returncode, 0)
+            for value in ("", "0", "-1", "+1", "01", " 1", "1 ", "1.0", "１",
+                          "$(touch /tmp/forbidden)", "9"*100, str(low-1), str(high+1)):
+                self.assertNotEqual(self.run_hook({key:value}).returncode, 0, (key,value))
+
+    def test_resource_wiring(self):
+        source = (ROOT/"scripts/loom-benchmark/build.sh").read_text()
+        self.assertIn('--max-workers="$gradle_workers"', source)
+        self.assertIn('-Xmx$gradle_heap -XX:MaxMetaspaceSize=$gradle_meta', source)
+        self.assertIn('"${kotlin_args[@]}" -Pandroid.builder.sdkDownload=false', source)
+        self.assertIn('unset JAVA_OPTS GRADLE_OPTS JDK_JAVA_OPTIONS _JAVA_OPTIONS', source)
+        options = source.split('export JAVA_TOOL_OPTIONS=',1)[1].split('export NODE_OPTIONS=',1)[0]
+        for heap, expected in (("default", ""), ("1536m", " -Xmx1536m")):
+            result = subprocess.run(["bash","-c",
+                'set -eu; private="/fresh private"; wrapper_heap='+heap+
+                '; export JAVA_TOOL_OPTIONS='+options+'printf "%s" "$JAVA_TOOL_OPTIONS"'],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, '-Djava.io.tmpdir="/fresh private/tmp"'+expected)
+        for key in ("gradle_heap", "gradle_metaspace", "gradle_workers",
+                    "cargo_build_jobs", "kotlin_strategy", "wrapper_heap"):
+            self.assertIn(key+"=%s", source)
+
+    def test_invalid_production_invocation_no_output(self):
+        base = Path(tempfile.mkdtemp(prefix="resource-invalid-", dir=RETAIN_ROOT))
+        env = dict(os.environ, KINESYNC_GRADLE_HEAP_MB="1;exit 0")
+        result = subprocess.run(["bash", str(ROOT/"scripts/loom-benchmark/build.sh"),
+                                 "build", "baseline", str(base), str(base/"output")],
+                                env=env, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse((base/"output").exists())
+
+
+class PlatformMetadataTests(unittest.TestCase):
+    def fixture(self):
+        base = Path(tempfile.mkdtemp(prefix="sdk-metadata-", dir=RETAIN_ROOT))
+        specs = [("platforms/android-37.0", "platforms;android-37.0", None, ["android.jar"]),
+                 ("build-tools/37.0.0", "build-tools;37.0.0", "37.0.0", ["aapt2","zipalign"]),
+                 ("ndk/27.1.12297006", "ndk;27.1.12297006", "27.1.12297006",
+                  ["build/cmake/android.toolchain.cmake"]),
+                 ("cmake/3.30.5", "cmake;3.30.5", "3.30.5", ["bin/cmake","bin/ninja"])]
+        for relative, package, revision, files in specs:
+            directory = base/relative
+            directory.mkdir(parents=True)
+            props = ("AndroidVersion.ApiLevel=37.0\nAndroidVersion.CodeName=\n"
+                     "AndroidVersion.PreviewSdkInt=0\nAndroidVersion.ExtensionLevel=22\n"
+                     "AndroidVersion.IsBaseSdk=true\nAndroidVersion.BetaVersion=\n"
+                     if revision is None else "Pkg.Revision = "+revision+"\n")
+            if relative.startswith("build-tools/"):
+                props = "Pkg.UserSrc=false\nPkg.Revision=37.0.0\n"
+            elif relative.startswith("ndk/"):
+                props = ("Pkg.Desc = Android NDK\nPkg.Revision = 27.1.12297006\n"
+                         "Pkg.BaseRevision = 27.1.12297006\nPkg.ReleaseName = r27b\n")
+            elif relative.startswith("cmake/"):
+                props = "Pkg.Revision = 3.30.5\nPkg.Path = cmake;3.30.5\nPkg.Desc = CMake 3.30.5\n"
+            (directory/"source.properties").write_text(props)
+            fields = ("<api-level>37</api-level><extension-level>22</extension-level>"
+                      "<base-extension>true</base-extension>" if revision is None else "")
+            (directory/"package.xml").write_text(
+                '<r xmlns="urn:test"><localPackage path="'+package+'"><type-details>'+
+                fields+'</type-details></localPackage></r>')
+            for name in files:
+                path = directory/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+        return base
+
+    def validate(self, base):
+        source = (ROOT/"scripts/loom-benchmark/build.sh").read_text()
+        code = source.split("<<'SDK'",1)[1].split("\n",1)[1].split("\nSDK\n",1)[0]
+        return subprocess.run(["python3","-",str(base),"37","37.0.0","27.1.12297006","3.30.5"],
+                              input=code, text=True, capture_output=True)
+
+    def test_stable_and_malformed_properties(self):
+        base = self.fixture()
+        props = base/"platforms/android-37.0/source.properties"
+        original = props.read_text()
+        self.assertEqual(self.validate(base).returncode, 0)
+        props.write_text(original.replace("ApiLevel=37.0","ApiLevel=37").replace("CodeName=\n","CodeName=REL\n"))
+        self.assertEqual(self.validate(base).returncode, 0)
+        cases = []
+        for key, values in {
+            "AndroidVersion.ApiLevel": ["37.1","37.00","37e0","37.0.0"," 37","37 ","38", "37.0\x85", "37.0\v", "37.0\u2028", "37.0\u2029", "37.0\r", "37.0\f"],
+            "AndroidVersion.CodeName": ["Beta"," REL","REL "],
+            "AndroidVersion.PreviewSdkInt": ["1","-1","00"," 0","0 ","","junk"],
+            "AndroidVersion.ExtensionLevel": ["01","-1","22.0"," 22","22 "],
+            "AndroidVersion.IsBaseSdk": ["True"," true","false "],
+            "AndroidVersion.BetaVersion": ["1","beta"],
+        }.items():
+            for value in values:
+                lines = original.splitlines()
+                cases.append(("\n".join(key+"="+value if line.startswith(key+"=") else line
+                                         for line in lines)+"\n", (key,value)))
+        cases += [(original+"AndroidVersion.ApiLevel=37\n","duplicate"),
+                  (original+"AndroidVersion.IsPreview=true\n","preview")]
+        for content, label in cases:
+            props.write_text(content)
+            self.assertNotEqual(self.validate(base).returncode, 0, label)
+        props.write_text(original)
+
+    def test_nonplatform_revision_format_and_rejection(self):
+        base = self.fixture()
+        self.assertEqual(self.validate(base).returncode, 0)
+        for relative, revision in (("build-tools/37.0.0", "37.0.0"),
+                                   ("ndk/27.1.12297006", "27.1.12297006"),
+                                   ("cmake/3.30.5", "3.30.5")):
+            props = base/relative/"source.properties"
+            original = props.read_text()
+            props.write_text("Pkg.Revision = \t"+revision+"\t \n")
+            self.assertEqual(self.validate(base).returncode, 0)
+            for value in (revision+"suffix", revision+".0", "wrong",
+                          "\u00a0"+revision, revision+"\u00a0", "\v"+revision, revision+"\x85", revision+"\v",
+                          revision+"\u2028", revision+"\u2029", revision+"\r", revision+"\f") :
+                props.write_text("Pkg.Revision="+value+"\n")
+                self.assertNotEqual(self.validate(base).returncode, 0, value)
+            props.write_text(original+"Pkg.Revision="+revision+"\n")
+            self.assertNotEqual(self.validate(base).returncode, 0)
+            props.write_text(original)
+
+    def test_xml_and_other_packages(self):
+        base = self.fixture()
+        xml = base/"platforms/android-37.0/package.xml"
+        original = xml.read_text()
+        for old, new in (("<api-level>37</api-level>","<api-level>37.1</api-level>"),
+                         ("<api-level>37</api-level>","<api-level> 37</api-level>"),
+                         ("<api-level>37</api-level>","<api-level>37 </api-level>"),
+                         ("<extension-level>22</extension-level>","<extension-level>23</extension-level>"),
+                         ("</type-details>","<codename>Beta</codename></type-details>"),
+                         ("</type-details>","<preview-sdk-int>1</preview-sdk-int></type-details>"),
+                         ("</type-details>","<api-level>37</api-level></type-details>"),
+                         ("platforms;android-37.0","platforms;android-38")):
+            xml.write_text(original.replace(old,new))
+            self.assertNotEqual(self.validate(base).returncode, 0, new)
+        xml.write_text(original)
+        other = base/"build-tools/37.0.0/source.properties"
+        other.write_text("Pkg.Revision=36.0.0\n")
+        self.assertNotEqual(self.validate(base).returncode, 0)
+        other.write_text("Pkg.Revision=37.0.0\n")
+        (base/"cmake/3.30.5/bin/ninja").write_bytes(b"")
+        self.assertNotEqual(self.validate(base).returncode, 0)
 
 
 if __name__ == "__main__":

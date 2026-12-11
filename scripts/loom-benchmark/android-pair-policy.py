@@ -183,6 +183,41 @@ def validate_child(harness, child_bytes, policy):
     return child
 
 
+def validate_h5_delta(harness, actual):
+    reviewed_h4 = "e62ff1c5fb1b21e39ce3b9c67b4867f9ca9a6f5a"
+    if parents(harness, actual) != [reviewed_h4]:
+        raise ValueError("H5 must be the sole direct child of exact reviewed H4")
+    expected = {
+        "scripts/loom-benchmark/build.sh": (
+            "100755", "0bd9cee64af56544d146bfa7bbdd89c4a82e7020",
+            "caec8417d08f104ba2e40a13b466fbb7b28dc7c3"),
+        "scripts/test/android-pair-policy.test.py": (
+            "100644", "f57ca3e7838cc0c26b56f3e1d88e6596af67489e",
+            "e163819aec5175c97f908dcf13335e226f1fec42"),
+        "scripts/loom-benchmark/android-pair-policy.py": (
+            "100644", "1a23467942a1980359672594f37bf7db99469989", None),
+    }
+    raw = git(harness, "diff-tree", "--no-commit-id", "--raw", "--no-abbrev",
+              "--no-renames", "-r", reviewed_h4, actual).decode("ascii").splitlines()
+    seen = set()
+    for line in raw:
+        fields, path = line.split("\t")
+        old_mode, new_mode, old_blob, new_blob, status = fields.split()
+        if path not in expected or path in seen:
+            raise ValueError("unexpected H5 delta path")
+        mode, old, new = expected[path]
+        if (old_mode != ":" + mode or new_mode != mode or status != "M"
+                or old_blob != old or (new is not None and new_blob != new)):
+            raise ValueError("H5 exact reviewed blob or mode mismatch")
+        pin(new_blob)
+        if new_blob == old_blob:
+            raise ValueError("H5 delta must change reviewed path")
+        seen.add(path)
+    if seen != set(expected):
+        raise ValueError("H5 must change exactly three reviewed paths")
+    return reviewed_h4
+
+
 def provenance(harness, expected_harness, policy_bytes, patch, child_bytes):
     policy = strict_json(policy_bytes)
     validate_policy(policy)
@@ -190,10 +225,11 @@ def provenance(harness, expected_harness, policy_bytes, patch, child_bytes):
     actual = git(harness, "rev-parse", "HEAD").decode().strip()
     if actual != expected_harness:
         raise ValueError("harness HEAD differs from external invocation H")
+    reviewed_h4 = validate_h5_delta(harness, actual)
     reviewed_h3 = "609ed578bab61aab20bdcdb7891dc9b47d7f6d62"
     helper_path = "scripts/loom-benchmark/android-pair-policy.py"
     reveal_path = "ExpoLyrics/scripts/check-rust-reveal-touch.cjs"
-    if parents(harness, actual) != [reviewed_h3]:
+    if parents(harness, reviewed_h4) != [reviewed_h3]:
         raise ValueError("harness must be the sole direct child of reviewed H3")
     if parents(harness, reviewed_h3) != ["3f8557cb90f83f07717eaf802143165164f4f211"]:
         raise ValueError("reviewed H3 ordered parents changed")
@@ -203,10 +239,10 @@ def provenance(harness, expected_harness, policy_bytes, patch, child_bytes):
         raise ValueError("reviewed H3 helper entry changed")
     expected_reveal = ("100644 blob f887ec9e1ba47e310d6d55a180d4b6171ec76a9b\t"
                        + reveal_path + "\n").encode("ascii")
-    if git(harness, "ls-tree", actual, "--", reveal_path) != expected_reveal:
+    if git(harness, "ls-tree", reviewed_h4, "--", reveal_path) != expected_reveal:
         raise ValueError("reviewed ABI12 reveal fixture entry changed")
     raw_delta = git(harness, "diff-tree", "--no-commit-id", "--raw", "--no-abbrev",
-                    "--no-renames", "-r", reviewed_h3, actual).decode("ascii").splitlines()
+                    "--no-renames", "-r", reviewed_h3, reviewed_h4).decode("ascii").splitlines()
     entries = {}
     for line in raw_delta:
         fields, path = line.split("\t")

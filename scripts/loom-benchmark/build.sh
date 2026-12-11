@@ -5,6 +5,42 @@ if [[ $# != 4 || ! "$1" =~ ^(deps|build)$ || ! "$2" =~ ^(baseline|loom)$ ]]; the
   echo 'Usage: build.sh <deps|build> <baseline|loom> <checkout> <artifact-dir>' >&2
   exit 2
 fi
+# Validate resource hooks before any filesystem or build side effect.
+resource_override=0
+resource_number() {
+  local name=$1 fallback=$2 minimum=$3 maximum=$4 value
+  value=${!name-$fallback}
+  if [[ ${!name+x} ]]; then resource_override=1; fi
+  if [[ ! "$value" =~ ^[1-9][0-9]*$ || ${#value} -gt 4 ]]; then
+    echo "Invalid bounded resource control: $name" >&2; exit 2
+  fi
+  if (( value < minimum || value > maximum )); then
+    echo "Out-of-range resource control: $name" >&2; exit 2
+  fi
+  printf -v "$5" '%s' "$value"
+}
+resource_number KINESYNC_GRADLE_HEAP_MB 5120 512 5120 gradle_heap_mb
+resource_number KINESYNC_GRADLE_METASPACE_MB 1024 128 1024 gradle_meta_mb
+resource_number KINESYNC_GRADLE_WORKERS 2 1 2 gradle_workers
+gradle_heap=5g
+gradle_meta=1g
+wrapper_heap=default
+if [[ ${KINESYNC_GRADLE_HEAP_MB+x} ]]; then
+  gradle_heap="${gradle_heap_mb}m"
+  wrapper_heap="$gradle_heap"
+fi
+if [[ ${KINESYNC_GRADLE_METASPACE_MB+x} ]]; then gradle_meta="${gradle_meta_mb}m"; fi
+if [[ ${KINESYNC_CARGO_BUILD_JOBS+x} ]]; then
+  resource_number KINESYNC_CARGO_BUILD_JOBS 1 1 2 cargo_jobs
+  export CARGO_BUILD_JOBS="$cargo_jobs"
+fi
+kotlin_args=()
+kotlin_strategy=default
+if [[ "$resource_override" == 1 ]]; then
+  kotlin_args=(-Pkotlin.compiler.execution.strategy=in-process)
+  kotlin_strategy=in-process
+fi
+# End bounded resource hooks.
 task=$1
 variant=$2
 harness_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -46,6 +82,7 @@ export PATH="$CARGO_HOME/bin:$PATH"
 # use this job-owned temp path. Do not inherit higher-precedence JVM options.
 unset JAVA_OPTS GRADLE_OPTS JDK_JAVA_OPTIONS _JAVA_OPTIONS
 export JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=\"$private/tmp\""
+if [[ "$wrapper_heap" != default ]]; then export JAVA_TOOL_OPTIONS="$JAVA_TOOL_OPTIONS -Xmx$wrapper_heap"; fi
 export NODE_OPTIONS="--require=$node_guard"
 test ! -e "$repo/ExpoLyrics/node_modules"
 test ! -e "$repo/ExpoLyrics/android"
@@ -71,6 +108,8 @@ fi
     "$variant" "$(git rev-parse HEAD)" "$harness" \
     "$KINESYNC_RENDERER" "$(node --version)" "$(npm --version)"
   printf 'peer_policy=%s\ntemplate=expo-template-bare-minimum@%s\nabi=x86_64\n' "${peer_flags[*]}" "$template"
+  printf 'gradle_heap=%s\ngradle_metaspace=%s\ngradle_workers=%s\ncargo_build_jobs=%s\nkotlin_strategy=%s\nwrapper_heap=%s\n' \
+    "$gradle_heap" "$gradle_meta" "$gradle_workers" "${CARGO_BUILD_JOBS-unset}" "$kotlin_strategy" "$wrapper_heap"
   sha256sum package-lock.json
 } > "$output/build-info.txt"
 python3 - "$output/android-pair-policy.json" <<'PINS' >> "$output/build-info.txt"
@@ -119,6 +158,7 @@ test -n "$sdk" && test -n "$tools" && test -n "$ndk" && test -n "$cmake"
 python3 - "$sdk_root" "$sdk" "$tools" "$ndk" "$cmake" <<'SDK' 2>&1 | tee "$output/android-sdk.log"
 from pathlib import Path
 import sys
+import re
 import xml.etree.ElementTree as ET
 
 root = Path(sys.argv[1])
@@ -131,24 +171,78 @@ packages = [
     (root / "ndk" / ndk, "ndk;" + ndk, ndk, ["build/cmake/android.toolchain.cmake"]),
     (root / "cmake" / cmake, "cmake;" + cmake, cmake, ["bin/cmake", "bin/ninja"]),
 ]
+def stable_platform(props, metadata, package):
+    def canonical(value):
+        return bool(re.fullmatch(r"(0|[1-9][0-9]*)", value))
+    if not re.fullmatch(r"[1-9][0-9]*", api):
+        raise ValueError("invalid expected API")
+    allowed_api = (api, api + ".0")
+    if package not in ("platforms;android-" + value for value in allowed_api):
+        raise ValueError("noncanonical platform package")
+    if props.get("AndroidVersion.ApiLevel") not in allowed_api:
+        raise ValueError("installed platform API mismatch")
+    for key in ("AndroidVersion.CodeName", "Platform.CodeName"):
+        if props.get(key, "") not in ("", "REL"):
+            raise ValueError("preview platform codename")
+    for key, allowed in (("AndroidVersion.PreviewSdkInt", ("0",)),
+                         ("AndroidVersion.IsPreview", ("false",)),
+                         ("AndroidVersion.BetaVersion", ("", "0"))):
+        if key in props and props[key] not in allowed:
+            raise ValueError("preview or malformed platform flag")
+    extension = props.get("AndroidVersion.ExtensionLevel")
+    if extension is not None and not canonical(extension):
+        raise ValueError("invalid platform extension")
+    base = props.get("AndroidVersion.IsBaseSdk")
+    if base is not None and base not in ("true", "false"):
+        raise ValueError("invalid base SDK flag")
+    fields = {}
+    relevant = {"api-level", "codename", "preview-sdk-int", "is-preview",
+                "extension-level", "base-extension", "is-base-sdk", "beta-version"}
+    for item in metadata.iter():
+        name = item.tag.rsplit("}", 1)[-1]
+        if name in relevant:
+            if name in fields:
+                raise ValueError("duplicate platform XML field")
+            fields[name] = item.text or ""
+    if "api-level" in fields and fields["api-level"] not in allowed_api:
+        raise ValueError("XML API mismatch")
+    if fields.get("codename", "") not in ("", "REL"):
+        raise ValueError("XML preview codename")
+    for key, allowed in (("preview-sdk-int", ("0",)), ("is-preview", ("false",)),
+                         ("beta-version", ("", "0"))):
+        if key in fields and fields[key] not in allowed:
+            raise ValueError("XML preview or malformed flag")
+    if "extension-level" in fields:
+        if not canonical(fields["extension-level"]) or (
+                extension is not None and fields["extension-level"] != extension):
+            raise ValueError("XML extension mismatch")
+    for key in ("base-extension", "is-base-sdk"):
+        if key in fields and (fields[key] not in ("true", "false") or (
+                base is not None and fields[key] != base)):
+            raise ValueError("XML base SDK mismatch")
+
 errors = []
 for directory, package, revision, files in packages:
     try:
-        props = dict(
-            line.split("=", 1) for line in (directory / "source.properties").read_text().splitlines()
-            if "=" in line and not line.lstrip().startswith("#")
-        )
-        props = {key.strip(): value.strip() for key, value in props.items()}
+        props = {}
+        for line in (directory / "source.properties").read_bytes().decode("utf-8").split("\n"):
+            if "=" not in line or line.lstrip().startswith("#"):
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if key in props:
+                raise ValueError("duplicate installed property")
+            # Preserve raw values, including whitespace, for strict validation.
+            props[key] = value
         metadata = ET.parse(directory / "package.xml")
         paths = [item.attrib.get("path") for item in metadata.iter()
                  if item.tag.rsplit("}", 1)[-1] == "localPackage"]
         if paths != [package]:
             raise ValueError("installed package identity mismatch")
-        if revision is not None and props.get("Pkg.Revision") != revision:
+        if revision is not None and props.get("Pkg.Revision", "").strip(" \t") != revision:
             raise ValueError("installed revision mismatch")
-        if revision is None and (props.get("AndroidVersion.ApiLevel") != api
-                                 or props.get("AndroidVersion.CodeName", "REL") != "REL"):
-            raise ValueError("installed platform API mismatch or preview")
+        if revision is None:
+            stable_platform(props, metadata, package)
         for name in files:
             path = directory / name
             if not path.is_file() or path.stat().st_size == 0:
@@ -311,9 +405,9 @@ cp android/kinesync-benchmark-sdk.gradle "$output/"
 (
   cd android
   ./gradlew --init-script "$harness_dir/scripts/loom-benchmark/foojay.gradle" \
-    --init-script kinesync-benchmark-sdk.gradle --no-daemon --stacktrace --max-workers=2 \
-    "-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Djava.io.tmpdir=\"$private/tmp\"" \
-    -Pandroid.builder.sdkDownload=false \
+    --init-script kinesync-benchmark-sdk.gradle --no-daemon --stacktrace --max-workers="$gradle_workers" \
+    "-Dorg.gradle.jvmargs=-Xmx$gradle_heap -XX:MaxMetaspaceSize=$gradle_meta -Djava.io.tmpdir=\"$private/tmp\"" \
+    "${kotlin_args[@]}" -Pandroid.builder.sdkDownload=false \
     -PreactNativeArchitectures=x86_64 :app:verifyBenchmarkCompileSdk :app:assembleDebug
 ) 2>&1 | tee "$output/gradle.log"
 apk=android/app/build/outputs/apk/debug/app-debug.apk
