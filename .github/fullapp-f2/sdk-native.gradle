@@ -43,7 +43,7 @@ gradle.beforeProject { project ->
       components.finalizeDsl { android ->
         if (nativePool != null) {
           if (nativePool != '1') throw new GradleException('Invalid native job pool')
-          if (android.externalNativeBuild.cmake.path != null) {
+          if (plugin == 'com.android.application' || android.externalNativeBuild.cmake.path != null) {
             def layers = [android.defaultConfig] + android.buildTypes.toList() + android.productFlavors.toList()
             def scheduling = ['CMAKE_JOB_POOLS', 'CMAKE_JOB_POOL_COMPILE', 'CMAKE_JOB_POOL_LINK']
             layers.each { layer ->
