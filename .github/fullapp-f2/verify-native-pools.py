@@ -44,11 +44,11 @@ def read(path):
             pools[name] = current = {}
         elif line.startswith("rule "):
             name = line[5:]
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) or name in rules:
+            if not re.fullmatch(r"[A-Za-z_0-9.-]+", name) or name in rules:
                 fail("Duplicate or unsupported Ninja rule: " + name)
             rules[name] = current = {}
         elif line.startswith("build "):
-            match = re.search(r"(?<!\$): ([A-Za-z_][A-Za-z_0-9]*)(?: |$)", line)
+            match = re.search(r"(?<!\$): ([A-Za-z_0-9.-]+)(?: |$)", line)
             if not match:
                 fail("Unsupported Ninja edge: " + line)
             current = {}
