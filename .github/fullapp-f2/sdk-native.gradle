@@ -1,0 +1,79 @@
+def nativePool = System.getenv('KINESYNC_NATIVE_JOB_POOL_SIZE')
+def api = Integer.parseInt(System.getenv('KINESYNC_ANDROID_COMPILE_API'))
+def platform = System.getenv('KINESYNC_ANDROID_COMPILE_TARGET')
+def expectedJar = new File(System.getenv('KINESYNC_ANDROID_COMPILE_JAR')).canonicalFile
+
+gradle.beforeProject { project ->
+  ['com.android.application', 'com.android.library'].each { plugin ->
+    project.pluginManager.withPlugin(plugin) {
+      def components = project.extensions.getByName('androidComponents')
+      if (nativePool != null) {
+        def loader = project.plugins.getPlugin(plugin).class.classLoader
+        def taskType = loader.loadClass('com.android.build.gradle.tasks.ExternalNativeBuildTask')
+        def abiType = loader.loadClass('com.android.build.gradle.internal.cxx.model.CxxAbiModel')
+        def modelKt = loader.loadClass('com.android.build.gradle.internal.cxx.model.CxxAbiModelKt')
+        project.tasks.withType(taskType).configureEach { nativeTask ->
+          nativeTask.doFirst {
+            def builder = taskType.getMethod('getBuilder$gradle_core').invoke(nativeTask)
+            if (builder.class.name == 'com.android.build.gradle.internal.cxx.build.CxxRepublishBuilder') {
+              logger.lifecycle("Native pool not applicable (republish only): ${nativeTask.path}")
+            } else {
+              if (builder.class.name != 'com.android.build.gradle.internal.cxx.build.CxxRegularBuilder') {
+                throw new GradleException("Unsupported native builder: ${nativeTask.path} ${builder.class.name}")
+              }
+              def abiModel = builder.class.getMethod('getAbi').invoke(builder)
+              if (abiModel.cmake == null) throw new GradleException("Unsupported non-CMake native task ${nativeTask.path}")
+              // AGP resolves staging overrides and build.ninja.txt redirection.
+              def graph = modelKt.getMethod('getNinjaBuildFile', abiType).invoke(null, abiModel).canonicalFile
+              logger.lifecycle("Native pool graph ${nativeTask.path} variant=${abiModel.variant.variantName} abi=${abiModel.info} graph=${graph}")
+              def proof = project.providers.exec {
+                commandLine 'python3', System.getenv('KINESYNC_NATIVE_POOL_VERIFIER'),
+                            graph.absolutePath, nativeTask.path, abiModel.variant.variantName,
+                            abiModel.info.toString()
+              }
+              logger.lifecycle(proof.standardOutput.asText.get())
+              logger.lifecycle(proof.standardError.asText.get())
+              proof.result.get().assertNormalExitValue()
+            }
+          }
+        }
+      }
+      components.finalizeDsl { android ->
+        if (nativePool != null) {
+          if (nativePool != '1') throw new GradleException('Invalid native job pool')
+          if (android.externalNativeBuild.cmake.path != null) {
+            def layers = [android.defaultConfig] + android.buildTypes.toList() + android.productFlavors.toList()
+            def scheduling = ['CMAKE_JOB_POOLS', 'CMAKE_JOB_POOL_COMPILE', 'CMAKE_JOB_POOL_LINK']
+            layers.each { layer ->
+              if (layer.externalNativeBuild.cmake.arguments.any { arg ->
+                scheduling.any { key -> arg.toString().contains(key) }
+              }) throw new GradleException("Conflicting native pool arguments in ${project.path} layer ${layer.name}")
+            }
+            android.defaultConfig.externalNativeBuild.cmake.arguments.addAll([
+              '-DCMAKE_JOB_POOLS=kinesync_native=1',
+              '-DCMAKE_JOB_POOL_COMPILE=kinesync_native',
+              '-DCMAKE_JOB_POOL_LINK=kinesync_native'])
+            logger.lifecycle("Native shared pool configured ${project.path}: width=1 compile+link")
+          }
+        }
+        if (android.compileSdk == api && (android.compileSdkMinor ?: 0) == 0) {
+          android.compileSdkVersion(platform)
+          if (plugin == 'com.android.application' || project.name == 'ReactAndroid') {
+            def check = project.tasks.register('verifyBenchmarkCompileSdk') {
+              doLast {
+                def files = project.files(components.sdkComponents.bootClasspath).files*.canonicalFile
+                if (!files.contains(expectedJar)) {
+                  throw new GradleException("Expected ${expectedJar} on ${project.path} boot classpath, found ${files}")
+                }
+                logger.lifecycle("Benchmark compile SDK ${project.path}: ${expectedJar}")
+              }
+            }
+            project.tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn(check) }
+          }
+        } else if (plugin == 'com.android.application') {
+          throw new GradleException("Unexpected app compile SDK: ${android.compileSdk}")
+        }
+      }
+    }
+  }
+}

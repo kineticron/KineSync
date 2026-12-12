@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""One hosted full-app build. No local build, retry, cleanup, or benchmark."""
+import base64,datetime,hashlib,json,os,re,shutil,stat,subprocess,sys,traceback,zipfile
+from pathlib import Path
+PIN='f2f244c8e20dd858b6dd197fdf7e81f23a354c91'
+TREES={'ExpoLyrics':'6f06df8df55d754ba8b7070f0a24ecf93322faef','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'9937380370f6b82e2430f7de30a0072e1aa41434'}
+SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
+SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
+os.umask(0o077)
+SOURCE=Path(os.environ['GITHUB_WORKSPACE'])/'source'
+CONTROL=Path(__file__).resolve().parent
+ROOT=Path(os.environ['RUNNER_TEMP'])/('fullapp-f2-'+os.environ['GITHUB_RUN_ID'])
+E=None
+JDK_ROOT=None
+JDK_INITIAL=None
+def need(v,s):
+ if not v:raise RuntimeError(s)
+def sha(p):
+ with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def save(name,obj):
+ with (E/name).open('x') as f:json.dump(obj,f,indent=2);f.flush();os.fsync(f.fileno())
+def unsigned_env(env):
+ return {k:v for k,v in env.items() if k not in SIGNING_KEYS}
+def output(args,cwd=None):
+ return subprocess.check_output(args,cwd=cwd,env=unsigned_env(os.environ),text=True).strip()
+def scrubbed_stream(source,sink,secrets):
+ tokens=sorted({v.encode() for v in secrets if v},key=len,reverse=True)
+ keep=max(map(len,tokens),default=1)-1
+ pending=b''
+ while True:
+  chunk=source.read(65536)
+  pending+=chunk
+  while pending:
+   limit=len(pending) if not chunk else max(0,len(pending)-keep)
+   if not limit:break
+   matches=[(pending.find(t),t) for t in tokens if pending.find(t)>=0]
+   first=min(matches,key=lambda x:(x[0],-len(x[1]))) if matches else None
+   if first is not None and first[0]<limit:
+    pos,token=first;sink.write(pending[:pos]+b'[REDACTED]');pending=pending[pos+len(token):]
+   else:sink.write(pending[:limit]);pending=pending[limit:];break
+  if not chunk:break
+
+def tree_manifest(root):
+ rows=[]
+ for p in sorted(root.rglob('*')):
+  s=p.lstat()
+  if stat.S_ISLNK(s.st_mode):rows.append((str(p.relative_to(root)),s.st_mode,os.readlink(p)))
+  elif stat.S_ISREG(s.st_mode):rows.append((str(p.relative_to(root)),s.st_mode,s.st_size,sha(p)))
+  elif not stat.S_ISDIR(s.st_mode):raise RuntimeError('Special file in manifest')
+ return rows
+def cgroup():
+ rel=next(x.split(':',2)[2] for x in Path('/proc/self/cgroup').read_text().splitlines() if x.startswith('0::'))
+ p=Path('/sys/fs/cgroup')/rel.lstrip('/')
+ if not (p/'memory.max').exists():p=Path('/sys/fs/cgroup')
+ data={n:(p/n).read_text().strip() for n in ('memory.max','memory.current','memory.peak','memory.events') if (p/n).exists()}
+ data['path']=str(p)
+ return data
+def run(name,args,cwd=None,env=None,signing_keys=()):
+ need(re.fullmatch('[a-z0-9-]+',name),'Unsafe phase')
+ need(set(signing_keys)<=set(SIGNING_KEYS),'Unknown signing key')
+ values=[os.environ[k] for k in SIGNING_KEYS if os.environ.get(k)]
+ child_env=unsigned_env(ENV if env is None else env)
+ child_env.update({k:os.environ[k] for k in signing_keys})
+ def redact(value):
+  for secret in sorted(values,key=len,reverse=True):value=value.replace(secret,'[REDACTED]')
+  return value
+ record={'argv':[redact(a) for a in args],'cwd':str(cwd or SOURCE),'started':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+ save(name+'-requested.json',record)
+ with (E/(name+'.log')).open('xb') as f:
+  child=subprocess.Popen(args,cwd=cwd or SOURCE,env=child_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=False)
+  receipt_error=None
+  try:
+   save(name+'-started.json',{'pid':child.pid,'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'pid_stat':(Path('/proc')/str(child.pid)/'stat').read_text()})
+  except BaseException as exc:receipt_error=exc
+  finally:
+   try:scrubbed_stream(child.stdout,f,values)
+   finally:
+    child.stdout.close();rc=child.wait()
+  f.flush();os.fsync(f.fileno())
+ save(name+'-wait.json',{'pid':child.pid,'returncode':rc,'log_sha256':sha(E/(name+'.log')),'cgroup':cgroup(),'free_bytes':shutil.disk_usage(ROOT).free})
+ if receipt_error is not None:raise receipt_error
+ need(rc==0,'Phase failed, no retry: '+name)
+def clean_source():
+ need(output(['git','rev-parse','HEAD'],SOURCE)==PIN,'Wrong source revision')
+ need(output(['git','diff','--name-only','HEAD'],SOURCE)=='','Tracked source changed')
+ for path,expected in TREES.items():need(output(['git','rev-parse','HEAD:'+path],SOURCE)==expected,'Wrong source tree')
+def verify_identities():
+ expected=os.environ.get('GITHUB_SHA','')
+ need(re.fullmatch('[0-9a-f]{40}',expected),'Invalid CI commit identity')
+ need(expected!=PIN,'CI and app commits must remain distinct')
+ need(os.environ.get('GITHUB_REF')=='refs/heads/'+SELECTED_BRANCH,'Unexpected workflow branch')
+ need(os.environ.get('GITHUB_REF_NAME')==SELECTED_BRANCH,'Unexpected branch name')
+ need(os.environ.get('GITHUB_EVENT_NAME')=='workflow_dispatch','Manual dispatch required')
+ need(os.environ.get('GITHUB_REPOSITORY')=='kineticron/KineSync','Wrong repository')
+ checkout=CONTROL.parents[1]
+ actual=output(['git','rev-parse','HEAD'],checkout)
+ need(actual==expected,'Controller checkout does not match dispatched CI commit')
+ need(output(['git','rev-parse','HEAD^'],checkout)==PIN,'CI commit is not a direct child of exact app f2')
+ need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
+ ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
+ need(ci_trees==TREES,'CI commit app trees differ from app f2')
+ clean_source()
+ app=output(['git','rev-parse','HEAD'],SOURCE)
+ app_trees={p:output(['git','rev-parse','HEAD:'+p],SOURCE) for p in TREES}
+ return {'ci_commit':actual,'github_sha':expected,'ci_parent':PIN,'app_commit':app,'ci_app_trees':ci_trees,'app_trees':app_trees,'selected_branch':SELECTED_BRANCH,'github_ref':os.environ['GITHUB_REF'],'run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT'],'repository':os.environ['GITHUB_REPOSITORY'],'event':os.environ['GITHUB_EVENT_NAME'],'controller_files_sha256':{p.name:sha(p) for p in CONTROL.iterdir() if p.is_file()}}
+def main():
+ global E,ENV,JDK_ROOT,JDK_INITIAL
+ need(os.environ.get('GITHUB_ACTIONS')=='true','Hosted only')
+ need(os.environ.get('RUNNER_ENVIRONMENT')=='github-hosted','Not github-hosted')
+ need(not ROOT.exists() and not ROOT.is_symlink(),'Refusing prior root')
+ ROOT.mkdir();E=ROOT/'evidence';E.mkdir()
+ with (ROOT/'single-attempt.lock').open('x') as f:f.write(PIN+'\n')
+ need(shutil.disk_usage(ROOT).free >= 24*1024**3,'Hosted disk budget requires 24GiB free, no cleanup')
+ identities=verify_identities();save('identities.json',identities)
+ need(not (SOURCE/'ExpoLyrics/node_modules').exists() and not (SOURCE/'ExpoLyrics/android').exists(),'Fresh dependency/native paths required')
+ need(not (SOURCE/'ExpoLyrics/.loom').exists(),'Fresh materialization required')
+ save('source.json',{'head':PIN,'trees':TREES,'tracked_source_manifest':output(['git','ls-tree','-rl',PIN],SOURCE),'fullapp':True,'benchmark':False})
+ cg=cgroup()
+ limit=int(cg['memory.max']) if cg.get('memory.max')!='max' else int(re.search(r'MemTotal:\s+(\d+)',Path('/proc/meminfo').read_text())[1])*1024
+ current=int(cg.get('memory.current','0'))
+ # Incremental envelope, includes native/linker/OS uncertainty, not an observed peak.
+ required=(4096+768+128+128+512+128+3072+1024)*1024**2
+ need(limit-current>=required,'Insufficient conservative hosted memory headroom')
+ save('admission.json',{'cgroup':cg,'required_incremental_bytes':required,'free_disk_bytes':shutil.disk_usage(ROOT).free,'disk_budget_bytes':24*1024**3,'disk_parts_gib':{'source':1,'js_and_npm':4,'gradle':6,'rust_toolchain_registry_targets':5,'sdk_ndk_cmake':4,'native_dex_packaging_tmp_and_evidence':4}})
+ jdk=Path(os.environ['JAVA_HOME']).resolve(strict=True)
+ need((jdk/'bin/javac').is_file() and (jdk/'jmods/jdk.compiler.jmod').is_file(),'Full JDK required')
+ before=tree_manifest(jdk);JDK_ROOT=jdk;JDK_INITIAL=before;save('jdk-before.json',before)
+ need('javac 17.' in output([str(jdk/'bin/javac'),'-version']),'JDK17 required')
+ paths={n:ROOT/n for n in ('home','tmp','npm-cache','cargo','rustup','gradle','android-user','sdk','cargo-target')}
+ for p in paths.values():p.mkdir()
+ ENV=unsigned_env(os.environ)
+ for k in list(ENV):
+  if k.startswith('EXPO_PUBLIC_') or k in ('JAVA_OPTS','GRADLE_OPTS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS','JAVA_TOOL_OPTIONS','NODE_OPTIONS','KINESYNC_ISOLATED_LYRICS_LAB','KINESYNC_RENDERER'):ENV.pop(k,None)
+ ENV.pop('KINESYNC_ISOLATED_LYRICS_LAB',None)
+ ENV.update(HOME=str(paths['home']),TMPDIR=str(paths['tmp']),TMP=str(paths['tmp']),TEMP=str(paths['tmp']),
+  npm_config_cache=str(paths['npm-cache']),CARGO_HOME=str(paths['cargo']),RUSTUP_HOME=str(paths['rustup']),
+  GRADLE_USER_HOME=str(paths['gradle']),ANDROID_USER_HOME=str(paths['android-user']),ANDROID_HOME=str(paths['sdk']),ANDROID_SDK_ROOT=str(paths['sdk']),
+  CARGO_TARGET_DIR=str(paths['cargo-target']),JAVA_HOME=str(jdk),CI='1',KINESYNC_RENDERER='loom',KINESYNC_ANDROID_RETAIN_OUTPUTS='1',
+  CARGO_BUILD_JOBS='1',CMAKE_BUILD_PARALLEL_LEVEL='1',KINESYNC_NATIVE_JOB_POOL_SIZE='1',KINESYNC_NATIVE_POOL_VERIFIER=str(CONTROL/'verify-native-pools.py'),
+  KINESYNC_ANDROID_COMPILE_API='37',KINESYNC_ANDROID_COMPILE_TARGET='android-37.0',KINESYNC_ANDROID_COMPILE_JAR=str(paths['sdk']/'platforms/android-37.0/android.jar'),
+  JAVA_TOOL_OPTIONS='-Djava.io.tmpdir='+str(paths['tmp']),JAVA_OPTS='-Xmx128m -XX:MaxMetaspaceSize=128m',
+  ORG_GRADLE_PROJECT_org_gradle_java_installations_auto_download='false',
+  PATH=str(jdk/'bin')+':'+str(paths['cargo']/'bin')+':'+os.environ['PATH'])
+ # sdkmanager is an already installed hosted tool, package payloads use official repository checksums.
+ sdkmanager=Path(os.environ['F2_SDKMANAGER']).resolve(strict=True)
+ licenses=Path(os.environ['F2_ORIGINAL_SDK'])/'licenses'
+ need(licenses.is_dir() and not licenses.is_symlink(),'Hosted SDK licenses unavailable, do not auto-accept')
+ need(all(p.is_file() and not p.is_symlink() for p in licenses.iterdir()),'Unexpected license entry')
+ shutil.copytree(licenses,paths['sdk']/'licenses')
+ run('sdk-provision',[str(sdkmanager),'--sdk_root='+str(paths['sdk']),'--install','platforms;android-37.0','build-tools;37.0.0','ndk;27.1.12297006','cmake;3.22.1','cmake;3.30.5'])
+ ENV['ANDROID_NDK_HOME']=str(paths['sdk']/'ndk/27.1.12297006')
+ save('sdk-manifest.json',tree_manifest(paths['sdk']))
+ run('rust-toolchain',['rustup','toolchain','install','1.97.0','--profile','minimal'])
+ run('cargo-ndk',['cargo','+1.97.0','install','cargo-ndk','--version','4.1.2','--locked'])
+ app=SOURCE/'ExpoLyrics'
+ lock=json.loads((app/'package-lock.json').read_text())
+ expected='sha512-Ie7PFLuTEf4LehynZ8cvx5ypusNPzw2qLLAbNlb69bul5h24JNgG1b/oiuXjEbfCphN7GS+ykkwAZ0tb0F9oMQ=='
+ need(lock['packages']['node_modules/react-native-loom']['integrity']==expected,'Wrong Loom lock integrity')
+ vendor=SOURCE/'vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz'
+ need(sha(vendor)=='b4e6dd100958100e6e7ab1abd46a7e3971ecf17d11fdce308cce704a2a5ab661','Vendor hash')
+ run('npm-ci',['npm','ci','--ignore-scripts','--legacy-peer-deps=false','--strict-peer-deps','--no-audit','--no-fund'],app)
+ run('rust',['bash','scripts/build-rust-lyrics-android.sh','x86_64'])
+ run('prebuild',['node','node_modules/expo/bin/cli','prebuild','--platform','android','--no-install','--template','expo-template-bare-minimum@58.0.35','--skip-dependency-update','expo,react,react-native,expo-status-bar'],app)
+ run('loom-validate',['node','node_modules/react-native-loom/bin/loom.js','validate'],app)
+ run('loom-materialize',['node','node_modules/react-native-loom/bin/loom.js','materialize'],app)
+ need((app/'node_modules/.loom/react-native/ReactAndroid').is_dir(),'Missing actual Loom materialization')
+ save('materialization.json',{'vendor_sha256':sha(vendor),'lock_sha256':sha(app/'package-lock.json'),'loom_manifest':tree_manifest(app/'node_modules/.loom/react-native')})
+ clean_source()
+ # Keytool requires the alias argument. Receipts and child logs redact every signing value.
+ key=ROOT/'signing.keystore'
+ with key.open('xb') as f:f.write(base64.b64decode(os.environ['ANDROID_KEYSTORE_BASE64'],validate=True))
+ gradle_env=dict(ENV,F2_KEYSTORE=str(key))
+ run('signing-cert',[str(jdk/'bin/keytool'),'-exportcert','-keystore',str(key),'-storepass:env','ANDROID_KEYSTORE_PASSWORD','-alias',os.environ['ANDROID_KEY_ALIAS'],'-file',str(E/'signing-public.der')],signing_keys=('ANDROID_KEYSTORE_PASSWORD',))
+ initargs=['--init-script',str(CONTROL/'resources.gradle'),'--init-script',str(CONTROL/'sdk-native.gradle')]
+ cmd=['./gradlew',*initargs,'--no-daemon','--stacktrace','--max-workers=1','-Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=768m -Djava.io.tmpdir='+str(paths['tmp']),
+  '-Porg.gradle.java.installations.paths='+str(jdk),'-Porg.gradle.java.installations.auto-detect=false','-Porg.gradle.java.installations.auto-download=false',
+  '-Pkotlin.compiler.execution.strategy=in-process','-Pkotlin.daemon.useFallbackStrategy=false','-Pandroid.builder.sdkDownload=false','-PreactNativeArchitectures=x86_64',':app:assembleDebug']
+ need(shutil.disk_usage(ROOT).free>=8*1024**3,'Insufficient remaining disk before sole Gradle build')
+ run('gradle',cmd,app/'android',env=gradle_env,signing_keys=('ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD'))
+ apk=app/'android/app/build/outputs/apk/debug/app-debug.apk'
+ with zipfile.ZipFile(apk) as z:
+  names=z.namelist()
+  need(z.testzip() is None,'APK ZIP corrupt')
+  need('lib/x86_64/libkinesync_rust_lyrics.so' in names,'Missing Rust JNI')
+  need('lib/x86_64/libreactnative.so' in names,'Missing React Native native library')
+  need(not any(n.startswith('lib/') and not n.startswith('lib/x86_64/') for n in names),'Unexpected ABI')
+ signer=str(paths['sdk']/'build-tools/37.0.0/apksigner')
+ run('apk-signature',[signer,'verify','--verbose','--print-certs',str(apk)])
+ need(sha(E/'signing-public.der') in (E/'apk-signature.log').read_text().lower(),'APK signer mismatch')
+ need('F2_RESOURCE' in (E/'gradle.log').read_text(),'Missing effective-resource attestation')
+ clean_source()
+ shutil.copyfile(apk,E/'KineSync-f2-Loom-x86_64-development.apk')
+ need(verify_identities()==identities,'Checkout or run identities changed')
+ save('result.json',{'identities':identities,'status':'PASS_BUILD_AND_SIGNATURE_ONLY_RUNTIME_NOT_RUN','app_sha':PIN,'app_trees':TREES,'apk_sha256':sha(apk),'signer_sha256':sha(E/'signing-public.der'),'cgroup':cgroup(),'no_retry':True})
+if __name__=='__main__':
+ error=None
+ try:main()
+ except BaseException as exc:error=exc
+ finally:
+  if JDK_ROOT is not None:
+   try:
+    after=tree_manifest(JDK_ROOT);save('jdk-after.json',after);need(after==JDK_INITIAL,'JDK changed')
+   except BaseException as exc:
+    if error is None:error=exc
+  if E is not None:
+   save('terminal.json',{'status':'SUCCESS' if error is None else 'FAILED_NO_RETRY','error':None if error is None else type(error).__name__+': '+str(error),'controller_sha256':sha(Path(__file__)),'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'cgroup':cgroup()})
+ if error is not None:raise error

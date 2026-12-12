@@ -1,0 +1,96 @@
+// External resource-only caps; no universal process-interception claim.
+import org.gradle.api.tasks.JavaExec
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.compile.JavaCompile
+def metaCap = { List args ->
+  (args ?: []).findAll { !it.toString().startsWith('-XX:MaxMetaspaceSize=') } +
+    ['-XX:MaxMetaspaceSize=128m']
+}
+gradle.beforeProject { project ->
+  project.tasks.withType(JavaCompile).configureEach { task ->
+    task.options.forkOptions.memoryMaximumSize = '512m'
+    task.options.forkOptions.jvmArgs = metaCap(task.options.forkOptions.jvmArgs)
+  }
+  project.tasks.withType(JavaExec).configureEach { task ->
+    task.maxHeapSize = '512m'
+    task.jvmArgs = metaCap(task.jvmArgs)
+  }
+  project.tasks.withType(Test).configureEach { task ->
+    task.maxHeapSize = '512m'
+    task.maxParallelForks = 1
+    task.jvmArgs = metaCap(task.jvmArgs)
+  }
+}
+
+gradle.taskGraph.whenReady { graph ->
+  graph.allTasks.each { task ->
+    if (task.hasProperty('compilerExecutionStrategy')) {
+      def compileType = Class.forName('org.jetbrains.kotlin.gradle.tasks.AbstractKotlinCompile', true, task.class.classLoader)
+      if (!compileType.isInstance(task)) throw new GradleException('Unsupported compiler strategy task type: ' + task.class.name)
+      def strategy = task.compilerExecutionStrategy
+      def enumType = Class.forName('org.jetbrains.kotlin.gradle.tasks.KotlinCompilerExecutionStrategy', true, task.class.classLoader)
+      if (!enumType.isEnum()) throw new GradleException('Kotlin strategy type is not enum')
+      def inProcess = Enum.valueOf(enumType, 'IN_PROCESS')
+      strategy.set(inProcess)
+      strategy.finalizeValue()
+      strategy.disallowChanges()
+      if (strategy.get() != inProcess) throw new GradleException('Kotlin strategy assertion failed')
+      logger.lifecycle('KINESYNC_KOTLIN_LOCK build=' + task.project.rootDir + ' task=' + task.path + ' class=' + task.class.name + ' strategy=' + strategy.get().name())
+      if (task.hasProperty('useDaemonFallbackStrategy')) {
+        task.useDaemonFallbackStrategy.set(false)
+        task.useDaemonFallbackStrategy.finalizeValue()
+        task.useDaemonFallbackStrategy.disallowChanges()
+        if (task.useDaemonFallbackStrategy.get() != false) throw new GradleException('Kotlin fallback assertion failed')
+      }
+    }
+  }
+}
+
+gradle.taskGraph.beforeTask { task ->
+  def values = [build: task.project.rootDir.toString(), task: task.path, type: task.class.name]
+  if (task instanceof JavaCompile) {
+    values.kind = 'JavaCompile'
+    values.fork = task.options.fork
+    values.heap = task.options.forkOptions.memoryMaximumSize
+    values.jvmArgs = task.options.forkOptions.jvmArgs
+    if (values.heap != '512m' || !values.jvmArgs.contains('-XX:MaxMetaspaceSize=128m'))
+      throw new GradleException("Resource cap changed before " + task.path + ": " + values)
+  }
+  if (task instanceof JavaExec || task instanceof Test) {
+    values.kind = task instanceof Test ? 'Test' : 'JavaExec'
+    values.heap = task.maxHeapSize
+    values.jvmArgs = task.jvmArgs
+    if (values.heap != '512m' || !values.jvmArgs.contains('-XX:MaxMetaspaceSize=128m'))
+      throw new GradleException("Resource cap changed before " + task.path + ": " + values)
+    if (task instanceof Test && task.maxParallelForks != 1)
+      throw new GradleException("Unexpected test concurrency " + task.path)
+  }
+  if (task.hasProperty('compilerExecutionStrategy')) {
+    values.kotlin = task.compilerExecutionStrategy.get().name()
+    if (values.kotlin != 'IN_PROCESS')
+      throw new GradleException("Unexpected Kotlin strategy " + task.path + ": " + values)
+  }
+  if (values.size() > 3) logger.lifecycle("KINESYNC_RESOURCE_TASK " + groovy.json.JsonOutput.toJson(values))
+}
+// Existing fork booleans/compile options unchanged. Actual worker requests monitored,
+// not globally intercepted. No task skipped.
+
+def jdk = new File(System.getenv('JAVA_HOME')).canonicalFile
+if (new File(System.getProperty('java.home')).canonicalFile != jdk) throw new GradleException('Unexpected daemon JDK')
+if (Runtime.runtime.maxMemory() > 4096L*1024*1024 || Runtime.runtime.maxMemory() < 3800L*1024*1024) throw new GradleException('Unexpected actual daemon heap')
+def args = java.lang.management.ManagementFactory.runtimeMXBean.inputArguments
+if (!args.contains('-XX:MaxMetaspaceSize=768m')) throw new GradleException('Unexpected daemon metaspace')
+if (System.getProperty('java.io.tmpdir') != System.getenv('TMPDIR')) throw new GradleException('Unexpected Java temporary directory')
+println("F2_RESOURCE daemon_jdk=" + jdk + " maxMemory=" + Runtime.runtime.maxMemory() + " args=" + args)
+gradle.beforeProject { p ->
+  p.pluginManager.withPlugin('com.android.application') {
+    p.extensions.getByName('androidComponents').finalizeDsl { a ->
+      def s=a.signingConfigs.maybeCreate('f2PrivateDevelopment')
+      s.storeFile=new File(System.getenv('F2_KEYSTORE'))
+      s.storePassword=System.getenv('ANDROID_KEYSTORE_PASSWORD')
+      s.keyAlias=System.getenv('ANDROID_KEY_ALIAS')
+      s.keyPassword=System.getenv('ANDROID_KEY_PASSWORD')
+      a.buildTypes.getByName('debug').signingConfig=s
+    }
+  }
+}
