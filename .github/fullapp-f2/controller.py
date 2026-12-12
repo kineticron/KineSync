@@ -5,7 +5,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 PIN='f2f244c8e20dd858b6dd197fdf7e81f23a354c91'
-CI_PARENT='d1856a70271a9225cf2071d125c3533993678498'
+CI_PARENT='c5df71f79c35610b76aa09d278af99d280f91463'
 TREES={'ExpoLyrics':'6f06df8df55d754ba8b7070f0a24ecf93322faef','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'9937380370f6b82e2430f7de30a0072e1aa41434'}
 SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
 SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
@@ -108,7 +108,18 @@ def check_payload(root,archive):
  allowed={n.rstrip('/') for n in names}
  need(actual<=allowed|{'package.xml','.installer/.installData'},'Unexpected installed payload entries')
  return tree_manifest(root)
-def verify_official(catalog,package,root,stage,pinned=None):
+def source_properties(root):
+ path=root/'source.properties'
+ need(path.is_file() and not path.is_symlink(),'Missing real source.properties')
+ props={}
+ for line in path.read_text().splitlines():
+  if not line.strip() or line.lstrip().startswith(('#','!')):continue
+  need('=' in line,'Malformed source.properties')
+  key,value=(part.strip() for part in line.split('=',1))
+  need(key and key not in props,'Ambiguous source.properties key')
+  props[key]=value
+ return props
+def verify_official(catalog,package,root,stage,pinned=None,require_package_xml=True):
  remote,archive=official_entry(catalog,package)
  version=revision(remote.find('revision'))
  name=archive.findtext('complete/url');checksum=archive.findtext("complete/checksum[@type='sha1']")
@@ -117,30 +128,36 @@ def verify_official(catalog,package,root,stage,pinned=None):
  path=official_download(name,stage)
  need(path.stat().st_size==int(archive.findtext('complete/size')),'Official archive size mismatch')
  with path.open('rb') as stream:need(hashlib.file_digest(stream,'sha1').hexdigest()==checksum,'Official archive SHA1 mismatch')
- local=ET.parse(root/'package.xml').findall('.//{*}localPackage')
- need(len(local)==1 and local[0].get('path')==package,'Installed package metadata mismatch')
- rev=local[0].find('{*}revision')
- need(rev.find('{*}preview') is None,'Preview installed package')
- need(tuple(int(rev.findtext('{*}'+k,'0')) for k in ('major','minor','micro'))==
-      tuple(int(remote.findtext('revision/'+k,'0')) for k in ('major','minor','micro')),'Installed revision mismatch')
- props=dict(line.split('=',1) for line in (root/'source.properties').read_text().splitlines() if '=' in line)
- need(props.get('Pkg.Revision','').strip()==version,'source.properties revision mismatch')
+ metadata=root/'package.xml'
+ need(not metadata.is_symlink(),'Redirected installed package metadata')
+ if require_package_xml or metadata.exists():
+  local=ET.parse(metadata).findall('.//{*}localPackage')
+  need(len(local)==1 and local[0].get('path')==package,'Installed package metadata mismatch')
+  rev=local[0].find('{*}revision')
+  need(rev.find('{*}preview') is None,'Preview installed package')
+  need(tuple(int(rev.findtext('{*}'+k,'0')) for k in ('major','minor','micro'))==
+       tuple(int(remote.findtext('revision/'+k,'0')) for k in ('major','minor','micro')),'Installed revision mismatch')
+ props=source_properties(root)
+ need(props.get('Pkg.Revision','')==version,'source.properties revision mismatch')
  manifest=check_payload(root,path)
  return {'package':package,'version':version,'archive':name,'size':path.stat().st_size,'sha1':checksum,'sha256':sha(path),'manifest':manifest}
 def verify_hosted_manager(manager,stage,catalog):
  root=manager.parent.parent
- props=dict(line.split('=',1) for line in (root/'source.properties').read_text().splitlines() if '=' in line)
- version=props.get('Pkg.Revision','').strip()
+ props=source_properties(root)
+ # Archive-extracted hosted tools legitimately lack sdkmanager-generated package.xml.
+ # Record observed metadata before selection, retaining failures without inventing XML.
+ save('hosted-sdkmanager-layout.json',{'root':str(root),'launcher':str(manager),
+      'source_properties':(root/'source.properties').read_text(),
+      'package_xml_present':(root/'package.xml').exists(),
+      'package_xml':(root/'package.xml').read_text() if (root/'package.xml').is_file() and not (root/'package.xml').is_symlink() else None})
+ version=props.get('Pkg.Revision','')
  need(re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?',version or ''),'Unknown hosted manager revision')
- # Derive the actually installed official package, never upgrade or guess it.
- local=ET.parse(root/'package.xml').findall('.//{*}localPackage')
- need(len(local)==1,'Ambiguous hosted package metadata')
- package=local[0].get('path')
- need(package in ('cmdline-tools;'+version,'cmdline-tools;latest'),'Unexpected hosted package path')
+ package=props.get('Pkg.Path','')
+ need(package=='cmdline-tools;'+version,'Hosted source.properties path/revision mismatch')
  remote,_=official_entry(catalog,package)
  need(revision(remote.find('revision'))==version,'Hosted source.properties differs from official manifest')
- receipt=verify_official(catalog,package,root,stage)
- need(manager==root/'bin/sdkmanager' and os.access(manager,os.X_OK),'Unexpected hosted launcher')
+ receipt=verify_official(catalog,package,root,stage,require_package_xml=False)
+ need(manager==root/'bin/sdkmanager' and not manager.is_symlink() and os.access(manager,os.X_OK),'Unexpected hosted launcher')
  save('hosted-sdkmanager-provenance.json',receipt)
  return tree_manifest(root)
 def verify_private_hermes_sdk(catalog,sdk,stage):
@@ -202,7 +219,7 @@ def verify_identities():
  checkout=CONTROL.parents[1]
  actual=output(['git','rev-parse','HEAD'],checkout)
  need(actual==expected,'Controller checkout does not match dispatched CI commit')
- need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller d1856a7')
+ need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller c5df71f')
  need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
  ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
  need(ci_trees==TREES,'CI commit app trees differ from app f2')
