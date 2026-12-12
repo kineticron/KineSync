@@ -3,7 +3,7 @@
 import base64,datetime,hashlib,json,os,re,shutil,stat,subprocess,sys,traceback,zipfile
 from pathlib import Path
 PIN='f2f244c8e20dd858b6dd197fdf7e81f23a354c91'
-CI_PARENT='cb5e9a808ce13c9f7354652f5cbecfe436a04892'
+CI_PARENT='a8232a55b84e599caf6f6e94755e217a9d6162dc'
 TREES={'ExpoLyrics':'6f06df8df55d754ba8b7070f0a24ecf93322faef','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'9937380370f6b82e2430f7de30a0072e1aa41434'}
 SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
 SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
@@ -96,7 +96,7 @@ def verify_identities():
  checkout=CONTROL.parents[1]
  actual=output(['git','rev-parse','HEAD'],checkout)
  need(actual==expected,'Controller checkout does not match dispatched CI commit')
- need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller cb5e9a8')
+ need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller a8232a5')
  need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
  ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
  need(ci_trees==TREES,'CI commit app trees differ from app f2')
@@ -148,7 +148,7 @@ def main():
  need(licenses.is_dir() and not licenses.is_symlink(),'Hosted SDK licenses unavailable, do not auto-accept')
  need(all(p.is_file() and not p.is_symlink() for p in licenses.iterdir()),'Unexpected license entry')
  shutil.copytree(licenses,paths['sdk']/'licenses')
- run('sdk-provision',[str(sdkmanager),'--sdk_root='+str(paths['sdk']),'--install','platforms;android-37.0','build-tools;37.0.0','ndk;27.1.12297006','cmake;3.22.1','cmake;3.30.5'])
+ run('sdk-provision',[str(sdkmanager),'--sdk_root='+str(paths['sdk']),'--install','platforms;android-37.0','build-tools;36.0.0','build-tools;37.0.0','ndk;27.1.12297006','cmake;3.22.1','cmake;3.30.5'])
  ENV['ANDROID_NDK_HOME']=str(paths['sdk']/'ndk/27.1.12297006')
  save('sdk-manifest.json',tree_manifest(paths['sdk']))
  run('rust-toolchain',['rustup','toolchain','install','1.97.0','--profile','minimal'])
