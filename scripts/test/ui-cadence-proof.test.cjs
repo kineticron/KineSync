@@ -3,6 +3,67 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const proof=require(process.env.UI_CADENCE_PROOF_TEST_MODULE||'../ios-dev-ci/ui-cadence-proof.cjs');
 const {validateOwner,validateBindings,validateMetadata,parseObject,checkedOutput,validateIdentity,validateCompilation,validateSwift,parseLinkMap}=proof;
 const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+const {spawnSync}=require('node:child_process');
+function toolFixture(result,maxBuffer=1024,args=[],toolPath=__filename){
+ const saved=new Map(),input=Buffer.from('bound input'),file='synthetic.txt';
+ const identity={toolPath,toolSha256:hash(fs.readFileSync(toolPath)),version:process.version};
+ const record=()=>proof.recordToolResult({result,identity,args,file,maxBuffer,inputSha256:hash(input),
+  save:(name,data)=>saved.set(name,data)});
+ const metadata=()=>JSON.parse(saved.get(file+'.record.json'));
+ return {saved,input,file,identity,record,metadata};
+}
+test('tool capture raises only final executable nm and demangle limits',()=>{
+ for(const [name,file,limit] of [['nm','final.nm.txt',512],['swift-demangle','final.demangled.txt',512],
+  ['nm','capture-RCTScheduler.nm.txt',128],['swift-demangle','ExpoModulesProvider.demangled.txt',128],
+  ['otool','final.objc-metadata.txt',128],['nm','final.demangled.txt',128],['xcodebuild','xcode-version.txt',128]])
+  assert.equal(proof.toolLimit(name,file),limit*1024*1024);
+});
+test('controlled child overflow retains actual error, signal, status and partial streams before rejection',()=>{
+ const args=['-e','process.stdout.write(Buffer.alloc(1048576,65))'],maxBuffer=1024;
+ const result=spawnSync(process.execPath,args,{encoding:null,maxBuffer});
+ const {saved,file,record,metadata}=toolFixture(result,maxBuffer,args,process.execPath);
+ assert.throws(record,/inspection failed/);
+ const receipt=metadata();
+ assert.equal(receipt.errorCode,'ENOBUFS');assert.equal(receipt.errorMessage,result.error.message);
+ assert.equal(receipt.signal,result.signal);assert.equal(receipt.status,result.status);
+ assert.equal(receipt.maxBuffer,maxBuffer);assert.equal(receipt.stdoutLength,result.stdout.length);
+ assert(receipt.stdoutLength>0&&receipt.stdoutLength<1048576);
+ assert.equal(receipt.stdoutSha256,hash(saved.get(file)));assert.equal(receipt.stderrSha256,hash(saved.get(file+'.stderr.txt')));
+ assert.deepEqual(saved.get(file),result.stdout);assert.deepEqual(saved.get(file+'.stderr.txt'),result.stderr);
+});
+test('complete child output stays byte bound without Buffer.toJSON or duplicated stdout text',()=>{
+ const args=['-e','process.stdout.write(Buffer.alloc(65536,65))'],maxBuffer=131072;
+ const result=spawnSync(process.execPath,args,{encoding:null,maxBuffer});
+ for(const stream of [result.stdout,result.stderr])stream.toJSON=()=>{throw Error('Buffer serialization');};
+ const {record,metadata,saved,file,input}=toolFixture(result,maxBuffer,args,process.execPath);
+ const output=record(),receipt=metadata();
+ assert.equal(receipt.status,0);assert.equal(receipt.signal,null);assert.equal(receipt.errorCode,null);
+ assert.equal(receipt.stdoutLength,65536);assert.equal(receipt.stderrLength,0);
+ assert.equal(receipt.stdoutSha256,hash(Buffer.alloc(65536,65)));assert.equal(receipt.inputSha256,hash(input));
+ assert(!('stdout' in receipt||'stdoutBytes' in receipt||'stderr' in receipt));
+ assert(saved.get(file+'.record.json').length<2048);
+ assert.equal(checkedOutput(output,input),'A'.repeat(65536));
+ assert.throws(()=>checkedOutput(output,Buffer.from('different input')),/hash mismatch/);
+ output.stdoutBytes[0]=66;
+ assert.throws(()=>checkedOutput(output,input),/ambiguous tool output/);
+});
+test('failed, incomplete or undecodable tool output leaves raw evidence and metadata, never proof',()=>{
+ const success={status:0,signal:null,stdout:Buffer.from('ok'),stderr:Buffer.alloc(0)};
+ for(const change of [{status:9},{status:null},{status:undefined},{signal:'SIGTERM'},{signal:undefined},
+  {error:Object.assign(Error('spawn failed'),{code:'EIO'})},{stderr:Buffer.from('warning')},{stderr:Buffer.from([255])},
+  {stdout:Buffer.from([255])},{stdout:Buffer.from([0])},{stdout:Buffer.alloc(1025)},{stdout:null},{stderr:null}]){
+  const result={...success,...change};
+  const {record,metadata,saved,file}=toolFixture(result);
+  assert.throws(record);
+  const receipt=metadata();
+  assert.equal(receipt.status,result.status??null);assert.equal(receipt.signal,result.signal??null);
+  assert.equal(receipt.errorCode,result.error?.code??null);assert.equal(receipt.errorMessage,result.error?.message??null);
+  assert.deepEqual(saved.get(file),result.stdout??Buffer.alloc(0));assert.deepEqual(saved.get(file+'.stderr.txt'),result.stderr??Buffer.alloc(0));
+  assert.equal(receipt.stdoutSha256,hash(saved.get(file)));assert.equal(receipt.stderrSha256,hash(saved.get(file+'.stderr.txt')));
+ }
+ const changed=toolFixture(success);changed.identity.toolSha256='0'.repeat(64);
+ assert.throws(changed.record,/Tool bytes changed/);assert.equal(changed.metadata().status,0);
+});
 // All object bytes and Apple text below are SYNTHETIC parser fixtures.
 // They are not actual Apple output, compiled native code, or native evidence.
 function fixture(id=1){

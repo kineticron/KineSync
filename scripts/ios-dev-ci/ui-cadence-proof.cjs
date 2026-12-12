@@ -580,6 +580,26 @@ function captureAndParse({derived,out,state,save,tool,linkPath,packaged,find=wal
  return parseLinkMap(link,packaged);
 }
 module.exports.captureAndParse=captureAndParse;
+function toolLimit(name,file){
+ const large=name==='nm'&&file==='final.nm.txt'||name==='swift-demangle'&&file==='final.demangled.txt';
+ return (large?512:128)*1024*1024;
+}
+function recordToolResult({result,identity,args,file,save,maxBuffer,inputSha256}){
+ const {toolPath,toolSha256,version}=identity;
+ const {status,signal,error,stdout,stderr}=result;
+ const stdoutBytes=stdout??Buffer.alloc(0),stderrBytes=stderr??Buffer.alloc(0);
+ save(file,stdoutBytes);save(file+'.stderr.txt',stderrBytes);
+ const metadata={toolPath,toolSha256,version,argv:[toolPath,...args],inputSha256,maxBuffer,
+  status:status??null,signal:signal??null,errorCode:error?.code??null,errorMessage:error?.message??null,
+  stdoutLength:stdoutBytes.length,stderrLength:stderrBytes.length,stdoutSha256:hash(stdoutBytes),stderrSha256:hash(stderrBytes)};
+ save(file+'.record.json',JSON.stringify(metadata,null,2));
+ need(hash(fs.readFileSync(toolPath))===toolSha256,'Tool bytes changed');
+ need(error==null&&signal===null&&status===0&&Buffer.isBuffer(stdout)&&Buffer.isBuffer(stderr)&&
+  stdout.length<=maxBuffer&&stderr.length===0,'Apple inspection failed '+file);
+ return {...metadata,stdoutBytes,stdout:strictUtf8(stdoutBytes),stderr:strictUtf8(stderrBytes)};
+}
+module.exports.toolLimit=toolLimit;
+module.exports.recordToolResult=recordToolResult;
 function artifact(env=process.env){
  need(process.platform==='darwin','Requires Apple artifact tooling');
  need(env.UI_CADENCE_STATIC_PROOF_FORMAT==='apple-slot-relocations-v1','Unexpected static proof workflow format');
@@ -598,30 +618,23 @@ function artifact(env=process.env){
   if(toolIdentities[name])need(toolIdentities[name].toolSha256===toolSha256&&toolIdentities[name].toolPath===resolved,'Tool changed during inspection');
   toolIdentities[name]=identity;
   const command=[resolved,...args];save(file+'.command.json',JSON.stringify(command));
-  const processResult=spawnSync(resolved,args,{encoding:null,maxBuffer:128*1024*1024,...(input===undefined?{}:{input}),stdio:['pipe','pipe','pipe']});
-  const stdoutBytes=processResult.stdout||Buffer.alloc(0),stderrBytes=processResult.stderr||Buffer.alloc(0),status=processResult.error||processResult.signal?-1:processResult.status;
-  save(file,stdoutBytes);save(file+'.stderr.txt',stderrBytes);
-  const result=strictUtf8(stdoutBytes),stderr=strictUtf8(stderrBytes);
-  const record={...identity,argv:command,status,stderr,stdout:result,stdoutBytes,stdoutSha256:hash(stdoutBytes),stderrSha256:hash(stderrBytes),
-   inputSha256:inputBytes===undefined?(input===undefined?null:hash(input)):hash(inputBytes)};
-  toolRecords[file]=record;save(file+'.record.json',JSON.stringify(record,(key,value)=>key==='stdoutBytes'?undefined:value,2));
-  need(status===0&&stderr==='','Apple inspection failed '+name);
-  need(hash(fs.readFileSync(resolved))===toolSha256,'Tool bytes changed');
-  return result;
+  const maxBuffer=toolLimit(name,file);
+  const result=spawnSync(resolved,args,{encoding:null,maxBuffer,...(input===undefined?{}:{input}),stdio:['pipe','pipe','pipe']});
+  const inputSha256=inputBytes===undefined?(input===undefined?null:hash(input)):hash(inputBytes);
+  const record=recordToolResult({result,identity,args,file,save,maxBuffer,inputSha256});
+  toolRecords[file]=record;
+  return record.stdout;
  };
  try{
   const setup=(name,args,file)=>{
    const resolved=fs.realpathSync(oneLine(run('xcrun',['--find',name]))),toolSha256=hash(fs.readFileSync(resolved));
-   const r=spawnSync(resolved,args,{encoding:null,maxBuffer:128*1024*1024});
-   const stdoutBytes=r.stdout||Buffer.alloc(0),stderrBytes=r.stderr||Buffer.alloc(0),status=r.error||r.signal?-1:r.status;
-   save(file,stdoutBytes);save(file+'.stderr.txt',stderrBytes);
-   const stdout=strictUtf8(stdoutBytes),stderr=strictUtf8(stderrBytes);
+   const maxBuffer=toolLimit(name,file);
+   const result=spawnSync(resolved,args,{encoding:null,maxBuffer});
+   const identity={toolPath:resolved,toolSha256,version:'Raw version/help probes retained'};
+   const record=recordToolResult({result,identity,args,file,save,maxBuffer,inputSha256:null});
    if(toolIdentities[name])need(toolIdentities[name].toolSha256===toolSha256&&toolIdentities[name].toolPath===resolved,'Setup tool identity mismatch');
-   toolIdentities[name]={toolPath:resolved,toolSha256,version:'Raw version/help probes retained'};
-   save(file+'.record.json',JSON.stringify({argv:[resolved,...args],toolPath:resolved,toolSha256,status,stdoutSha256:hash(stdoutBytes),stderrSha256:hash(stderrBytes),inputSha256:null},null,2));
-   need(status===0&&stderr==='','Apple setup command failed '+name);
-   need(hash(fs.readFileSync(resolved))===toolSha256,'Setup tool changed');
-   return stdout;
+   toolIdentities[name]=identity;
+   return record.stdout;
   };
   xcodeVersion=setup('xcodebuild',['-version'],'xcode-version.txt');
   decoderVersion=setup('llvm-objdump',['--version'],'llvm-objdump-version.txt');
