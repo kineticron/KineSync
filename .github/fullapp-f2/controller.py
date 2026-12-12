@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """One hosted full-app build. No local build, retry, cleanup, or benchmark."""
 import base64,datetime,hashlib,json,os,re,shutil,stat,subprocess,sys,traceback,zipfile
+import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 PIN='f2f244c8e20dd858b6dd197fdf7e81f23a354c91'
-CI_PARENT='a8232a55b84e599caf6f6e94755e217a9d6162dc'
+CI_PARENT='d1856a70271a9225cf2071d125c3533993678498'
 TREES={'ExpoLyrics':'6f06df8df55d754ba8b7070f0a24ecf93322faef','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'9937380370f6b82e2430f7de30a0072e1aa41434'}
 SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
 SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
@@ -49,6 +51,110 @@ def tree_manifest(root):
   elif stat.S_ISREG(s.st_mode):rows.append((str(p.relative_to(root)),s.st_mode,s.st_size,sha(p)))
   elif not stat.S_ISDIR(s.st_mode):raise RuntimeError('Special file in manifest')
  return rows
+# Reuses the independently reviewed benchmark official-package/payload approach.
+SDK_PINS={
+ 'cmdline-tools;19.0':('19.0','commandlinetools-linux-13114758_latest.zip','5fdcc763663eefb86a5b8879697aa6088b041e70'),
+ 'cmake;3.30.5':('3.30.5','cmake-3.30.5-linux.zip','c999a37fa18cb3e24dc003386cffe1d86add91b5'),
+}
+def official_download(name,stage):
+ need(re.fullmatch(r'[A-Za-z0-9_.-]+',name),'Unsafe official archive name')
+ target=stage/name
+ need(not target.exists() and not target.is_symlink(),'Archive destination exists')
+ url='https://dl.google.com/android/repository/'+name
+ with urllib.request.urlopen(url,timeout=240) as response:
+  need(response.url==url,'Unexpected official download redirect')
+  with target.open('xb') as sink:shutil.copyfileobj(response,sink)
+ return target
+def official_entry(catalog,package):
+ entries=catalog.findall("remotePackage[@path='"+package+"']")
+ need(len(entries)==1,'Missing or ambiguous official package '+package)
+ remote=entries[0]
+ archives=[a for a in remote.findall('archives/archive') if a.findtext('host-os') in (None,'linux')]
+ need(len(archives)==1,'Ambiguous Linux archive '+package)
+ need(remote.find('channelRef').get('ref')=='channel-0','Nonstable package')
+ return remote,archives[0]
+def revision(element):
+ return '.'.join(x.text for x in element)
+def check_payload(root,archive):
+ need(root.is_dir() and not root.is_symlink(),'Missing real payload root')
+ root=root.resolve(strict=True)
+ names=set()
+ with zipfile.ZipFile(archive) as payload:
+  props=[n for n in payload.namelist() if n.split('/')[-1]=='source.properties' and n.count('/')<=1]
+  need(len(props)==1,'Ambiguous payload prefix')
+  prefix=props[0].removesuffix('source.properties')
+  for entry in payload.infolist():
+   need(entry.filename.startswith(prefix),'Unexpected payload prefix')
+   relative=entry.filename[len(prefix):]
+   if not relative:continue
+   parts=Path(relative).parts
+   need(not Path(relative).is_absolute() and '..' not in parts and '\\' not in relative,'Unsafe payload path')
+   need(relative not in names,'Duplicate archive entry');names.add(relative)
+   target=root/relative
+   need(target.resolve().is_relative_to(root),'Escaping installed payload')
+   mode=entry.external_attr>>16
+   if entry.is_dir():
+    need(target.is_dir() and not target.is_symlink(),'Missing payload directory')
+   elif stat.S_ISLNK(mode):
+    need(target.is_symlink() and os.readlink(target)==payload.read(entry).decode(),'Payload link mismatch')
+   else:
+    need(stat.S_ISREG(target.lstat().st_mode),'Nonregular payload')
+    need(target.stat().st_size==entry.file_size,'Payload size mismatch')
+    need(not mode&0o111 or os.access(target,os.X_OK),'Payload executable missing')
+    with payload.open(entry) as original,target.open('rb') as installed:
+     need(hashlib.file_digest(original,'sha256').digest()==hashlib.file_digest(installed,'sha256').digest(),'Payload hash mismatch')
+ # Reject extra executable/library payload, allow only sdkmanager-generated metadata.
+ actual={str(p.relative_to(root)) for p in root.rglob('*') if not p.is_dir() or p.is_symlink()}
+ allowed={n.rstrip('/') for n in names}
+ need(actual<=allowed|{'package.xml','.installer/.installData'},'Unexpected installed payload entries')
+ return tree_manifest(root)
+def verify_official(catalog,package,root,stage,pinned=None):
+ remote,archive=official_entry(catalog,package)
+ version=revision(remote.find('revision'))
+ name=archive.findtext('complete/url');checksum=archive.findtext("complete/checksum[@type='sha1']")
+ need(re.fullmatch('[0-9a-f]{40}',checksum or ''),'Missing SHA1')
+ if pinned is not None:need((version,name,checksum)==pinned,'Official pin changed')
+ path=official_download(name,stage)
+ need(path.stat().st_size==int(archive.findtext('complete/size')),'Official archive size mismatch')
+ with path.open('rb') as stream:need(hashlib.file_digest(stream,'sha1').hexdigest()==checksum,'Official archive SHA1 mismatch')
+ local=ET.parse(root/'package.xml').findall('.//{*}localPackage')
+ need(len(local)==1 and local[0].get('path')==package,'Installed package metadata mismatch')
+ rev=local[0].find('{*}revision')
+ need(rev.find('{*}preview') is None,'Preview installed package')
+ need(tuple(int(rev.findtext('{*}'+k,'0')) for k in ('major','minor','micro'))==
+      tuple(int(remote.findtext('revision/'+k,'0')) for k in ('major','minor','micro')),'Installed revision mismatch')
+ props=dict(line.split('=',1) for line in (root/'source.properties').read_text().splitlines() if '=' in line)
+ need(props.get('Pkg.Revision','').strip()==version,'source.properties revision mismatch')
+ manifest=check_payload(root,path)
+ return {'package':package,'version':version,'archive':name,'size':path.stat().st_size,'sha1':checksum,'sha256':sha(path),'manifest':manifest}
+def verify_hosted_manager(manager,stage,catalog):
+ root=manager.parent.parent
+ props=dict(line.split('=',1) for line in (root/'source.properties').read_text().splitlines() if '=' in line)
+ version=props.get('Pkg.Revision','').strip()
+ need(re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?',version or ''),'Unknown hosted manager revision')
+ # Derive the actually installed official package, never upgrade or guess it.
+ local=ET.parse(root/'package.xml').findall('.//{*}localPackage')
+ need(len(local)==1,'Ambiguous hosted package metadata')
+ package=local[0].get('path')
+ need(package in ('cmdline-tools;'+version,'cmdline-tools;latest'),'Unexpected hosted package path')
+ remote,_=official_entry(catalog,package)
+ need(revision(remote.find('revision'))==version,'Hosted source.properties differs from official manifest')
+ receipt=verify_official(catalog,package,root,stage)
+ need(manager==root/'bin/sdkmanager' and os.access(manager,os.X_OK),'Unexpected hosted launcher')
+ save('hosted-sdkmanager-provenance.json',receipt)
+ return tree_manifest(root)
+def verify_private_hermes_sdk(catalog,sdk,stage):
+ receipts={}
+ for package,pin in SDK_PINS.items():
+  root=sdk.joinpath(*package.split(';'))
+  receipts[package]=verify_official(catalog,package,root,stage,pin)
+ launcher=sdk/'cmdline-tools/latest/bin/sdkmanager'
+ need(launcher.is_symlink(),'Expected private launcher link')
+ expected=sdk/'cmdline-tools/19.0/bin/sdkmanager'
+ need(launcher.resolve(strict=True)==expected.resolve(strict=True) and os.access(launcher,os.X_OK),'Private launcher identity mismatch')
+ need((sdk/'cmake/3.30.5/bin/cmake').is_file() and os.access(sdk/'cmake/3.30.5/bin/cmake',os.X_OK),'Hermes CMake executable absent')
+ save('private-hermes-sdk.json',receipts)
+ return {package:tree_manifest(sdk.joinpath(*package.split(';'))) for package in SDK_PINS}
 def cgroup():
  rel=next(x.split(':',2)[2] for x in Path('/proc/self/cgroup').read_text().splitlines() if x.startswith('0::'))
  p=Path('/sys/fs/cgroup')/rel.lstrip('/')
@@ -96,7 +202,7 @@ def verify_identities():
  checkout=CONTROL.parents[1]
  actual=output(['git','rev-parse','HEAD'],checkout)
  need(actual==expected,'Controller checkout does not match dispatched CI commit')
- need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller a8232a5')
+ need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller d1856a7')
  need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
  ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
  need(ci_trees==TREES,'CI commit app trees differ from app f2')
@@ -144,11 +250,22 @@ def main():
   PATH=str(jdk/'bin')+':'+str(paths['cargo']/'bin')+':'+os.environ['PATH'])
  # sdkmanager is an already installed hosted tool, package payloads use official repository checksums.
  sdkmanager=Path(os.environ['F2_SDKMANAGER']).resolve(strict=True)
+ provenance=ROOT/'official-sdk-provenance';provenance.mkdir()
+ catalog=ET.parse(official_download('repository2-3.xml',provenance))
+ hosted_stage=provenance/'hosted';hosted_stage.mkdir()
+ hosted_manager_manifest=verify_hosted_manager(sdkmanager,hosted_stage,catalog)
  licenses=Path(os.environ['F2_ORIGINAL_SDK'])/'licenses'
  need(licenses.is_dir() and not licenses.is_symlink(),'Hosted SDK licenses unavailable, do not auto-accept')
  need(all(p.is_file() and not p.is_symlink() for p in licenses.iterdir()),'Unexpected license entry')
  shutil.copytree(licenses,paths['sdk']/'licenses')
- run('sdk-provision',[str(sdkmanager),'--sdk_root='+str(paths['sdk']),'--install','platforms;android-37.0','build-tools;36.0.0','build-tools;37.0.0','ndk;27.1.12297006','cmake;3.22.1','cmake;3.30.5'])
+ run('sdk-provision',[str(sdkmanager),'--sdk_root='+str(paths['sdk']),'--install','platforms;android-37.0','build-tools;36.0.0','build-tools;37.0.0','ndk;27.1.12297006','cmake;3.22.1','cmake;3.30.5','cmdline-tools;19.0'])
+ need(tree_manifest(sdkmanager.parent.parent)==hosted_manager_manifest,'Hosted manager payload mutated')
+ launcher=paths['sdk']/'cmdline-tools/latest/bin/sdkmanager'
+ launcher.parent.mkdir(parents=True)
+ launcher.symlink_to('../../19.0/bin/sdkmanager')
+ private_stage=provenance/'private';private_stage.mkdir()
+ private_hermes_manifest=verify_private_hermes_sdk(catalog,paths['sdk'],private_stage)
+ run('private-sdkmanager-version',[str(launcher),'--sdk_root='+str(paths['sdk']),'--version'])
  ENV['ANDROID_NDK_HOME']=str(paths['sdk']/'ndk/27.1.12297006')
  save('sdk-manifest.json',tree_manifest(paths['sdk']))
  run('rust-toolchain',['rustup','toolchain','install','1.97.0','--profile','minimal'])
@@ -174,11 +291,37 @@ def main():
  with key.open('xb') as f:f.write(base64.b64decode(os.environ['ANDROID_KEYSTORE_BASE64'],validate=True))
  gradle_env=dict(ENV,F2_KEYSTORE=str(key))
  run('signing-cert',[str(jdk/'bin/keytool'),'-exportcert','-keystore',str(key),'-storepass:env','ANDROID_KEYSTORE_PASSWORD','-alias',os.environ['ANDROID_KEY_ALIAS'],'-file',str(E/'signing-public.der')],signing_keys=('ANDROID_KEYSTORE_PASSWORD',))
- initargs=['--init-script',str(CONTROL/'resources.gradle'),'--init-script',str(CONTROL/'sdk-native.gradle')]
+ # Hermes does not honor the AGP SDK-download flag. Guard its actual Exec task.
+ guard=ROOT/'hermes-sdk-guard.py'
+ expected=ROOT/'hermes-sdk-expected.json'
+ with expected.open('x') as f:json.dump(private_hermes_manifest,f)
+ with guard.open('x') as f:
+  f.write("import json,runpy\nfrom pathlib import Path\n"+
+          "ns=runpy.run_path("+repr(str(Path(__file__).resolve()))+")\n"+
+          "sdk=Path("+repr(str(paths['sdk']))+")\n"+
+          "expected=json.loads(Path("+repr(str(expected))+").read_text())\n"+
+          "for package,manifest in expected.items():\n"+
+          " actual=json.loads(json.dumps(ns['tree_manifest'](sdk.joinpath(*package.split(';')))))\n"+
+          " if actual!=manifest:raise SystemExit('Hermes private SDK payload changed')\n"+
+          "launcher=sdk/'cmdline-tools/latest/bin/sdkmanager'\n"+
+          "if launcher.resolve(strict=True)!=sdk/'cmdline-tools/19.0/bin/sdkmanager':raise SystemExit('Hermes launcher changed')\n")
+ hermes_init=ROOT/'hermes-sdk-guard.gradle'
+ with hermes_init.open('x') as f:
+  f.write("gradle.beforeProject { p -> p.tasks.matching { it.name == 'installCMake' }.configureEach { t ->\n"+
+          " t.doFirst {\n"+
+          "  def expected = new File(System.getenv('ANDROID_SDK_ROOT'), 'cmake/3.30.5').absolutePath\n"+
+          "  if (!t.hasProperty('onlyIfProvidedPathDoesNotExists') || t.onlyIfProvidedPathDoesNotExists.get() != expected) throw new GradleException('Unexpected Hermes CMake install guard')\n"+
+          "  def result = new ProcessBuilder('python3', '-I', '-B', "+json.dumps(str(guard))+").inheritIO().start().waitFor()\n"+
+          "  if (result != 0) throw new GradleException('Hermes SDK payload guard failed')\n"+
+          " }\n} }\n")
+ initargs=['--init-script',str(CONTROL/'resources.gradle'),'--init-script',str(CONTROL/'sdk-native.gradle'),'--init-script',str(hermes_init)]
  cmd=['./gradlew',*initargs,'--no-daemon','--stacktrace','--max-workers=1','-Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=768m -Djava.io.tmpdir='+str(paths['tmp']),
   '-Porg.gradle.java.installations.paths='+str(jdk),'-Porg.gradle.java.installations.auto-detect=false','-Porg.gradle.java.installations.auto-download=false',
   '-Pkotlin.compiler.execution.strategy=in-process','-Pkotlin.daemon.useFallbackStrategy=false','-Pandroid.builder.sdkDownload=false','-PreactNativeArchitectures=x86_64',':app:assembleDebug']
  need(shutil.disk_usage(ROOT).free>=8*1024**3,'Insufficient remaining disk before sole Gradle build')
+ for package,manifest in private_hermes_manifest.items():
+  need(tree_manifest(paths['sdk'].joinpath(*package.split(';')))==manifest,'Hermes SDK payload changed before Gradle')
+ need(launcher.resolve(strict=True)==paths['sdk']/'cmdline-tools/19.0/bin/sdkmanager','Private launcher changed before Gradle')
  run('gradle',cmd,app/'android',env=gradle_env,signing_keys=('ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD'))
  apk=app/'android/app/build/outputs/apk/debug/app-debug.apk'
  with zipfile.ZipFile(apk) as z:
