@@ -109,7 +109,7 @@ function sourceChecks(root, evidence, checkout, save) {
   for (const name of ['RCTLoomDisplayLink', 'RCTScheduler']) {
     const relative = 'src/React/Fabric/' + name + '.mm';
     const bytes = execFileSync('tar', ['xOf', vendor, 'package/' + relative]);
-    const installed = path.join(root, 'ExpoLyrics/node_modules/.loom/react-native', relative);
+    const installed = path.join(root, 'ExpoLyrics/node_modules/.loom/react-native', 'React/Fabric/' + name + '.mm');
     need(hash(bytes) === hash(fs.readFileSync(installed)), 'Shipped/installed source mismatch');
     save(name + '.mm', bytes);
     source.push({ path: installed, sha256: hash(bytes) });

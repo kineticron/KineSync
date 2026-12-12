@@ -165,3 +165,56 @@ test('workflow proof shares the single build with unchanged existing Apple gates
  assert(w.indexOf('ui-cadence-proof.cjs artifact')>w.indexOf('apple-tuning-proof.cjs package-inventory'));
  assert.match(w,/if: github\.ref_name == 'loom-spike'\n        env:\n          UI_CADENCE_PRESENCE_FORMAT: packaged-symbols-v1\n        run: node scripts\/ios-dev-ci\/ui-cadence-proof\.cjs artifact/);
 });
+
+test('source receipts use materialized override paths, never archive src paths or fallback roots', () => {
+  const os = require('node:os');
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+  const { execFileSync } = require('node:child_process');
+  const checker = path.resolve(__dirname, '../ios-dev-ci/ui-cadence-proof.cjs');
+  const context = { require: createRequire(checker), module: { exports: {} }, process, Buffer };
+  vm.runInNewContext(fs.readFileSync(checker, 'utf8') + '\nmodule.exports.sourceChecks = sourceChecks;', context);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cadence-source-path-'));
+  const archiveName = 'react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz';
+  const vendor = path.resolve(__dirname, '../../vendor', archiveName);
+  fs.mkdirSync(path.join(root, 'vendor'));
+  fs.symlinkSync(vendor, path.join(root, 'vendor', archiveName));
+  const installed = path.join(root, 'ExpoLyrics/node_modules/.loom/react-native');
+  const checkout = 'a'.repeat(40);
+  const evidence = path.join(root, 'evidence');
+  fs.mkdirSync(evidence);
+  fs.writeFileSync(path.join(evidence, 'rust-js-path.jsbundle'), 'KineSyncUICadenceDiagnostics uiCadenceSnapshot ' + checkout);
+  fs.writeFileSync(path.join(evidence, 'rust-js-path.map'), JSON.stringify({
+    version: 3, sources: ['/lib/device-diagnostics.ts'], names: [], mappings: '',
+  }));
+  const manifest = JSON.parse(execFileSync('tar', ['xOf', vendor, 'package/overrides.json']));
+  const expected = new Map();
+  for (const name of ['RCTLoomDisplayLink', 'RCTScheduler']) {
+    const relative = 'React/Fabric/' + name + '.mm';
+    assert(manifest.overrides.some(entry => entry.file === relative));
+    const bytes = execFileSync('tar', ['xOf', vendor, 'package/src/' + relative]);
+    const file = path.join(installed, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    expected.set(name + '.mm', hash(bytes));
+  }
+  const check = () => context.module.exports.sourceChecks(root, evidence, checkout, (name, bytes) => {
+    assert.equal(hash(bytes), expected.get(name));
+  });
+  const result = check();
+  assert.equal(result.source.length, 2);
+  assert(result.source.every(entry => entry.path.startsWith(installed + '/React/Fabric/')));
+  const source = path.join(installed, 'React/Fabric/RCTLoomDisplayLink.mm');
+  const original = fs.readFileSync(source);
+  fs.writeFileSync(source, 'wrong version');
+  assert.throws(check, /Shipped\/installed source mismatch/);
+  fs.writeFileSync(source, original);
+  const decoy = path.join(installed, 'src/React/Fabric/RCTLoomDisplayLink.mm');
+  fs.mkdirSync(path.dirname(decoy), { recursive: true });
+  fs.renameSync(source, decoy);
+  assert.throws(check, /ENOENT/);
+  fs.renameSync(decoy, source);
+  fs.writeFileSync(path.join(evidence, 'rust-js-path.jsbundle'), 'wrong checkout');
+  assert.throws(check, /Missing offline export path/);
+  // Retain this test's private fixture for inspection. No existing paths are removed.
+});
