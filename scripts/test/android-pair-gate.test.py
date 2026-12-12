@@ -85,14 +85,16 @@ class GateTests(unittest.TestCase):
     def test_provenance_failure_prevents_any_device_action(self):
         output = Path(tempfile.mkdtemp(prefix="provenance-before-device-", dir=RETAIN_ROOT))
         print("retained fixture", output)
-        arguments = ["run.py", "--baseline", str(output / "baseline"),
+        for variant in ("baseline", "loom"):
+            (output / variant).mkdir()
+        arguments = ["run.py", "--build-harness", str(output), "--baseline", str(output / "baseline"),
                      "--loom", str(output / "loom"), "--apk-dir", str(output / "apks"),
                      "--output", str(output / "evidence")]
-        with patch("sys.argv", arguments), patch.object(
+        with patch("sys.argv", arguments), patch.object(runner, "bootstrap_runtime"), patch.object(
                 runner, "validate_pair_inputs", side_effect=RuntimeError("injected provenance failure")), patch.object(
                 runner, "shell", side_effect=AssertionError("device action before provenance")) as device, patch.object(
                 runner, "run_pair", side_effect=AssertionError("timing before provenance")) as trials:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "injected provenance failure"):
                 runner.main()
             device.assert_not_called()
             trials.assert_not_called()

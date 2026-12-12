@@ -1,13 +1,13 @@
-name: Loom Android emulator benchmark
+name: Android whole-release comparison (v1.3.0 vs Loom candidate)
 
 on:
   workflow_dispatch:
 
 env:
-  BASELINE_SHA: 630b3f75146f6dad7f49cd98284f72f1d0cdc0e2
-  LOOM_ORIGINAL_SHA: 951b97e6036c2e5a6bf3f13df4dfbeca221ca699
-  KINESYNC_EXPECTED_HARNESS_SHA: 71b5f3dbde2c4c8e81c8196563c0d7f316a47685
-  KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA: 6fb02b469b63dc58f54b312371b7477cca085092
+  BASELINE_SHA: d932f8c4d093d3c19724292bc6312325d6b51d08
+  LOOM_ORIGINAL_SHA: ad2a27df18aeba40f8250f5537d5a3678abb28d4
+  KINESYNC_EXPECTED_HARNESS_SHA: ${{ github.sha }}
+  KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA: ${{ github.sha }}
   BASELINE_PEER_POLICY: recorded-baseline
 
 permissions:
@@ -22,7 +22,33 @@ defaults:
     shell: bash
 
 jobs:
+  preflight:
+    if: github.ref == 'refs/heads/loom-spike'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact workflow revision with release tags and full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Require all nine release pair tests with zero skips
+        env:
+          KINESYNC_TEST_FULL_CHECKOUT: '1'
+          KINESYNC_TEST_RETAIN_ROOT: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          log="$RUNNER_TEMP/release-pair-tests.log"
+          python3 -B scripts/test/loom-release-pair.test.py -v 2>&1 | tee "$log"
+          # unittest reports skips and expected failures as "OK (...)".
+          grep -q '^Ran 9 tests in ' "$log"
+          grep -Fxq 'OK' "$log"
+
   apk:
+    needs: preflight
     if: github.ref == 'refs/heads/loom-spike'
     name: APK (${{ matrix.target }})
     runs-on: ubuntu-24.04
@@ -59,6 +85,97 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Install and verify Android build packages on the hosted runner
+        timeout-minutes: 20
+        env:
+          HOSTING: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          [[ "$HOSTING" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+          stage=$(mktemp -d "$RUNNER_TEMP/loom-sdk.XXXXXXXX")
+          sdk="$stage/sdk"
+          mkdir "$sdk"
+          cp -R "${ANDROID_HOME:?}/licenses" "$sdk/"
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          packages=('platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.30.5' 'cmake;3.22.1')
+          for attempt in 1 2 3; do
+            if "$manager" --sdk_root="$sdk" --channel=0 --install "${packages[@]}" </dev/null; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            sleep "$((attempt * 5))"
+          done
+          # sdkmanager discards downloads. Compare installed payloads to independent,
+          # checksum-verified copies of Google's stable Linux archives before use.
+          python3 - "$stage" "${packages[@]}" <<'PY'
+          import hashlib, os, stat, subprocess, sys, zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          stage = Path(sys.argv[1])
+          # SHA-1 is the checksum algorithm published in repository2-3.xml.
+          pins = {
+              "platforms;android-37.0": ("2", "platform-37.0_r02.zip", "ed8ebf7f8822a4de5686d427f237d2fa30ff7410"),
+              "build-tools;37.0.0": ("37.0.0", "build-tools_r37_linux.zip", "70954e99f4c3d9d46ee70fa32624672fe7cd6ebe"),
+              "ndk;27.1.12297006": ("27.1.12297006", "android-ndk-r27b-linux.zip", "6fc476b2e57d7c01ac0c95817746b927035b9749"),
+              "cmake;3.30.5": ("3.30.5", "cmake-3.30.5-linux.zip", "c999a37fa18cb3e24dc003386cffe1d86add91b5"),
+              "cmake;3.22.1": ("3.22.1", "cmake-3.22.1-linux.zip", "fd0a48b4a758310df8c7aa51f59840ed48fe7ed8"),
+          }
+          if sys.argv[2:] != list(pins):
+              raise SystemExit("Unexpected SDK package selection")
+
+          def download(name):
+              path = stage / name
+              subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
+                              "--proto", "=https", "--retry", "2", "--connect-timeout", "15",
+                              "--max-time", "240", "--output", str(path),
+                              "https://dl.google.com/android/repository/" + name], check=True)
+              return path
+
+          catalog = ET.parse(download("repository2-3.xml"))
+          for package, (version, name, checksum) in pins.items():
+              remote, = catalog.findall(f"remotePackage[@path='{package}']")
+              archive, = [a for a in remote.findall("archives/archive")
+                          if a.findtext("host-os") in (None, "linux")]
+              revision = ".".join(field.text for field in remote.find("revision"))
+              if (remote.find("channelRef").get("ref") != "channel-0" or revision != version
+                      or archive.findtext("complete/url") != name
+                      or archive.findtext("complete/checksum[@type='sha1']") != checksum):
+                  raise SystemExit("Unexpected official SDK metadata for " + package)
+              path = download(name)
+              with path.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha1").hexdigest() != checksum:
+                      raise SystemExit("Archive checksum mismatch for " + package)
+              root = (stage / "sdk").joinpath(*package.split(";"))
+              local, = ET.parse(root / "package.xml").findall(".//{*}localPackage")
+              rev = local.find("{*}revision")
+              actual = tuple(int(rev.findtext("{*}" + key, "0")) for key in ("major", "minor", "micro"))
+              if (local.get("path") != package or rev.find("{*}preview") is not None
+                      or actual != tuple(int(remote.findtext("revision/" + key, "0"))
+                                         for key in ("major", "minor", "micro"))):
+                  raise SystemExit("Installed SDK revision mismatch for " + package)
+              with zipfile.ZipFile(path) as payload:
+                  props, = [n for n in payload.namelist() if n.split("/")[-1] == "source.properties"
+                            and n.count("/") <= 1]
+                  prefix = props.removesuffix("source.properties")
+                  for entry in payload.infolist():
+                      if entry.is_dir():
+                          continue
+                      relative = entry.filename.removeprefix(prefix)
+                      target = root / relative
+                      if not entry.filename.startswith(prefix) or not target.resolve().is_relative_to(root):
+                          raise SystemExit("Unexpected archive path " + entry.filename)
+                      if stat.S_ISLNK(entry.external_attr >> 16):
+                          matches = os.readlink(target) == payload.read(entry).decode()
+                      else:
+                          with payload.open(entry) as original, target.open("rb") as installed:
+                              matches = (not target.is_symlink() and hashlib.file_digest(original, "sha256").digest()
+                                         == hashlib.file_digest(installed, "sha256").digest())
+                      if not matches:
+                          raise SystemExit("SDK payload mismatch " + str(target))
+              print("Verified", package, version, name, checksum)
+          PY
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - name: Build debug APK and release Rust archive
         run: |
           set -euo pipefail
@@ -103,13 +220,6 @@ jobs:
           path: harness
           fetch-depth: 0
           persist-credentials: false
-      - name: Checkout runtime with its required build parent
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ env.KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA }}
-          path: runtime
-          fetch-depth: 2
-          persist-credentials: false
       - name: Checkout baseline Metro source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -151,10 +261,13 @@ jobs:
             mv "downloaded/apk-$variant/$variant.apk" "apks/$variant/"
             cp "downloaded/apk-$variant/build-info.txt" "evidence/$variant-build-info.txt"
             bash harness/scripts/loom-benchmark/build.sh deps "$variant" "sources/$variant" "evidence/$variant-metro"
+            cmp "downloaded/apk-$variant/android-pair-policy.json" "evidence/$variant-metro/android-pair-policy.json"
+            # Compare each generated copy with the same probes applied to its own pinned view.
+            for file in instrumentation.patch instrumentation.sha256 probes.kt; do
+              cmp "downloaded/apk-$variant/$file" "evidence/$variant-metro/$file"
+            done
           done
-          cmp downloaded/apk-baseline/instrumentation.patch downloaded/apk-loom/instrumentation.patch
-          cmp downloaded/apk-baseline/instrumentation.sha256 downloaded/apk-loom/instrumentation.sha256
-          cp downloaded/apk-loom/instrumentation.{patch,sha256} evidence/
+          cmp downloaded/apk-baseline/probes.kt downloaded/apk-loom/probes.kt
           trace_processor="$RUNNER_TEMP/trace_processor_shell"
           curl --fail --silent --show-error --location --retry 2 \
             https://storage.googleapis.com/perfetto-luci-artifacts/v57.0/linux-amd64/trace_processor_shell \
@@ -219,10 +332,11 @@ jobs:
           disable-linux-hw-accel: 'false'
           disable-animations: 'true'
           emulator-options: -no-window -noaudio -no-boot-anim -no-snapshot -gpu swiftshader -feature Vulkan
-          script: python3 runtime/scripts/loom-benchmark/run.py --build-harness harness --baseline sources/baseline --loom sources/loom --apk-dir apks --output evidence
+          script: python3 -B harness/scripts/loom-benchmark/run.py --release-pair --build-harness harness --baseline sources/baseline --loom sources/loom --apk-dir apks --output evidence
       - name: Verify and summarize complete trials
         run: |
           python3 harness/scripts/loom-benchmark/summarize.py --output evidence --trace-processor "$TRACE_PROCESSOR"
+          echo "Whole release comparison: v1.3.0 ($BASELINE_SHA) vs Loom candidate ($LOOM_ORIGINAL_SHA). Multiple app and dependency changes." >> "$GITHUB_STEP_SUMMARY"
           cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload raw benchmark evidence
         if: always()

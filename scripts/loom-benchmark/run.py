@@ -535,6 +535,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("baseline", "loom", "apk-dir", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--release-pair", action="store_true", help="Linux v1.3.0 versus pinned candidate")
     parser.add_argument("--build-harness", type=Path, required=True)
     parser.add_argument("--build-output", type=Path, help="Original H6 receipt directory, read only")
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
@@ -551,12 +552,33 @@ def main():
     if not 1024 <= args.metro_port <= 65535:
         parser.error("--metro-port must be between 1024 and 65535")
     SERIAL, PORT = args.serial, args.metro_port
-    TRANSPORT = bootstrap_runtime()
-    TRANSPORT.bind_build(args.build_harness)
+    if args.release_pair:
+        if IS_WINDOWS or args.build_output is not None:
+            parser.error("Release comparison requires Linux and same-run receipts")
+        root = safe_dependency(Path(__file__).absolute().parents[2])
+        expected = os.environ.get("KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA", "")
+        if (not re.fullmatch(r"[0-9a-f]{40}", expected)
+                or transport_git(root, "rev-parse", "HEAD").decode().strip() != expected):
+            raise RuntimeError("Release runtime HEAD differs from external identity")
+        relative = "scripts/loom-benchmark/release_pair.py"
+        helper = safe_dependency(root / relative)
+        payload = transport_git(root, "show", expected + ":" + relative)
+        if helper.read_bytes() != payload:
+            raise RuntimeError("Modified release policy")
+        release = types.ModuleType("release_pair")
+        release.__file__ = str(helper)
+        exec(compile(payload, str(helper), "exec"), release.__dict__)
+        TRANSPORT = release.Harness(safe_dependency(args.build_harness))
+    else:
+        TRANSPORT = bootstrap_runtime()
+        TRANSPORT.bind_build(args.build_harness)
     paths = {variant: safe_dependency(getattr(args, variant)) for variant in set(ORDER)}
     args.output.mkdir(parents=True, exist_ok=not IS_WINDOWS)
-    validate_pair_inputs(args.output, paths, args.apk_dir, build_output=args.build_output)
-    TRANSPORT.write_attestation(args.output)
+    if args.release_pair:
+        release.validate_inputs(TRANSPORT, args.output, paths, args.apk_dir)
+    else:
+        validate_pair_inputs(args.output, paths, args.apk_dir, build_output=args.build_output)
+        TRANSPORT.write_attestation(args.output)
     if IS_WINDOWS:
         avd = verify_target(args.expected_avd)
         check_metro_port()

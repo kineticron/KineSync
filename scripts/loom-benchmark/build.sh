@@ -59,15 +59,8 @@ repo=$(realpath "$3")
 mkdir -p "$4"
 output=$(realpath "$4")
 # Source IDs remain original checkout IDs. Only gpu.rs may be injected.
-source_sha=$(git -C "$repo" rev-parse HEAD)
-policy="$harness_dir/scripts/loom-benchmark/android-pair-policy.json"
-patch="$harness_dir/scripts/loom-benchmark/android-pair-policy.patch"
-python3 "$harness_dir/scripts/loom-benchmark/android-pair-policy.py" \
-  --source "$repo" --variant "$variant" --expected-source "$source_sha" \
-  --harness "$harness_dir" --expected-harness "$KINESYNC_EXPECTED_HARNESS_SHA" \
-  --child "$harness_dir/scripts/loom-benchmark/android-pair-child.json" \
-  --policy "$policy" --patch "$patch" --scratch "$output/policy-staging" \
-  --evidence "$output/android-pair-policy.json"
+python3 -I -B "$harness_dir/scripts/loom-benchmark/release_pair.py" \
+  "$variant" "$repo" "$output/android-pair-policy.json"
 export KINESYNC_BENCHMARK_RETAIN_OUTPUTS=1 KINESYNC_ANDROID_RETAIN_OUTPUTS=1
 # npm and Expo may remove files internally even in otherwise fresh trees.
 # This route is deliberately blocked until the reviewed Linux guard is present.
@@ -106,7 +99,7 @@ if [[ "$variant" == loom ]]; then
 elif [[ "${BASELINE_PEER_POLICY:-strict}" == recorded-baseline ]]; then
   # The exact RC baseline has an incompatible prerelease peer range. Honor its
   # checked-in npm policy only for the explicitly configured baseline.
-  test "$(git rev-parse HEAD)" = 630b3f75146f6dad7f49cd98284f72f1d0cdc0e2
+  test "$(git rev-parse HEAD)" = d932f8c4d093d3c19724292bc6312325d6b51d08
   grep -qx 'legacy-peer-deps=true' .npmrc
   peer_flags=(--legacy-peer-deps=true --strict-peer-deps=false)
 fi
@@ -143,7 +136,11 @@ if (skia.dependencies['react-native-skia-android'] !== android.version ||
 JS
 # This package ships the x86_64 static libs directly. The esbuild platform
 # optional dependency also ships its executable, so no lifecycle is needed.
-if [[ "$task" == deps ]]; then exit 0; fi
+probes="$harness_dir/scripts/loom-benchmark/release_probes.py"
+if [[ "$task" == deps ]]; then
+  python3 -I -B "$probes" "$variant" "$output" deps
+  exit 0
+fi
 
 # Stage the pinned, checksum-verified implementation with bounded network
 # retries before expensive native work. Both APK variants use the same bytes.
@@ -299,62 +296,10 @@ env -u EXPO_OFFLINE node node_modules/expo/bin/cli prebuild --platform android -
 
 # Add identical logging to a generated copy only. The app's Expo module,
 # renderer logic, JNI library and TS source files are untouched.
-python3 - "$output" <<'PY'
-from difflib import unified_diff
-from hashlib import sha256
+python3 -I -B "$probes" "$variant" "$output" build
+python3 - <<'PY'
 from pathlib import Path
-from shutil import copytree
-import sys
-
-root = Path('android')
-generated = root / 'benchmark-instrumentation'
-copytree(Path('modules/kinesync-rust-lyrics/android/src/main/java'), generated)
-view = generated / 'dev/kineticron/rustlyrics/KineSyncRustLyricsView.kt'
-source = original = view.read_text()
-patches = {
-    '      onStatus(event)': '''      android.util.Log.i("KineSyncBench", "state=${event["state"]} view=${System.identityHashCode(this)} generation=$generation")
-      onStatus(event)''',
-    '      onMetrics(m)': '''      android.util.Log.i("KineSyncBench", "state=metrics view=${System.identityHashCode(this)} generation=$generation sequence=$sequence frames=${m["frames"]} sampleNativeMs=${m["sampleNativeMs"]} position=${m["positionMs"]} width=${m["width"]} height=${m["height"]} presentCalls=$presentCalls callbacks=$callbacks")
-      android.util.Log.i("KineSyncBench", "nativeMetrics=" + JSONObject(m.mapValues { (_, v) -> if (v is Double && !v.isFinite()) null else v }).toString())
-      onMetrics(m)''',
-    '    sequence = next.sequence; anchor = next; markDirty()': '''    android.util.Log.i("KineSyncBench", "state=anchor view=${System.identityHashCode(this)} generation=$generation sequence=${next.sequence} position=${next.positionMs} nativeMs=${RustBridge.nowMs()}")
-    sequence = next.sequence; anchor = next; markDirty()''',
-    '    dragging = true\n    o.scrollBy(dy, generation); markDirty(); lifecycle()': '''    if (!dragging) android.util.Log.i("KineSyncBench", "state=scroll view=${System.identityHashCode(this)} generation=$generation direction=${if (dy > 0) 1 else -1}")
-    dragging = true
-    o.scrollBy(dy, generation); markDirty(); lifecycle()''',
-    '      onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))': '''      android.util.Log.i("KineSyncBench", "state=error view=${System.identityHashCode(this)} generation=$generation")
-      onStatus(mapOf("state" to "error", "generation" to generation, "message" to "Invalid Rust playback anchor"))''',
-    '  private var presentCalls = 0L': '''  private var presentCalls = 0L
-  private var benchmarkPresentedFrame = ""''',
-    '    generation = id; sequence = 0; anchor = null; animating = false': '''    android.util.Log.i("KineSyncBench", "state=track view=${System.identityHashCode(this)} generation=$id lines=${packet.optJSONArray("lines")?.length() ?: 0}")
-    benchmarkPresentedFrame = ""
-    generation = id; sequence = 0; anchor = null; animating = false''',
-    '      retryBlocked = true; surfaceWaiting = true; updatePresentationVisibility()': '''      benchmarkPresentedFrame = ""
-      android.util.Log.i("KineSyncBench", "state=waiting view=${System.identityHashCode(this)} generation=$generation")
-      retryBlocked = true; surfaceWaiting = true; updatePresentationVisibility()''',
-    '    session++; busy = false; animating = false': '''    benchmarkPresentedFrame = ""
-    android.util.Log.i("KineSyncBench", "state=surfaceDestroyed view=${System.identityHashCode(this)} generation=$generation")
-    session++; busy = false; animating = false''',
-    '        nextCueNativeMs = r.nextCueMs': '''        val benchmarkFrame = "$session:$sequence:$width:$height"
-        if (benchmarkFrame != benchmarkPresentedFrame) {
-          benchmarkPresentedFrame = benchmarkFrame
-          android.util.Log.i("KineSyncBench", "state=presented view=${System.identityHashCode(this)} generation=$generation sequence=$sequence nativeMs=${RustBridge.nowMs()}")
-        }
-        nextCueNativeMs = r.nextCueMs''',
-}
-for anchor, replacement in patches.items():
-    if source.count(anchor) != 1:
-        raise SystemExit(f'Expected a unique Kotlin instrumentation anchor: {anchor}')
-    source = source.replace(anchor, replacement, 1)
-view.write_text(source)
-evidence = Path(sys.argv[1])
-patch = ''.join(unified_diff(original.splitlines(keepends=True), source.splitlines(keepends=True),
-                             fromfile='production/KineSyncRustLyricsView.kt',
-                             tofile='generated/KineSyncRustLyricsView.kt'))
-(evidence / 'instrumentation.patch').write_text(patch)
-(evidence / 'instrumentation.sha256').write_text(sha256(source.encode()).hexdigest() + '\n')
-
-settings = root / 'settings.gradle'
+settings = Path('android/settings.gradle')
 with settings.open('a') as stream:
     stream.write("""
 gradle.beforeProject { p ->
@@ -575,3 +520,4 @@ with ZipFile(sys.argv[1]) as apk:
 PY
 cp "$apk" "$output/$variant.apk"
 (cd "$output" && sha256sum "$variant.apk" > "$variant.apk.sha256")
+printf 'apk_sha256=%s\n' "$(cut -d ' ' -f1 "$output/$variant.apk.sha256")" >> "$output/build-info.txt"

@@ -258,7 +258,12 @@ class TransportTests(unittest.TestCase):
             for relative in transport.FILES:
                 destination = directory / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes((repo / relative).read_bytes())
+                # The release-pair CLI and this fixture are outside the historical manifest.
+                if relative in ("scripts/loom-benchmark/run.py", "scripts/test/loom-benchmark-windows.py"):
+                    frozen = "6fb02b469b63dc58f54b312371b7477cca085092"
+                    destination.write_bytes(cls.git(repo, "show", frozen + ":" + relative))
+                else:
+                    destination.write_bytes((repo / relative).read_bytes())
                 destination.chmod(0o644)
             if extra:
                 extra(directory)
