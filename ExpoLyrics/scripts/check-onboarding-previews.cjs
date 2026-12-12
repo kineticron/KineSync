@@ -57,7 +57,7 @@ function load(available, live) {
       PanResponder: { create: () => ({ panHandlers: {} }) }, useWindowDimensions: () => ({ width: 390, height: 844 }),
     },
     'expo-modules-core': {
-      requireOptionalNativeModule: () => available ? { abiVersion: () => 12, monotonicMs: () => 9000, contentTransitionAvailable: () => true } : null,
+      requireOptionalNativeModule: () => available ? { abiVersion: () => 12, devTuningAvailable: () => true, monotonicMs: () => 9000, contentTransitionAvailable: () => true } : null,
       requireNativeViewManager: () => 'NativeView',
     },
     '@/store/playback-store': { usePlaybackStore: Object.assign(live ? select => select(live) : rejectLiveInput, {
@@ -67,7 +67,7 @@ function load(available, live) {
   const module = { exports: {} };
   vm.runInNewContext(code, {
     module, exports: module.exports, require: name => mocks[name] ?? require(name),
-    __DEV__: false, performance: { now: () => 3000 }, Intl, setTimeout, clearTimeout,
+    process: { env: {} }, __DEV__: false, performance: { now: () => 3000 }, Intl, setTimeout, clearTimeout,
   });
   return {
     ...module.exports,
@@ -140,6 +140,8 @@ const live = {
 const release = load(true, live);
 const releaseTree = release.RustLyricsView({ active: true, tapToSeekEnabled: true });
 const [releaseNative] = nodes(releaseTree, 'NativeView');
+assert.equal(releaseNative.props.onDevTuningOwner, undefined, 'No owner subscription without a tuning endpoint');
+assert.equal(typeof releaseNative.props.ref, 'object', 'No tuning callback ref without an endpoint');
 const releasePacket = JSON.parse(releaseNative.props.trackJson);
 assert.equal(releasePacket.track_id, 'live');
 assert.equal(releasePacket.settings.style, 'amll');

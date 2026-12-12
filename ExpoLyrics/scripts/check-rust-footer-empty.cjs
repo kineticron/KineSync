@@ -89,7 +89,7 @@ const staticView = { exports: {} };
 const requireStub = id => { assert.ok(imports[id], id); return imports[id]; };
 vm.runInNewContext(staticSource, { module: staticView, exports: staticView.exports, require: requireStub, Intl, performance });
 imports['./static-lyrics-view'] = staticView.exports;
-vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: requireStub, __DEV__: true, performance, console });
+vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: requireStub, process: { env: {} }, __DEV__: true, performance, console });
 function nodes(node) {
   if (node == null || typeof node !== 'object') return [];
   if (Array.isArray(node)) return node.flatMap(nodes);

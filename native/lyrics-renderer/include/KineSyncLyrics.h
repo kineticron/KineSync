@@ -23,7 +23,7 @@ typedef struct {
   uint32_t visible_changes;
 } KRMetrics;
 uint32_t kr_abi_version(void);
-/* ABI 12 adds the developer tuning capability and apply calls.
+/* ABI 12 adds the tuning capability and apply calls.
    ABI 11 makes manual release carry its monotonic clock, defines the fling
    recapture return and requires a ready anchored layout for release recapture.
    ABI 10 added footer hit targets and static empty packets. ABI9 added idle-frame
@@ -54,7 +54,7 @@ int32_t kr_hit_test(uint64_t handle, double x_logical_points, double y_logical_p
 /* ABI9: resume_step_ms is one display interval on waking, zero otherwise. */
 int32_t kr_render(uint64_t handle, double target_native_ms, double sampled_native_ms, double resume_step_ms);
 int32_t kr_metrics(uint64_t handle, KRMetrics *out);
-/* Debug owner-worker API. Availability is false without dev-live-tuning.
+/* Owner-worker API available in all builds.
    Apply takes up to 8192 UTF-8 bytes, retains no pointers, and uses a monotonic
    sequence independent of playback. now_native_ms uses the display clock.
    0 applied, 1 stale, 2 retry after a present, 3 unavailable, -1 rejected.

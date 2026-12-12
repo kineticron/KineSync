@@ -37,7 +37,10 @@ test('iOS Release registers Rust lyrics and verifies the packaged app linkage', 
   assert.match(proof, /Swift or Objective-C identity/);
   assert.match(proof, /for \(const symbol of releaseSymbols\)/);
   const { symbols, releaseSymbols } = require('../ios-dev-ci/rust-device.cjs');
-  const debugOnlySymbols = ['kr_copy_layout_json', 'kr_copy_error', 'kr_dev_tuning_available', 'kr_apply_dev_tuning'];
+  const debugOnlySymbols = ['kr_copy_layout_json'];
+  for (const name of ['kr_copy_error', 'kr_dev_tuning_available', 'kr_apply_dev_tuning']) {
+    assert.ok(releaseSymbols.includes(name), name);
+  }
   assert.ok(debugOnlySymbols.every(symbol => symbols.includes(symbol)));
   assert.deepEqual(releaseSymbols, symbols.filter(symbol => !debugOnlySymbols.includes(symbol)));
   assert.match(proof, /\['otool', [^\n]*'-l', loader\]/);
@@ -402,7 +405,7 @@ test('native lifecycle source harness flushes inactive updates and paces surface
   assert.match(swift, /#if DEBUG\s+Prop\("traceSession"\)[^\n]+\s+Prop\("tracePanelVisible"\)/);
   assert.match(swift, /#if DEBUG\s+enteredRender = true\s+self\.workerPhase\("render", job, sampled: true\)\s+if let trace, let capture = self\.traceCapture, capture\.token == trace\.token,\s+capture\.generation == self\.currentGeneration \{\s+result = kr_frame_trace_render/);
   assert.match(body('syncTraceTimer'), /if tracePanelVisible, frameTrace != nil[\s\S]*?traceTimer\?\.invalidate\(\)/);
-  assert.match(swift, /#if DEBUG\s+Events\("onStatus", "onFrameTrace", "onFrameTraceReset", "onDevTuningOwner"\)\s+#else\s+Events\("onStatus"\)/);
+  assert.match(swift, /#if DEBUG\s+Events\("onStatus", "onFrameTrace", "onFrameTraceReset", "onDevTuningOwner"\)\s+#else\s+Events\("onStatus", "onDevTuningOwner"\)/);
   const attach = swift.slice(swift.indexOf('  override func didMoveToWindow()'), swift.indexOf('  override func layoutSubviews()'));
   assert.match(attach, /if window == nil \{[\s\S]*?owner\?\.dispose\(\); owner = nil[\s\S]*?syncFrameTrace\(\)/);
   const syncTrace = body('syncFrameTrace');
@@ -508,11 +511,11 @@ for (const shell of new Set([process.env.BASH32 || '/bin/bash', '/bin/bash'])) {
     const version = execFileSync(shell, ['--version'], { encoding: 'utf8' }).split('\n')[0];
     t.diagnostic(version);
     if (shell === process.env.BASH32) assert.match(version, /version 3\.2\./, 'BASH32 must name a real Bash 3.2 interpreter');
-    for (const [kind, features] of [['release', []], ['development', ['metal-surface', 'metrics/trace', 'dev-frame-trace', 'dev-live-tuning']]]) {
+    for (const [kind, features] of [['release', []], ['development', ['metal-surface', 'metrics/trace', 'dev-frame-trace']]]) {
       const root = temp(t), workspace = path.join(root, 'workspace with spaces'), bin = path.join(root, 'tools');
       fs.mkdirSync(workspace); fs.mkdirSync(bin);
       const buildConfig = structuredClone(config);
-      buildConfig.rust.features = features.filter(feature => !['dev-frame-trace', 'dev-live-tuning'].includes(feature));
+      buildConfig.rust.features = features.filter(feature => feature !== 'dev-frame-trace');
       put(workspace, 'scripts/ios-dev-ci/config.json', JSON.stringify(buildConfig));
       put(workspace, 'scripts/ios-dev-ci/rust-device.cjs', fs.readFileSync(path.join(repo, 'scripts/ios-dev-ci/rust-device.cjs')));
       put(workspace, 'native/lyrics-renderer/include/KineSyncLyrics.h', '/* fixture ABI header */');
@@ -641,43 +644,40 @@ else {
   const manifest = () => JSON.parse(fs.readFileSync(path.join(root, 'manifest.json')));
   assert.deepEqual(manifest().rust.features, []);
   const archive = path.join(framework, 'ios-arm64/liblyrics_renderer.a');
-  const manifestFile = path.join(root, 'manifest.json');
-  const pureArchive = fs.readFileSync(archive);
-  const pureManifest = fs.readFileSync(manifestFile);
-  for (const marker of ['DEV_TUNING_BEGIN', 'LyricTint', '@group(0) @binding(7) var<uniform> tint']) {
-    // Straddle the archive reader's chunk boundary.
-    const tainted = Buffer.concat([Buffer.alloc(256 * 1024 - 2), Buffer.from(marker)]);
-    fs.writeFileSync(archive, tainted);
-    assert.match(run('seal').stderr, /contains developer tuning shader text/);
-    const taintedManifest = JSON.parse(pureManifest);
-    taintedManifest.files['ios-arm64/liblyrics_renderer.a'] = crypto.createHash('sha256').update(tainted).digest('hex');
-    fs.writeFileSync(manifestFile, JSON.stringify(taintedManifest));
-    assert.match(run('validate').stderr, /contains developer tuning shader text/);
+  const shader = fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src/composite.wgsl'));
+  assert.match(shader.toString(), /@binding\(7\) var<uniform> tint: LyricTint/);
+  fs.writeFileSync(archive, shader);
+  assert.match(run('validate').stderr, /mismatch|changed/i);
+  assert.equal(run('seal').status, 0);
+  assert.equal(run('validate').status, 0);
+  for (const name of ['kr_apply_dev_tuning', 'kr_dev_tuning_available']) {
+    const missing = { TEST_NM: env.TEST_NM.split('\n').filter(line => !line.endsWith('_' + name)).join('\n') };
+    for (const action of ['seal', 'validate']) assert.match(run(action, missing).stderr, new RegExp('missing ' + name));
   }
-  fs.writeFileSync(archive, pureArchive);
-  fs.writeFileSync(manifestFile, pureManifest);
   const dev = { KINESYNC_IOS_BUILD_KIND: 'development',
-    TEST_NM: env.TEST_NM + '\n0000 T _kr_frame_trace_build_marker\n0000 T _kr_dev_live_tuning_build_marker' };
+    TEST_NM: env.TEST_NM + '\n0000 T _kr_frame_trace_build_marker' };
   assert.match(run('validate', dev).stderr, /source\/config identity mismatch/);
   assert.match(run('seal', { TEST_NM: dev.TEST_NM }).stderr, /trace feature mismatch/);
   assert.match(run('seal', { ...dev, TEST_NM: env.TEST_NM }).stderr, /trace feature mismatch/);
-  const withoutTuning = dev.TEST_NM.replace(/.*_kr_dev_live_tuning_build_marker/, '');
-  assert.match(run('seal', { ...dev, TEST_NM: withoutTuning }).stderr, /live tuning feature mismatch/);
-  assert.match(run('seal', { TEST_NM: env.TEST_NM + '\n0000 T _kr_dev_live_tuning_build_marker' }).stderr,
-    /live tuning feature mismatch/);
   const sealed = run('seal', dev);
   assert.equal(sealed.status, 0, sealed.stderr);
-  assert.deepEqual(manifest().rust.features, ['dev-frame-trace', 'dev-live-tuning']);
+  assert.deepEqual(manifest().rust.features, ['dev-frame-trace']);
   assert.match(run('validate').stderr, /source\/config identity mismatch/);
   const validated = run('validate', dev);
   assert.equal(validated.status, 0, validated.stderr);
-  assert.match(run('validate', { ...dev, TEST_NM: withoutTuning }).stderr, /live tuning feature mismatch/);
   fs.unlinkSync(reader);
   const absent = run('validate', dev); assert.notEqual(absent.status, 0); assert.match(absent.stderr, /ENOENT/);
 });
 
 test('iOS tuning owner seeds delayed initialization and fences readiness and receipts by session', () => {
   const swift = fs.readFileSync(path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
+  const shipped = withoutSwiftDebug(swift);
+  for (const call of ['Function("devTuningAvailable")', 'AsyncFunction("getDevTuningOwner")',
+    'AsyncFunction("applyDevTuning")', 'kr_apply_dev_tuning(', 'kr_copy_error(', 'self.drainDevTuning()',
+    'self.publishDevTuningOwner(ready: true)', 'owner?.seedDevTuning(lastDevTuning)', 'tuning?.finish("disposed")']) {
+    assert.ok(shipped.includes(call), call);
+  }
+  assert.doesNotMatch(shipped, /Function\("(?:frameTraceAvailable|exportFrameTrace|copyLayout|startRotationTrace)"|kr_frame_trace_render/);
   const attach = swift.slice(swift.indexOf('override func didMoveToWindow('), swift.indexOf('override func layoutSubviews('));
   assert.match(attach, /owner\?\.dispose\(\); owner = nil[\s\S]*?session &\+= 1[\s\S]*?publishDevTuningOwner\(ready: false\)/);
   assert.match(attach, /if let lastDevTuning \{ owner\?\.seedDevTuning\(lastDevTuning\) \}[\s\S]*?refresh\(\)/);
@@ -1062,17 +1062,32 @@ test('device Rust uses release optimization without changing host dev profile', 
   assert.doesNotMatch(source, /CARGO_PROFILE_DEV_OPT_LEVEL/);
 });
 
-test('only iOS development selects trace and live tuning and its source, artifact and Cargo keys differ', t => {
+test('all-build renderer has no live tuning feature prerequisite and uses the original neutral shader path', () => {
+  const read = file => fs.readFileSync(path.join(repo, 'native/lyrics-renderer', file), 'utf8');
+  assert.doesNotMatch(read('Cargo.toml'), /dev-live-tuning/);
+  for (const file of ['lib', 'ffi', 'gpu', 'motion', 'appearance', 'style_timing', 'scene', 'typography', 'dev_tuning']) {
+    assert.doesNotMatch(read('src/' + file + '.rs'), /dev-live-tuning|kinesync_development_build/, file);
+  }
+  const gpu = read('src/gpu.rs');
+  assert.match(gpu, /fn composite_source\(\) -> &'static str \{\s*include_str!\("composite.wgsl"\)\s*\}/);
+  const shader = read('src/composite.wgsl');
+  assert.match(shader, /@binding\(7\) var<uniform> tint: LyricTint/);
+  const neutral = shader.replace(/\/\* DEV_TUNING_BEGIN \*\/[\s\S]*?\/\* DEV_TUNING_END \*\//g, '');
+  assert.equal(crypto.createHash('sha256').update(neutral).digest('hex'),
+    '1a41bace61845580713269a071d3b3ad28b697dbea7914f0a204fbd55776a38a');
+  const android = fs.readFileSync(path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/cpp/CMakeLists.txt'), 'utf8');
+  for (const name of ['kr_dev_tuning_available', 'kr_apply_dev_tuning']) assert.ok(android.includes('-Wl,-u,' + name));
+});
+
+test('only iOS development selects trace and its source, artifact and Cargo keys differ', t => {
   const { effectiveRust } = require('../ios-dev-ci/rust-device.cjs');
   assert.deepEqual(config.rust.features, []);
   assert.deepEqual(effectiveRust(config, 'release').features, []);
-  assert.deepEqual(effectiveRust(config, 'development').features, ['dev-frame-trace', 'dev-live-tuning']);
+  assert.deepEqual(effectiveRust(config, 'development').features, ['dev-frame-trace']);
   assert.throws(() => effectiveRust(config, 'debug'), /Invalid KINESYNC_IOS_BUILD_KIND/);
   const bad = structuredClone(config);
-  for (const feature of ['dev-frame-trace', 'dev-live-tuning']) {
-    bad.rust.features = [feature];
-    assert.throws(() => effectiveRust(bad, 'release'), /development-only/);
-  }
+  bad.rust.features = ['dev-frame-trace'];
+  assert.throws(() => effectiveRust(bad, 'release'), /development-only/);
   assert.match(workflow, /KINESYNC_IOS_BUILD_KIND: development/);
   assert.match(release, /KINESYNC_IOS_BUILD_KIND: release/);
   assert.doesNotMatch(release, /KINESYNC_IOS_BUILD_KIND: development/);
@@ -1157,8 +1172,10 @@ test('Apple proof lane isolation, exact profile and fail closed marker fixtures'
   const root = '/tmp/proof runner/owned';
   const lanes = p.lanes(root, env, '/SDK');
   assert.deepEqual(lanes.map(l => [l.name, l.env.KINESYNC_RUST_BUILD_KIND, l.features]),
-    [['release-with-features', 'release', ['dev-frame-trace', 'dev-live-tuning']],
+    [['release-with-features', 'release', ['dev-frame-trace']],
      ['development-without-features', 'development', []]]);
+  assert.deepEqual(lanes[0].args.slice(-2), ['--features', 'dev-frame-trace']);
+  assert.ok(!lanes[1].args.includes('--features'));
   for (const lane of lanes) {
     assert.notEqual(lane.env.CARGO_TARGET_DIR, env.CARGO_TARGET_DIR);
     assert.ok(lane.env.CARGO_TARGET_DIR.startsWith(root + '/'));
@@ -1171,17 +1188,15 @@ test('Apple proof lane isolation, exact profile and fail closed marker fixtures'
     assert.ok(lane.args.includes('--locked'));
     assert.ok(lane.args.includes('aarch64-apple-ios'));
   }
-  const negativeExpected = {kind: 'release', features: []};
-  const positiveExpected = {kind: 'development', features: ['dev-live-tuning', 'dev-frame-trace']};
-  assert.throws(() => p.checkMarkers(' _kr_render\n', {}, negativeExpected), /normal|missing/i);
-  const normal = Object.fromEntries(p.normalMarkers.map(s => [s, true]));
-  const nm = ['kr_render', 'kr_dev_tuning_available', 'kr_apply_dev_tuning'].map(s => '000 T _' + s).join('\n');
-  p.checkMarkers(nm, normal, negativeExpected);
-  assert.throws(() => p.checkMarkers(nm, {...normal, LyricTint: true}, negativeExpected), /tuning/i);
-  assert.throws(() => p.checkMarkers(nm, normal, positiveExpected), /marker/i);
-  const positive = {...normal, ...Object.fromEntries(p.tuningMarkers.map(s => [s, true]))};
-  p.checkMarkers(nm + '\n000 T _kr_dev_live_tuning_build_marker\n000 T _kr_frame_trace_build_marker', positive, positiveExpected);
-  assert.throws(() => p.checkMarkers(nm + '\n000 T _kr_dev_live_tuning_build_marker', normal, negativeExpected), /marker/i);
+  const release = {kind: 'release', features: []};
+  const development = p.developmentIdentity();
+  assert.deepEqual(development, {kind: 'development', features: ['dev-frame-trace']});
+  const normal = Object.fromEntries(p.normalMarkers.map(marker => [marker, true]));
+  const nm = '000 T _kr_render';
+  p.checkMarkers(nm, normal, release);
+  assert.throws(() => p.checkMarkers(' U _kr_render', normal, release), /missing/i);
+  assert.throws(() => p.checkMarkers(nm, normal, development), /marker/i);
+  p.checkMarkers(nm + '\n000 T _kr_frame_trace_build_marker', normal, development);
 });
 
 test('Apple proof map metadata is separate and indexed maps fail closed', () => {
@@ -1198,7 +1213,7 @@ test('Apple proof map metadata is separate and indexed maps fail closed', () => 
   assert.equal(p.classify('main.map', Buffer.from(JSON.stringify(map))), 'sourcemap');
 });
 
-test('Diagnostic capture preserves exact bytes before unchanged marker failure', () => {
+test('Diagnostic capture preserves exact bytes before renderer provenance checks', () => {
   const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
   // Retained real filesystem fixtures. Native tools are injected, not Apple execution proof.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-capture-retained-'));
@@ -1216,16 +1231,10 @@ test('Diagnostic capture preserves exact bytes before unchanged marker failure',
   const out = path.join(root, 'exact-linked-bytes');
   assert.deepEqual(fs.readFileSync(path.join(out, 'linked-executable')), fs.readFileSync(image));
   assert.deepEqual(fs.readFileSync(path.join(out, 'development-positive.a')), fs.readFileSync(archive));
-  assert.equal(result.commands.length, 3);
+  assert.equal(result.commands.length, 1);
   assert.ok(result.commands.every(c => c.status === 'success' && c.bytes > 0));
-  assert.deepEqual(commands[0][1].slice(0, 4), ['llvm-objdump', '--arch=arm64', '--disassemble', '--demangle']);
+  assert.deepEqual(commands[0][1].slice(0, 4), ['otool', '-arch', 'arm64', '-l']);
   assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'capture.json'))).identity.source, identity.source);
-  const found = Object.fromEntries([...p.normalMarkers, ...p.tuningMarkers].map(m => [m, true]));
-  found['kinesync-rust-lyrics-12-parameters'] = false;
-  const nm = ['kr_render', 'kr_dev_tuning_available', 'kr_apply_dev_tuning',
-    'kr_dev_live_tuning_build_marker', 'kr_frame_trace_build_marker'].map(s => '000 T _' + s).join('\n');
-  assert.throws(() => p.checkMarkers(nm, found, {kind: 'development',
-    features: ['dev-live-tuning', 'dev-frame-trace']}), /Tuning content mismatch/);
   assert.ok(fs.existsSync(path.join(out, 'capture.json')));
   assert.throws(() => p.captureLinkedEvidence(root, image, archive, identity, execute), /EEXIST/);
   const wrong = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-capture-wrong-retained-'));
@@ -1240,11 +1249,11 @@ test('Diagnostic capture preserves exact bytes before unchanged marker failure',
     }), /tool capture failed/);
   const failedManifest = JSON.parse(fs.readFileSync(path.join(failed, 'exact-linked-bytes/capture.json')));
   assert.equal(failedManifest.files.length, 2);
-  assert.equal(failedManifest.commands.length, 3);
+  assert.equal(failedManifest.commands.length, 1);
   assert.ok(failedManifest.commands.every(c => c.status === 'failure' && c.exit === 9));
   const source = fs.readFileSync(path.join(repo, 'scripts/ios-dev-ci/apple-tuning-proof.cjs'), 'utf8');
   const body = source.slice(source.indexOf('function packageInventory()'));
-  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('checkLinkedMarkers('));
+  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('verifyLinkedCapture('));
   assert.match(workflow, /if: always\(\) && steps.plan.outcome == 'success'[\s\S]*name: ios-development-ci-evidence[\s\S]*path: \$\{\{ steps.plan.outputs.path-evidence \}\}/);
 });
 
@@ -1301,8 +1310,9 @@ test('Apple proof real ZIP/filesystem fixtures preserve map metadata and bind ac
   const archive = path.join(root, 'liblyrics_renderer.a');
   fs.writeFileSync(archive, 'archive fixture');
   const hash = crypto.createHash('sha256').update('archive fixture').digest('hex');
-  const link = '[ 12] ' + archive + '(renderer.rcgu.o)\n0x1000 0x10 [ 12] _kr_apply_dev_tuning\n';
+  const link = '[ 12] ' + archive + '(renderer.rcgu.o)\n0x1000 0x10 [ 12] _kr_render\n';
   assert.equal(p.linkedArchive(link, hash).sha256, hash);
+  assert.throws(() => p.linkedArchive(link.replace('_kr_render', '_kr_apply_dev_tuning'), hash), /differs/);
   assert.throws(() => p.linkedArchive(link, 'unused-positive-hash'), /differs/);
   assert.throws(() => p.linkedArchive(link.replace('[ 12] _kr_', '[ 13] _kr_'), hash), /differs/);
   assert.throws(() => p.inventoryZip(path.join(root, 'missing.ipa'), p.owned(path.join(root, 'missing-output'))));
@@ -1319,7 +1329,7 @@ test('Apple proof records inline/missing/external maps without sanitizing and re
   assert.equal(refs[3].kind, 'outside-root');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apple-cargo-retained-'));
   const file = path.join(root, 'cargo.log');
-  const lane = {name: 'release-with-features', kind: 'release', features: ['dev-live-tuning']};
+  const lane = {name: 'release-with-features', kind: 'release', features: ['dev-frame-trace']};
   const artifact = {reason: 'compiler-artifact', package_id: 'renderer-id', target: {name: 'lyrics_renderer'},
     filenames: ['/isolated/liblyrics_renderer.a'], features: lane.features, fresh: false};
   const script = {reason: 'build-script-executed', package_id: 'renderer-id', cfgs: []};
@@ -1334,23 +1344,18 @@ test('Apple proof records inline/missing/external maps without sanitizing and re
   assert.throws(() => p.cargoEvidence(file, lane, '/unused/liblyrics_renderer.a'), /artifact/);
 });
 
-test('Apple proof correction independent identity and feature matrix (synthetic symbols)', () => {
+test('Apple archive and linked renderer retain normal shaders and match trace to features in both build kinds', () => {
   const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
-  const base = ['kr_render', 'kr_dev_tuning_available', 'kr_apply_dev_tuning'];
-  const normal = Object.fromEntries(p.normalMarkers.map(s => [s, true]));
-  for (const kind of ['release', 'development']) for (const live of [false, true]) for (const trace of [false, true]) {
-    const features = [...(live ? ['dev-live-tuning'] : []), ...(trace ? ['dev-frame-trace'] : [])];
-    const expected = {kind, features};
-    const tuning = kind === 'development' && live;
-    const symbols = base.concat(tuning ? ['kr_dev_live_tuning_build_marker'] : [], trace ? ['kr_frame_trace_build_marker'] : []);
-    const nm = symbols.map(s => '000 T _' + s).join('\n');
-    const contents = {...normal, ...Object.fromEntries(p.tuningMarkers.map(s => [s, tuning]))};
-    p.checkMarkers(nm, contents, expected);
-    assert.throws(() => p.checkMarkers(nm, {...contents, LyricTint: !tuning}, expected), /tuning/i);
-    const wrongTrace = trace ? nm.replace('000 T _kr_frame_trace_build_marker', '') : nm + '\n000 T _kr_frame_trace_build_marker';
-    assert.throws(() => p.checkMarkers(wrongTrace, contents, expected), /marker/i);
-    const wrongLive = tuning ? nm.replace('000 T _kr_dev_live_tuning_build_marker', '') : nm + '\n000 T _kr_dev_live_tuning_build_marker';
-    assert.throws(() => p.checkMarkers(wrongLive, contents, expected), /marker/i);
+  const normal = Object.fromEntries(p.normalMarkers.map(marker => [marker, true]));
+  for (const kind of ['release', 'development']) for (const trace of [false, true]) {
+    const expected = {kind, features: trace ? ['dev-frame-trace'] : []};
+    const base = '000 T _kr_render', traced = base + '\n000 T _kr_frame_trace_build_marker';
+    const nm = trace ? traced : base;
+    p.checkMarkers(nm, normal, expected);
+    assert.throws(() => p.checkMarkers(trace ? base : traced, normal, expected), /marker/i);
+    for (const marker of p.normalMarkers) {
+      assert.throws(() => p.checkMarkers(nm, {...normal, [marker]: false}, expected), /normal shader/);
+    }
   }
 });
 
@@ -1441,151 +1446,39 @@ console.log('cargo-ndk fixture');
   assert.equal(fs.existsSync(path.join(target, 'x86_64-linux-android/release/liblyrics_renderer.a')), false);
 });
 
-test('Linked compiled-contract correction cannot replace archive or package gates', () => {
+test('Renderer archive and package provenance gates are independent of tuning', () => {
   const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
   const source = fs.readFileSync(path.join(repo, 'scripts/ios-dev-ci/apple-tuning-proof.cjs'), 'utf8');
   const body = source.slice(source.indexOf('function packageInventory()'));
-  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('linkedSemantics('));
-  assert.ok(body.indexOf('linkedSemantics(') < body.indexOf('checkLinkedMarkers('));
+  assert.ok(body.indexOf('captureLinkedEvidence(') < body.indexOf('verifyLinkedCapture('));
+  assert.ok(body.indexOf('verifyLinkedCapture(') < body.indexOf('checkMarkers('));
   for (const gate of ['linkedArchive(', 'verifyPackagedExecutable(', 'inventoryZip(', 'walkArtifacts(',
     'Linked framework input mismatch', 'Linked executable proof mismatch', 'Linked source/run identity mismatch']) {
     assert.ok(body.includes(gate), gate);
   }
   assert.match(source, /function archiveEvidence\([\s\S]*?checkMarkers\(nm, markers, expected\)/);
-  assert.match(source, /function checkLinkedMarkers[\s\S]*?linkedProofs\.has\(semantic\)/);
-  assert.throws(() => p.checkLinkedMarkers('', {}, {}, {schema_value: 1, contract_length: 34,
-    contract: 'kinesync-rust-lyrics-12-parameters'}), /semantic proof required/);
+  assert.doesNotMatch(source, /attestLinkedCode|apple-tuning-arm64-template|kr_apply_dev_tuning|kr_dev_live_tuning_build_marker/);
   assert.throws(() => p.linkedMachO(Buffer.alloc(32)), /thin arm64/);
-  const template = require('../ios-dev-ci/apple-tuning-arm64-template.json');
-  assert.match(template.normalization, /^NONE/);
-  assert.equal(template.functions.parser.words.length, 298);
-  assert.equal(template.functions.apply.words.length, 1032);
-  assert.equal(template.provenance.executable_sha256, '8204d59beb4c119fad0261e87018a1211cb893a7cae88dec2957738d8be206ea');
 });
 
-test('Actual retained linked image and coherent semantic mutants',
+test('Retained linked platform, command, hash and archive provenance mutations',
   {skip: !process.env.KINESYNC_RETAINED_LINKED_CAPTURE}, () => {
   const p = require('../ios-dev-ci/apple-tuning-proof.cjs');
-  const template = require('../ios-dev-ci/apple-tuning-arm64-template.json');
   const root = process.env.KINESYNC_RETAINED_LINKED_CAPTURE;
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'capture.json'), 'utf8'));
   const original = fs.readFileSync(path.join(root, 'linked-executable'));
-  assert.equal(crypto.createHash('sha256').update(original).digest('hex'), template.provenance.executable_sha256);
-  // Full positive uses real captured Apple output and byte hashes, not a generated oracle.
-  const proof = p.linkedSemantics(path.join(root, 'linked-executable'), root, manifest.identity);
-  assert.equal(proof.normalization, 'NONE');
-  const symbolLines = [];
-  const instructionLines = [];
-  // Stream >1 GB captured disassembly without reading it into a single JS string.
-  function forLines(file, callback) {
-    const fd = fs.openSync(file, 'r'), buf = Buffer.alloc(1024 * 1024);
-    let pending = '';
-    try {
-      for (;;) {
-        const n = fs.readSync(fd, buf, 0, buf.length, null);
-        if (!n) break;
-        const a = (pending + buf.toString('utf8', 0, n)).split('\n'); pending = a.pop();
-        for (const line of a) callback(line);
-      }
-      if (pending) callback(pending);
-    } finally { fs.closeSync(fd); }
-  }
-  forLines(path.join(root, 'all-symbols.txt'), line => {
-    if (/lyrics_renderer.*dev_tuning.*Revision5parse| _kr_/.test(line)) symbolLines.push(line);
-  });
-  forLines(path.join(root, 'arm64-disassembly.txt'), line => {
-    const m = /^([a-f0-9]+): ([a-f0-9]{8})\s/.exec(line);
-    if (m && Object.values(template.functions).some(f => parseInt(m[1], 16) >= f.address &&
-      parseInt(m[1], 16) < f.address + f.words.length * 4)) instructionLines.push(line);
-  });
-  p.attestLinkedCode(original, symbolLines, instructionLines);
+  p.verifyLinkedCapture(path.join(root, 'linked-executable'), root, manifest.identity);
   const mutant = Buffer.from(original);
-  const image = p.linkedMachO(original);
-  const sectionOffset = address => {
-    const s = image.sections.find(s => address >= s.address && address + 4 <= s.address + s.size);
-    assert.ok(s); return s.offset + address - s.address;
-  };
-  let rejected = 0;
-  const cases = [
-    ['parser entry bypass', 0x10211c5e8], ['schema immediate', 0x10211c71c, 0x400],
-    ['schema reject polarity', 0x10211c720, 1], ['contract length', 0x10211c728, 0x400],
-    ['length reject target', 0x10211c72c], ['contract input pointer', 0x10211c730],
-    ['contract first pair load', 0x10211c734], ['contract second pair load', 0x10211c738],
-    ['contract tail width/offset', 0x10211c73c],
-    ...Array.from({length: 16}, (_, i) => ['contract chunk immediate ' + i, 0x10211c740 + 4 * (i + Math.floor(i / 4))]),
-    ...Array.from({length: 34}, (_, i) => {
-      const halfword = Math.floor(i / 2);
-      const address = halfword === 16 ? 0x10211c790 :
-        0x10211c740 + 4 * (halfword + Math.floor(halfword / 4));
-      return ['contract byte ' + i, address, i % 2 ? 0x2000 : 0x20];
-    }),
-    ['ccmp NZCV', 0x10211c764, 1], ['ccmp condition', 0x10211c764, 0x1000],
-    ['first cmp operand', 0x10211c750], ['first ccmp condition/NZCV', 0x10211c764],
-    ['second ccmp condition/NZCV', 0x10211c778], ['third ccmp condition/NZCV', 0x10211c78c],
-    ['contract tail', 0x10211c790], ['tail ccmp', 0x10211c794],
-    ['contract accept branch', 0x10211c798, 1], ['reject construction', 0x10211c79c],
-    ['rejection text address', 0x10211c7b8], ['rejection text length', 0x10211c7c4],
-    ['Err discriminant', 0x10211c7d8], ['Err store', 0x10211c7dc],
-    ['parser return edge', 0x10211c8d0], ['sequence validation', 0x10211c8dc],
-    ['caller entry bypass', 0x102132024], ['caller hidden result', 0x102132124],
-    ['caller input bytes', 0x102132128], ['caller input length', 0x10213212c],
-    ['caller parse target', 0x102132130], ['caller result read', 0x102132134],
-    ['caller Err test', 0x102132138], ['caller Err edge', 0x10213213c],
-    ['caller failure reporting', 0x102132338], ['caller failure branch', 0x10213233c],
-    ['caller reject return', 0x1021320e8], ['helper code mutation', 0x102134238],
-  ];
-  for (const [name, address, mask = 0x20] of cases) {
-    const off = sectionOffset(address), saved = mutant.readUInt32LE(off);
-    const changed = (saved ^ mask) >>> 0;
-    mutant.writeUInt32LE(changed, off);
-    // Coherent changed tool instruction plus changed raw image, not just stale output/hash.
-    const changedLines = instructionLines.map(line => line.startsWith(address.toString(16) + ':') ?
-      line.replace(/: [a-f0-9]{8}/, ': ' + changed.toString(16).padStart(8, '0')) : line);
-    assert.throws(() => p.attestLinkedCode(mutant, symbolLines, changedLines), /Semantic/i, name);
-    // A literal pasted elsewhere cannot rescue mutated control flow.
-    if (name === 'schema immediate') {
-      assert.throws(() => p.attestLinkedCode(Buffer.concat([mutant,
-        Buffer.from('kinesync-rust-lyrics-12-parameters')]), symbolLines, changedLines), /Semantic/i);
-    }
-    mutant.writeUInt32LE(saved, off); rejected++;
-  }
-  for (const key of Object.keys(template.symbols)) {
-    assert.throws(() => p.attestLinkedCode(original,
-      symbolLines.filter(line => !line.endsWith(' ' + key)), instructionLines), /Semantic/i);
-    rejected++;
-  }
-  const parser = Object.keys(template.symbols).find(s => s.includes('Revision5parse'));
-  for (const [name, syms, instructions] of [
-    ['unrelated correct decoy parser', [...symbolLines, '0000000102000000 t ' + parser.replace('Csf5kMgJnRf4d', 'DEC0Y')], instructionLines],
-    ['duplicate parser', [...symbolLines, symbolLines.find(l => l.endsWith(' ' + parser))], instructionLines],
-    ['wrong parser address', symbolLines.map(l => l.endsWith(' ' + parser) ? l.replace(/^[a-f0-9]+/, '0000000102000000') : l), instructionLines],
-    ['missing instruction', symbolLines, instructionLines.slice(1)],
-    ['duplicate instruction', symbolLines, [instructionLines[0], ...instructionLines]],
-    ['unrelated instruction constants', symbolLines, instructionLines.map(l => l.replace(/^[a-f0-9]+:/, '102000000:'))],
-    ['undefined export', symbolLines.map(l => l.endsWith(' _kr_apply_dev_tuning') ? l.replace(' T ', ' U ') : l), instructionLines],
-  ]) { assert.throws(() => p.attestLinkedCode(original, syms, instructions), /Semantic/i, name); rejected++; }
-  const rejectText = Buffer.from(template.rejection.text), rejectAt = original.indexOf(rejectText);
-  assert.ok(rejectAt >= 0); mutant[rejectAt] ^= 1;
-  assert.throws(() => p.attestLinkedCode(mutant, symbolLines, instructionLines), /rejection data/i);mutant[rejectAt] ^= 1;rejected++;
   for (const [at, value] of [[0, 0], [4, 0x1000007], [8, 2], [12, 1], [16, 0xffffffff], [20, 0xffffffff]]) {
     const saved = mutant.readUInt32LE(at);mutant.writeUInt32LE(value, at);
-    assert.throws(() => p.attestLinkedCode(mutant, symbolLines, instructionLines), /Mach-O/i);
-    mutant.writeUInt32LE(saved, at);rejected++;
+    assert.throws(() => p.linkedMachO(mutant), /Mach-O/i);
+    mutant.writeUInt32LE(saved, at);
   }
-  const nm = Object.keys(template.symbols).filter(s => s.startsWith('_kr_')).map(s => '000 T ' + s).join('\n');
-  const found = Object.fromEntries([...p.normalMarkers, ...p.tuningMarkers].map(s => [s, true]));
-  const expected = {kind: 'development', features: ['dev-live-tuning', 'dev-frame-trace']};
-  for (const literal of [true, false]) p.checkLinkedMarkers(nm,
-    {...found, 'kinesync-rust-lyrics-12-parameters': literal}, expected, proof);
-  for (const marker of [...p.normalMarkers, ...p.tuningMarkers].filter(s => s !== 'kinesync-rust-lyrics-12-parameters')) {
-    assert.throws(() => p.checkLinkedMarkers(nm, {...found, [marker]: false}, expected, proof), /shader|content/i);rejected++;
-  }
-  assert.throws(() => p.checkLinkedMarkers(nm, found, {kind: 'release', features: []}, proof), /marker|content/);rejected++;
-  assert.throws(() => p.linkedSemantics(path.join(root, 'linked-executable'), root,
-    {...manifest.identity, source: '0'.repeat(40)}), /identity mismatch/);rejected++;
+  assert.throws(() => p.verifyLinkedCapture(path.join(root, 'linked-executable'), root,
+    {...manifest.identity, source: '0'.repeat(40)}), /identity mismatch/);
   for (const key of Object.keys(manifest.identity)) {
-    assert.throws(() => p.linkedSemantics(path.join(root, 'linked-executable'), root,
-      {...manifest.identity, [key]: 'mismatch'}), /identity mismatch/);rejected++;
+    assert.throws(() => p.verifyLinkedCapture(path.join(root, 'linked-executable'), root,
+      {...manifest.identity, [key]: 'mismatch'}), /identity mismatch/);
   }
   function manifestMutant(name, mutate) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semantic-' + name + '-retained-'));
@@ -1594,8 +1487,8 @@ test('Actual retained linked image and coherent semantic mutants',
     for (const c of changed.commands) c.args[c.args.length - 1] = path.join(dir, 'linked-executable');
     mutate(changed);
     fs.writeFileSync(path.join(dir, 'capture.json'), JSON.stringify(changed));
-    assert.throws(() => p.linkedSemantics(path.join(dir, 'linked-executable'), dir, changed.identity),
-      /semantic|captured bytes/i, name);rejected++;
+    assert.throws(() => p.verifyLinkedCapture(path.join(dir, 'linked-executable'), dir, changed.identity),
+      /capture/i, name);
   }
   manifestMutant('missing-tool', m => m.commands.pop());
   manifestMutant('failed-tool', m => m.commands[0].status = 'failure');
@@ -1611,8 +1504,8 @@ test('Actual retained linked image and coherent semantic mutants',
     if (original.readUInt32LE(loadOffset) === 0x32) {
       const platform = loadOffset + 8, saved = mutant.readUInt32LE(platform);
       mutant.writeUInt32LE(7, platform);
-      assert.throws(() => p.attestLinkedCode(mutant, symbolLines, instructionLines), /platform/i);
-      mutant.writeUInt32LE(saved, platform);rejected++;
+      assert.throws(() => p.linkedMachO(mutant), /platform/i);
+      mutant.writeUInt32LE(saved, platform);
     }
     loadOffset += original.readUInt32LE(loadOffset + 4);
   }
@@ -1621,19 +1514,17 @@ test('Actual retained linked image and coherent semantic mutants',
   const archiveResult = JSON.parse(fs.readFileSync(path.join(archiveRoot, 'apple-tuning/result.json')));
   const archiveCases = [
     [path.join(root, 'development-positive.a'), path.join(archiveRoot, 'apple-tuning/development-positive/symbols.txt'), archiveResult.positive],
-    ...archiveResult.negative.map(lane => [path.join(archiveRoot, 'apple-tuning', lane.lane, 'liblyrics_renderer.a'),
+    ...archiveResult.profiles.map(lane => [path.join(archiveRoot, 'apple-tuning', lane.lane, 'liblyrics_renderer.a'),
       path.join(archiveRoot, 'apple-tuning', lane.lane, 'symbols.txt'), lane]),
   ];
   for (const [library, symbolFile, record] of archiveCases) {
     assert.equal(crypto.createHash('sha256').update(fs.readFileSync(library)).digest('hex'), record.sha256);
-    const markers = p.scan(library, [...p.normalMarkers, ...p.tuningMarkers]);
+    const markers = p.scan(library, p.normalMarkers);
     assert.deepEqual(markers, record.markers);
     p.checkMarkers(fs.readFileSync(symbolFile, 'utf8'), markers, record.expected);
-    for (const marker of p.tuningMarkers) {
+    for (const marker of p.normalMarkers) {
       assert.throws(() => p.checkMarkers(fs.readFileSync(symbolFile, 'utf8'),
-        {...markers, [marker]: !markers[marker]}, record.expected), /content/);rejected++;
+        {...markers, [marker]: !markers[marker]}, record.expected), /normal shader/);
     }
   }
-  p.attestLinkedCode(original, symbolLines, instructionLines);
-  console.log('Retained actual image and three real archive lanes PASS, coherent negative cases rejected: ' + rejected);
 });

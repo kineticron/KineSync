@@ -361,7 +361,6 @@ impl FollowScroll {
         }
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn relocate_tuned_follow(&mut self, delta: f64) {
         // These are absolute coordinates. AMLL's spring segments are relative
         // to target, so their timing, velocity and offsets travel together.
@@ -371,12 +370,10 @@ impl FollowScroll {
         self.from += delta;
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn manual_in_motion(&self) -> bool {
         self.dragging || self.fling_velocity != 0.0 || self.settling
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn relocate_tuned_manual(
         &mut self,
         position: f64,

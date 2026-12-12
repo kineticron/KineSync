@@ -243,6 +243,67 @@ test('owner readiness replays the latest revision after a zero-size attach and a
   assert.deepEqual(diagnostics, []);
 });
 
+test('tuning stays internal to the renderer with no app route, editor, settings action or public UI export', () => {
+  const root = path.join(__dirname, '../../ExpoLyrics');
+  const view = 'components/lyrics/rust/rust-lyrics-view.tsx';
+  const client = 'lib/rust-lyrics-dev-tuning-client.ts';
+  for (const base of ['app', 'components', 'lib']) {
+    for (const entry of fs.readdirSync(path.join(root, base), { recursive: true })) {
+      const file = path.posix.join(base, entry.split(path.sep).join('/'));
+      if (!/\.[jt]sx?$/.test(file)) continue;
+      const source = fs.readFileSync(path.join(root, file), 'utf8');
+      if (file === view || file === client) {
+        assert.doesNotMatch(source, /^export .*\b(?:Tuning(?:Screen|Panel|Editor)|useDevTuning)\b/m);
+        assert.doesNotMatch(source, /(?:router\.|href=|Linking\.).*tuning/i);
+      } else {
+        assert.doesNotMatch(file, /tuning/i);
+        assert.doesNotMatch(source, /devTuning|live[_-]tuning|lyrics[_-]tuning|tuning(?:Screen|Panel|Editor)|\/tuning\b/i, file);
+      }
+    }
+  }
+});
+
+test('renderer hook is idle without configuration and fences transport by lifecycle in both builds', async () => {
+  const { stripTypeScriptTypes } = require('node:module');
+  const source = fs.readFileSync(path.join(__dirname, '../../ExpoLyrics/components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
+  const hook = source.slice(source.indexOf('function useDevTuning('), source.indexOf('\n}', source.indexOf('function useDevTuning(')) + 2);
+  const code = stripTypeScriptTypes(hook).replace("import('@/lib/rust-lyrics-dev-tuning-client')", 'loadClient()');
+  assert.match(source, /const devTuningSupported = Platform.OS === 'ios' && api\?\.devTuningAvailable\?\.\(\) === true/);
+  for (const debug of [false, true]) for (const endpoint of [undefined, 'https://tuning.invalid']) {
+    const events = [];
+    const view = { applyDevTuning() {}, getDevTuningOwner: async () => ({ ready: true, session: 1 }) };
+    const native = { current: view };
+    let cleanup;
+    const app = { currentState: 'active', addEventListener() {
+      events.push('subscribe');
+      return { remove() { events.push('remove'); } };
+    } };
+    const loadClient = async () => {
+      events.push('load');
+      return { connectRustLyricsDevTuning(options) {
+        assert.equal(options.endpoint, endpoint);
+        events.push('connect');
+        return { setOwner() {}, stop() { events.push('stop'); } };
+      } };
+    };
+    const useTuning = new Function('useState', 'useRef', 'useCallback', 'useEffect', 'AppState', 'process', '__DEV__', 'loadClient',
+      code + '\nreturn useDevTuning;')(
+      () => [view, () => {}], () => ({}), fn => fn, effect => { cleanup = effect(); },
+      app, { env: { EXPO_PUBLIC_RUST_LIVE_TUNING_URL: endpoint } }, debug, loadClient);
+    const binding = useTuning(native, true, true);
+    await new Promise(resolve => setImmediate(resolve));
+    cleanup?.();
+    if (!endpoint) {
+      assert.equal(binding.ref, native);
+      assert.equal(binding.onOwnerChange, undefined);
+      assert.deepEqual(events, []);
+    } else {
+      assert.equal(typeof binding.onOwnerChange, 'function');
+      assert.deepEqual(events, ['subscribe', 'load', 'connect', 'remove', 'stop']);
+    }
+  }
+});
+
 test('same-epoch native ref remount uses the replacement readiness and fences retired callbacks', async t => {
   const { connectRustLyricsDevTuning } = await import('../../ExpoLyrics/lib/rust-lyrics-dev-tuning-client.ts');
   const ts = createRequire(path.join(__dirname, '../../ExpoLyrics/package.json'))('typescript');

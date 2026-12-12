@@ -12,4 +12,5 @@ target_include_directories(kinesync_rust_lyrics PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../../native/lyrics-renderer/include)
 target_link_libraries(kinesync_rust_lyrics lyrics_renderer android log m dl)
 # 16 KB page alignment for Android 15+.
-target_link_options(kinesync_rust_lyrics PRIVATE -Wl,-z,max-page-size=16384)
+target_link_options(kinesync_rust_lyrics PRIVATE -Wl,-z,max-page-size=16384
+  -Wl,-u,kr_dev_tuning_available -Wl,-u,kr_apply_dev_tuning)

@@ -1,14 +1,7 @@
 //! Source-equivalent Spicy/AMLL timing math (AGPL-3.0-only source helpers).
 //! Live integration is controlled by the separately measured appearance policy.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(
-    all(kinesync_development_build, feature = "dev-live-tuning"),
-    derive(Deserialize)
-)]
-#[cfg_attr(
-    all(kinesync_development_build, feature = "dev-live-tuning"),
-    serde(default, deny_unknown_fields)
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct VisualTiming {
     pub spicy_emphasis_end_lead_ms: f64,
     pub spicy_row_opacity_ms: f64,
@@ -656,7 +649,6 @@ mod tests {
         }
         eprintln!("source AMLL maximum numeric delta: {max_delta}");
     }
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
     fn tuned_timing_changes_presentation_with_fixed_source_intervals() {
         let spec = WordSpec {

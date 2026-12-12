@@ -83,11 +83,8 @@ struct Engine {
     scale: f32,
     metrics: Metrics,
     scroll: FollowScroll,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     tuning: crate::dev_tuning::DevRenderTuning,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     tuning_sequence: u64,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     tuning_handoff: bool,
     appearance: crate::appearance::AppearanceState,
     /// Skia `following`: manual touch owns the viewport until explicitly resumed.
@@ -101,18 +98,13 @@ struct Engine {
 #[cfg(test)]
 struct TestSurface(
     Option<SurfaceRenderer>,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     Option<crate::gpu::OffscreenContent>,
 );
 
 #[cfg(test)]
 impl TestSurface {
     fn new(surface: Option<SurfaceRenderer>) -> Self {
-        Self(
-            surface,
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-            None,
-        )
+        Self(surface, None)
     }
 
     fn resize_with_transition(
@@ -122,7 +114,6 @@ impl TestSurface {
         scale: f32,
         carry_transition: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         if let Some(offscreen) = &mut self.1 {
             return offscreen.resize(width, height, scale, carry_transition);
         }
@@ -330,11 +321,8 @@ pub unsafe extern "C" fn kr_create(layer: *mut c_void, width: u32, height: u32, 
                     instance, surface, width, height, scale,
                 ))?;
                 Ok(Engine {
-                    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                     tuning: Default::default(),
-                    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                     tuning_sequence: 0,
-                    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                     tuning_handoff: false,
                     scroll: FollowScroll::default(),
                     appearance: crate::appearance::AppearanceState::default(),
@@ -1466,25 +1454,20 @@ fn layout_key(
         track_id, lines, settings, width, height, scale, credits,
     )
     .map_err(|error| error.to_string())?;
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     if geometry != Default::default() {
         use sha2::Digest;
         let effective = serde_json::to_vec(&geometry).map_err(|error| error.to_string())?;
         return Ok(format!("{key}:{:x}", sha2::Sha256::digest(effective)));
     }
-    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-    let _ = geometry;
     Ok(key)
 }
 
-#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
 enum TuningPose {
     Follow(f64),
     Return(ReturnAnchor),
     Manual { position: f64, target_delta: f64 },
 }
 
-#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
 impl TuningPose {
     fn prepare(
         engine: &Engine,
@@ -1545,37 +1528,20 @@ impl Engine {
         &self,
         style: crate::typography::Style,
     ) -> crate::typography::GeometryTuning {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-        return self.tuning.geometry(style);
-        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-        {
-            let _ = style;
-            Default::default()
-        }
+        self.tuning.geometry(style)
     }
 
     fn carry_tuning_transition(&self) -> bool {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-        {
-            self.tuning_handoff
-                && !self.reduce_motion
-                && self.content_update != ContentUpdate::Clear
-        }
-        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-        {
-            false
-        }
+        self.tuning_handoff && !self.reduce_motion && self.content_update != ContentUpdate::Clear
     }
 
     fn hit_waits_for_present(&self) -> bool {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         if self.tuning_handoff {
             return true;
         }
         self.crossfading || self.content_update == ContentUpdate::Fade
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     fn apply_tuning(
         &mut self,
         revision: crate::dev_tuning::Revision,
@@ -1714,10 +1680,7 @@ impl Engine {
     fn finish_content_frame(&mut self, blending: bool) {
         self.content_update = ContentUpdate::Keep;
         self.crossfading = blending;
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-        {
-            self.tuning_handoff &= blending;
-        }
+        self.tuning_handoff &= blending;
     }
 
     fn submit_prepared_frame<T, R>(
@@ -1978,15 +1941,11 @@ fn render(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kr_dev_tuning_available() -> bool {
-    cfg!(all(kinesync_development_build, feature = "dev-live-tuning"))
+    true
 }
 
-#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn kr_dev_live_tuning_build_marker() {}
-
 /// # Safety
-/// When enabled, bytes must reference length readable bytes for this call.
+/// Bytes must reference length readable bytes for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kr_apply_dev_tuning(
     handle: u64,
@@ -1995,37 +1954,29 @@ pub unsafe extern "C" fn kr_apply_dev_tuning(
     bytes: *const u8,
     length: usize,
 ) -> i32 {
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
+    if bytes.is_null()
+        || length > crate::dev_tuning::MAX_BYTES
+        || !native_ms.is_finite()
+        || native_ms < 0.0
     {
-        if bytes.is_null()
-            || length > crate::dev_tuning::MAX_BYTES
-            || !native_ms.is_finite()
-            || native_ms < 0.0
-        {
-            error("Invalid tuning buffer or clock");
+        error("Invalid tuning buffer or clock");
+        return -1;
+    }
+    // SAFETY: caller provides a live buffer with the bounded length.
+    let revision = match crate::dev_tuning::Revision::parse(unsafe {
+        std::slice::from_raw_parts(bytes, length)
+    }) {
+        Ok(revision) if revision.sequence == sequence => revision,
+        Ok(_) => {
+            error("Tuning sequence disagrees with the envelope");
             return -1;
         }
-        // SAFETY: caller provides a live buffer with the bounded length.
-        let revision = match crate::dev_tuning::Revision::parse(unsafe {
-            std::slice::from_raw_parts(bytes, length)
-        }) {
-            Ok(revision) if revision.sequence == sequence => revision,
-            Ok(_) => {
-                error("Tuning sequence disagrees with the envelope");
-                return -1;
-            }
-            Err(message) => {
-                error(message);
-                return -1;
-            }
-        };
-        with(handle, |engine| engine.apply_tuning(revision, native_ms))
-    }
-    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-    {
-        let _ = (handle, sequence, native_ms, bytes, length);
-        3
-    }
+        Err(message) => {
+            error(message);
+            return -1;
+        }
+    };
+    with(handle, |engine| engine.apply_tuning(revision, native_ms))
 }
 
 #[unsafe(no_mangle)]
@@ -2215,11 +2166,8 @@ mod tests {
         let before_tap = scroll.sample(&command, 1000.0, true);
         assert!(before_tap > 0.0 && before_tap <= layout.max_scroll());
         let engine = Engine {
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             tuning: Default::default(),
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             tuning_sequence: 0,
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             tuning_handoff: false,
             timeline,
             lines: layout.lines().to_vec(),
@@ -2388,11 +2336,8 @@ mod tests {
             let mut timeline = Timeline::default();
             assert!(timeline.replace(1));
             let engine = Engine {
-                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                 tuning: Default::default(),
-                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                 tuning_sequence: 0,
-                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                 tuning_handoff: false,
                 timeline,
                 lines: layout.lines().to_vec(),
@@ -2861,20 +2806,15 @@ mod tests {
     }
 
     #[test]
-    fn dev_tuning_capability_matches_feature_and_disabled_apply_is_linkable() {
+    fn tuning_is_available_and_rejects_invalid_input() {
+        assert!(kr_dev_tuning_available());
+        let invalid = b"{}";
         assert_eq!(
-            kr_dev_tuning_available(),
-            cfg!(all(kinesync_development_build, feature = "dev-live-tuning"))
-        );
-        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-        // SAFETY: the unavailable stub never reads the pointer.
-        assert_eq!(
-            unsafe { kr_apply_dev_tuning(0, 1, 0.0, std::ptr::null(), 0) },
-            3
+            unsafe { kr_apply_dev_tuning(0, 1, 0.0, invalid.as_ptr(), invalid.len()) },
+            -1
         );
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
     fn dev_tuning_geometry_transaction_preserves_track_manual_anchor_and_cache() {
         use crate::dev_tuning::tests::message;
@@ -3009,7 +2949,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
     fn dev_tuning_does_not_cancel_fling_or_reanchor_after_each_sample() {
         use crate::dev_tuning::tests::message;
@@ -3031,7 +2970,6 @@ mod tests {
         assert!((first.offset - second.offset).abs() < 30.0);
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
     fn dev_tuning_keeps_a_return_deadline_and_effect_only_revisions_keep_layout() {
         use crate::dev_tuning::tests::message;
@@ -3106,7 +3044,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
     #[ignore = "requires a working Vulkan adapter for the resize and hit receipt proof"]
     fn dev_tuning_resize_keeps_the_presented_outgoing_and_guards_hits_through_retries() {

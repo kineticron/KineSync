@@ -51,7 +51,6 @@ pub struct AppearanceState {
     playing: bool,
 }
 impl AppearanceState {
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn retime(
         &mut self,
         timing: style_timing::VisualTiming,

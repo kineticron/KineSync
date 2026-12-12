@@ -44,7 +44,7 @@ function mountView(os, abiVersion = 12) {
     '@/store/playback-store': {},
     './static-lyrics-view': {},
     './rust-fps-overlay': {},
-  }, { __DEV__: abiVersion === 11 })('components/lyrics/rust/rust-lyrics-view.tsx').exports;
+  }, { process: { env: {} }, __DEV__: abiVersion === 11 })('components/lyrics/rust/rust-lyrics-view.tsx').exports;
   const { RustLyricsView } = loaded;
   const props = {
     active: true, demoInteractive: true, demoLyrics: [line], tapToSeekEnabled: true,

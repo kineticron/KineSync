@@ -10,8 +10,6 @@ const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
 const run = (cmd, args, options = {}) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 128 * 1024 * 1024, ...options });
 const normalMarkers = ['fn blur(', 'fn downsample(', 'fn reconstructed(', '@fragment fn fs_main('];
-const tuningMarkers = ['DEV_TUNING_BEGIN', 'LyricTint', '@group(0) @binding(7) var<uniform> tint',
-  'kinesync-rust-lyrics-12-parameters', 'Incompatible tuning schema or renderer contract'];
 const jsMarkers = ['connectRustLyricsDevTuning', 'onDevTuningOwner', 'applyDevTuning',
   'EXPO_PUBLIC_RUST_LYRICS_TUNING', 'sequenceFloor'];
 function owned(dir) { fs.mkdirSync(dir); return dir; }
@@ -36,25 +34,21 @@ function scan(file, markers, hashOnly = false) {
   } finally { fs.closeSync(fd); }
 }
 const digest = file => scan(file, [], true);
+function developmentIdentity() {
+  const { buildKind, features } = effectiveRust(config, 'development');
+  return { kind: buildKind, features };
+}
 function checkMarkers(nm, found, expected) {
   if (!expected || !['release', 'development'].includes(expected.kind) || !Array.isArray(expected.features)) {
     throw new Error('Explicit identity and feature expectations required');
   }
-  const positive = expected.kind === 'development' && expected.features.includes('dev-live-tuning');
   const has = symbol => new RegExp('\\b[Tt]\\s+_' + symbol + '$', 'm').test(nm);
-  for (const symbol of ['kr_render', 'kr_dev_tuning_available', 'kr_apply_dev_tuning']) {
-    if (!has(symbol)) throw new Error('Missing normal/C ABI symbol ' + symbol);
-  }
-  for (const [marker, present] of [
-    ['kr_dev_live_tuning_build_marker', positive],
-    ['kr_frame_trace_build_marker', expected.features.includes('dev-frame-trace')],
-  ]) {
-    if (has(marker) !== present) throw new Error('Development marker mismatch ' + marker);
+  if (!has('kr_render')) throw new Error('Missing normal/C ABI symbol kr_render');
+  const trace = expected.features.includes('dev-frame-trace');
+  if (has('kr_frame_trace_build_marker') !== trace) {
+    throw new Error('Development marker mismatch kr_frame_trace_build_marker');
   }
   for (const marker of normalMarkers) if (!found[marker]) throw new Error('Missing normal shader ' + marker);
-  for (const marker of tuningMarkers) {
-    if (Boolean(found[marker]) !== positive) throw new Error('Tuning content mismatch ' + marker);
-  }
 }
 function lanes(root, inherited, sdk) {
   const common = { ...inherited };
@@ -118,9 +112,9 @@ function archiveEvidence(library, expected, output) {
   if (arch !== 'arm64') throw new Error('Expected Apple arm64 archive');
   const nm = inventory(library);
   fs.writeFileSync(path.join(output, 'symbols.txt'), nm, { flag: 'wx' });
-  const markers = scan(library, [...normalMarkers, ...tuningMarkers]);
+  const markers = scan(library, normalMarkers);
   checkMarkers(nm, markers, expected);
-  const result = { library, sha256: digest(library), arch, object: appleObject(library, output), markers, expected, positive: expected.kind === 'development' && expected.features.includes('dev-live-tuning'),
+  const result = { library, sha256: digest(library), arch, object: appleObject(library, output), markers, expected,
     scope: 'Apple static archive, not executed iPhoneOS code or a Release IPA' };
   write(path.join(output, 'archive.json'), result);
   return result;
@@ -145,9 +139,9 @@ function archiveGate() {
   validateRustIdentity(manifest, process.env.RUST_DEVICE_KEY, effectiveRust());
   if (JSON.stringify(manifest.files) !== JSON.stringify(before.files)) throw new Error('Manifest/archive mismatch');
   const root = owned(path.join(process.env.CI_EVIDENCE_DIR, 'apple-tuning'));
-  const positive = archiveEvidence(before.library, {kind: 'development', features: [...config.developmentRustFeatures]}, owned(path.join(root, 'development-positive')));
+  const positive = archiveEvidence(before.library, developmentIdentity(), owned(path.join(root, 'development-positive')));
   const sdk = run('xcrun', ['--sdk', 'iphoneos', '--show-sdk-path']).trim();
-  const work = owned(path.join(process.env.RUNNER_TEMP, 'kinesync-apple-negative-' +
+  const work = owned(path.join(process.env.RUNNER_TEMP, 'kinesync-apple-archives-' +
     process.env.GITHUB_RUN_ID + '-' + process.env.GITHUB_RUN_ATTEMPT));
   const results = [];
   for (const lane of lanes(work, process.env, sdk)) {
@@ -183,7 +177,7 @@ function archiveGate() {
   write(path.join(root, 'result.json'), {
     source: run('git', ['rev-parse', 'HEAD']).trim(), rustc: run('rustc', ['+' + config.rust.toolchain, '-vV']),
     xcode: run('xcodebuild', ['-version']), sdk: run('xcrun', ['--sdk', 'iphoneos', '--show-sdk-version']),
-    positive, negative: results, unchanged_development_framework: after, runtime: 'NOT_RUN', release_ipa: 'NOT_RUN',
+    positive, profiles: results, unchanged_development_framework: after, runtime: 'NOT_RUN', release_ipa: 'NOT_RUN',
   });
 }
 function mapMetadata(map) {
@@ -394,10 +388,10 @@ function linkedArchive(linkText, expectedHash) {
   for (const match of linkText.matchAll(/^\[\s*(\d+)\]\s+(.+?liblyrics_renderer\.a)\([^\n]+\)$/gm)) {
     inputs.set(match[1], match[2]);
   }
-  const symbol = linkText.match(/^[0-9a-fx]+\s+[0-9a-fx]+\s+\[\s*(\d+)\]\s+_kr_apply_dev_tuning\s*$/mi);
+  const symbol = linkText.match(/^[0-9a-fx]+\s+[0-9a-fx]+\s+\[\s*(\d+)\]\s+_kr_render\s*$/mi);
   const input = symbol && inputs.get(symbol[1]);
   if (!input || digest(input) !== expectedHash) throw new Error('Actual linked Rust archive differs from gated positive');
-  return { path: input, sha256: expectedHash, symbol: 'kr_apply_dev_tuning', object_index: symbol[1] };
+  return { path: input, sha256: expectedHash, symbol: 'kr_render', object_index: symbol[1] };
 }
 // Diagnostic bytes only. This does not replace any existing proof gate.
 function captureLinkedEvidence(root, executable, library, identity, execute = execFileSync) {
@@ -417,13 +411,9 @@ function captureLinkedEvidence(root, executable, library, identity, execute = ex
       throw new Error('Diagnostic capture identity mismatch ' + name);
     }
   }
-  // Stream full instructions, operands and raw bytes to disk, not the JS output buffer.
-  // Full disassembly retains parser/apply callees as well as exported entry points.
   const image = path.join(out, 'linked-executable');
   for (const [name, args] of [
-    ['arm64-disassembly.txt', ['llvm-objdump', '--arch=arm64', '--disassemble', '--demangle', image]],
     ['load-commands.txt', ['otool', '-arch', 'arm64', '-l', image]],
-    ['all-symbols.txt', ['nm', '-arch', 'arm64', '-an', image]],
   ]) {
     const fd = fs.openSync(path.join(out, name), 'wx');
     const err = fs.openSync(path.join(out, name + '.stderr'), 'wx');
@@ -449,26 +439,8 @@ function captureLinkedEvidence(root, executable, library, identity, execute = ex
   if (manifest.commands.some(c => c.status !== 'success')) throw new Error('Diagnostic tool capture failed, bytes retained');
   return manifest;
 }
-// Deliberately no relocation normalization. Unknown compiler/linker shapes fail closed.
-const arm64Template = require('./apple-tuning-arm64-template.json');
-const linkedProofs = new WeakSet();
-function *lines(file) {
-  const fd = fs.openSync(file, 'r'), buffer = Buffer.alloc(1024 * 1024);
-  let pending = '';
-  try {
-    for (;;) {
-      const size = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (!size) break;
-      const parts = (pending + buffer.toString('utf8', 0, size)).split('\n');
-      pending = parts.pop();
-      if (pending.length > 1024 * 1024) throw new Error('Unbounded tool line');
-      yield *parts;
-    }
-    if (pending) yield pending;
-  } finally { fs.closeSync(fd); }
-}
 function linkedMachO(bytes) {
-  const fail = message => { throw new Error('Linked semantic Mach-O ' + message); };
+  const fail = message => { throw new Error('Linked Mach-O ' + message); };
   if (bytes.length < 32 || bytes.readUInt32LE(0) !== 0xfeedfacf ||
       bytes.readUInt32LE(4) !== 0x100000c || bytes.readUInt32LE(8) !== 0 ||
       bytes.readUInt32LE(12) !== 2) fail('requires thin arm64 executable');
@@ -521,75 +493,18 @@ function linkedMachO(bytes) {
       if (list[i][field] < list[i - 1][field] + list[i - 1].size) fail('overlapping mappings');
     }
   }
-  const at = (address, length) => {
-    const matches = mappings.filter(s => address >= s.address && address + length <= s.address + s.size);
-    if (matches.length !== 1 || length < 0) fail('unmapped/ambiguous address');
-    const off = matches[0].offset + address - matches[0].address;
-    return bytes.subarray(off, off + length);
-  };
-  return {sections, at};
+  return {sections};
 }
-function attestLinkedCode(bytes, symbolLines, instructionLines) {
-  const image = linkedMachO(bytes);
-  const required = arm64Template.symbols, symbols = new Map();
-  let parserCount = 0;
-  for (const line of symbolLines) {
-    const match = /^([a-f0-9]{16}) ([A-Za-z]) (\S+)$/.exec(line);
-    if (!match) continue;
-    const [, value, type, name] = match;
-    if (/lyrics_renderer.*dev_tuning.*Revision5parse/.test(name)) parserCount++;
-    if (Object.hasOwn(required, name)) {
-      if (symbols.has(name) || !/[Tt]/.test(type) ||
-          (name.startsWith('_kr_') && type !== 'T') || Number.parseInt(value, 16) !== required[name]) {
-        throw new Error('Semantic export/parser mismatch ' + name);
-      }
-      symbols.set(name, Number.parseInt(value, 16));
-    }
-  }
-  if (parserCount !== 1 || symbols.size !== Object.keys(required).length) throw new Error('Missing/ambiguous semantic parser/exports');
-  const observed = Object.fromEntries(Object.keys(arm64Template.functions).map(k => [k, []]));
-  for (const line of instructionLines) {
-    const match = /^([a-f0-9]+): ([a-f0-9]{8})\s/.exec(line);
-    if (!match) continue;
-    const address = Number.parseInt(match[1], 16), word = match[2];
-    for (const [name, fn] of Object.entries(arm64Template.functions)) {
-      if (address < fn.address || address >= fn.address + 4 * fn.words.length) continue;
-      const index = observed[name].length;
-      if (address !== fn.address + 4 * index || word !== fn.words[index] ||
-          image.at(address, 4).readUInt32LE(0) !== Number.parseInt(word, 16)) {
-        throw new Error('Semantic opcode/image/template mismatch ' + name + ':' + index);
-      }
-      observed[name].push(word);
-    }
-  }
-  for (const [name, fn] of Object.entries(arm64Template.functions)) {
-    if (observed[name].length !== fn.words.length) throw new Error('Truncated semantic function ' + name);
-  }
-  // Whole instruction sections additionally bind all helpers, stubs and entry paths.
-  if (image.sections.length !== arm64Template.code_sections.length) throw new Error('Semantic code section count mismatch');
-  for (let i = 0; i < image.sections.length; i++) {
-    const actual = image.sections[i], expected = arm64Template.code_sections[i];
-    if (Object.keys(actual).some(k => actual[k] !== expected[k]) ||
-        sha(image.at(actual.address, actual.size)) !== expected.sha256) throw new Error('Semantic code section mismatch');
-  }
-  const rejection = arm64Template.rejection;
-  if (!image.at(rejection.address, Buffer.byteLength(rejection.text)).equals(Buffer.from(rejection.text))) {
-    throw new Error('Semantic rejection data mismatch');
-  }
-  return true;
-}
-function linkedSemantics(executable, captured, identity) {
+function verifyLinkedCapture(executable, captured, identity) {
   const manifest = json(path.join(captured, 'capture.json'));
   if (JSON.stringify(manifest.identity) !== JSON.stringify(identity) ||
       !/^[a-f0-9]{40}$/.test(identity.source) || !/^\d+$/.test(identity.run_id) ||
       !/^\d+$/.test(identity.run_attempt) || !/^[a-f0-9]{64}$/.test(identity.archive_sha256) ||
-      digest(executable) !== identity.executable_sha256) throw new Error('Linked semantic identity mismatch');
+      digest(executable) !== identity.executable_sha256) throw new Error('Linked capture identity mismatch');
   const toolFiles = [
-    ['arm64-disassembly.txt', ['llvm-objdump', '--arch=arm64', '--disassemble', '--demangle']],
     ['load-commands.txt', ['otool', '-arch', 'arm64', '-l']],
-    ['all-symbols.txt', ['nm', '-arch', 'arm64', '-an']],
   ];
-  if (manifest.commands.length !== toolFiles.length) throw new Error('Missing semantic tools');
+  if (manifest.commands.length !== toolFiles.length) throw new Error('Missing capture tools');
   for (const [file, prefix] of toolFiles) {
     const matches = manifest.commands.filter(c => c.file === file);
     const expected = [...prefix, path.join(captured, 'linked-executable')];
@@ -598,29 +513,14 @@ function linkedSemantics(executable, captured, identity) {
         digest(path.join(captured, file)) !== matches[0].sha256 ||
         fs.statSync(path.join(captured, file)).size !== matches[0].bytes ||
         digest(path.join(captured, file + '.stderr')) !== matches[0].stderr_sha256) {
-      throw new Error('Missing/failed/mismatched semantic tool ' + file);
+      throw new Error('Missing/failed/mismatched capture tool ' + file);
     }
   }
   for (const [file, hash] of [['linked-executable', identity.executable_sha256],
     ['development-positive.a', identity.archive_sha256]]) {
-    if (digest(path.join(captured, file)) !== hash) throw new Error('Semantic captured bytes mismatch');
+    if (digest(path.join(captured, file)) !== hash) throw new Error('Linked captured bytes mismatch');
   }
-  attestLinkedCode(fs.readFileSync(executable),
-    lines(path.join(captured, 'all-symbols.txt')), lines(path.join(captured, 'arm64-disassembly.txt')));
-  const proof = {schema: 1, identity, template_sha256: digest(path.join(__dirname, 'apple-tuning-arm64-template.json')),
-    normalization: 'NONE', functions: Object.fromEntries(Object.entries(arm64Template.functions).map(([k, f]) =>
-      [k, {address: f.address, instructions: f.words.length}])), reviewed_edges: arm64Template.reviewed_edges,
-    schema_value: 1, contract_length: 34, contract: 'kinesync-rust-lyrics-12-parameters',
-    proof: 'Exact reviewed full functions and all instruction sections, byte-bound to current image; includes input wiring, flags, rejection construction and caller failure propagation',
-    device: 'NOT_RUN', release_ipa: 'NOT_RUN'};
-  linkedProofs.add(proof);
-  return Object.freeze(proof);
-}
-function checkLinkedMarkers(nm, found, expected, semantic) {
-  if (!semantic || !linkedProofs.has(semantic) || semantic.schema_value !== 1 || semantic.contract_length !== 34 ||
-      semantic.contract !== 'kinesync-rust-lyrics-12-parameters') throw new Error('Linked semantic proof required');
-  // Only the compiled contract observation is supplemented. All other checks unchanged.
-  checkMarkers(nm, {...found, 'kinesync-rust-lyrics-12-parameters': true}, expected);
+  linkedMachO(fs.readFileSync(executable));
 }
 
 function packageInventory() {
@@ -647,11 +547,10 @@ function packageInventory() {
     archive_sha256: archiveProof.positive.sha256,
   };
   captureLinkedEvidence(root, executable, current.library, identity);
-  const semantic = linkedSemantics(executable, path.join(root, 'exact-linked-bytes'), identity);
+  verifyLinkedCapture(executable, path.join(root, 'exact-linked-bytes'), identity);
   const nm = run('xcrun', ['nm', '-gU', executable]);
   fs.writeFileSync(path.join(root, 'linked-nm.txt'), nm, { flag: 'wx' });
-  checkLinkedMarkers(nm, scan(executable, [...normalMarkers, ...tuningMarkers]),
-    {kind: 'development', features: [...config.developmentRustFeatures]}, semantic);
+  checkMarkers(nm, scan(executable, normalMarkers), developmentIdentity());
   const link = json(path.join(evidence, 'rust-link-proof.json'));
   if (link.sha256 !== digest(executable)) throw new Error('Linked executable proof mismatch');
   const linkText = fs.readFileSync(path.join(evidence, 'app-rust-LinkMap.txt'), 'utf8');
@@ -665,9 +564,8 @@ function packageInventory() {
   const inventories = [walkArtifacts(build.app, 'built-app'),
     walkArtifacts(state.paths.derived, 'derived-data'), walkArtifacts(evidence, 'ci-evidence-upload')];
   write(path.join(root, 'result.json'), { source: run('git', ['rev-parse', 'HEAD']).trim(),
-    linked_image: { path: executable, sha256: link.sha256, positive: true, archive: linkedInput, semantic }, zip, inventories,
+    linked_image: { path: executable, sha256: link.sha256, positive: true, archive: linkedInput, identity }, zip, inventories,
     swift: 'Compiled by the actual Debug iPhoneOS Xcode build',
-    production_bundle_plus_map_exclusion: 'NOT_RUN here, prior host proof retains guarded source metadata',
     device: 'NOT_RUN', release_ipa: 'NOT_RUN',
     note: 'Debug IPA can load JS from Metro. Offline evidence is not live Metro proof. No maps deleted or sanitized.',
   });
@@ -677,5 +575,5 @@ if (require.main === module) {
   else if (process.argv[2] === 'package-inventory') packageInventory();
   else throw new Error('Expected archive-gate or package-inventory');
 }
-module.exports = { attestLinkedCode, linkedSemantics, linkedMachO, checkLinkedMarkers, captureLinkedEvidence, lanes, checkMarkers, normalMarkers, tuningMarkers, mapMetadata, classify,
+module.exports = { verifyLinkedCapture, linkedMachO, captureLinkedEvidence, lanes, developmentIdentity, checkMarkers, normalMarkers, mapMetadata, classify,
   walkArtifacts, inventoryZip, scan, owned, cargoEvidence, mappingReferences, linkedArchive, verifyPackagedExecutable };

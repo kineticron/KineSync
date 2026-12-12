@@ -103,9 +103,7 @@ struct Filter {
     composite_group: BindGroup,
     band: Buffer,
     blur: Buffer,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     tint: Buffer,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     gaussian: Vec<Buffer>,
     // Textures retained for the lifetime of the bind groups, avoiding per-frame allocation.
     _textures: Vec<Texture>,
@@ -124,9 +122,7 @@ pub struct Gpu {
     target: Texture,
     target_view: TextureView,
     filter: Filter,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     tuning_effects: crate::dev_tuning::Effects,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     tuning_colors: crate::dev_tuning::Colors,
     timestamps: Option<Timestamps>,
     width: u32,
@@ -191,13 +187,7 @@ fn uniform(device: &Device, label: &str, values: [f32; 4]) -> Buffer {
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     })
 }
-// This is the baked production compositor from before live tuning. The
-// developer shader stays in composite.wgsl and is never embedded feature-off.
-// The two source parity tests below check the shared portions and base hash.
-#[cfg(any(
-    not(all(kinesync_development_build, feature = "dev-live-tuning")),
-    test
-))]
+#[cfg(test)]
 const BAKED_COMPOSITE: &str = r#"@group(0) @binding(0) var sharp: texture_2d<f32>;
 @group(0) @binding(1) var near: texture_2d<f32>;
 @group(0) @binding(2) var far: texture_2d<f32>;
@@ -257,14 +247,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 fn composite_source() -> &'static str {
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-    {
-        include_str!("composite.wgsl")
-    }
-    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-    {
-        BAKED_COMPOSITE
-    }
+    include_str!("composite.wgsl")
 }
 
 fn pipeline(device: &Device, label: &str, source: &str, entry: &str) -> ComputePipeline {
@@ -368,15 +351,12 @@ impl Filter {
             (&views[0], &views[3]),
             (&views[3], &views[4]),
         ];
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let mut gaussian = Vec::with_capacity(specs.len());
         let groups = specs
             .into_iter()
             .zip(sigma)
             .map(|((input, output), values)| {
-                let usage = BufferUsages::UNIFORM;
-                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-                let usage = usage | BufferUsages::COPY_DST;
+                let usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("cached normalized Gaussian weights"),
                     contents: &gaussian_uniform(values),
@@ -394,14 +374,12 @@ impl Filter {
                         },
                     ],
                 });
-                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                 gaussian.push(params);
                 group
             })
             .collect();
         let band = uniform(device, "protected active and next band", [0.0; 4]);
         let blur = uniform(device, "inactive line blur strength", [1.0, 0.0, 0.0, 0.0]);
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let tint = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("final lyric tint"),
             contents: &[0; 32],
@@ -424,7 +402,6 @@ impl Filter {
                     binding: 6,
                     resource: blur.as_entire_binding(),
                 },
-                #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
                 BindGroupEntry {
                     binding: 7,
                     resource: tint.as_entire_binding(),
@@ -441,9 +418,7 @@ impl Filter {
             composite_group,
             band,
             blur,
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             tint,
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             gaussian,
             _textures: textures,
         }
@@ -643,9 +618,7 @@ impl Gpu {
             target,
             target_view,
             filter,
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             tuning_effects: Default::default(),
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             tuning_colors: Default::default(),
             timestamps,
             width,
@@ -687,12 +660,10 @@ impl Gpu {
             height,
             scale,
         );
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         self.write_tuning_uniforms(Default::default(), Default::default());
         self.check_error()
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     fn write_tuning_uniforms(
         &self,
         previous: crate::dev_tuning::Effects,
@@ -728,7 +699,6 @@ impl Gpu {
         }
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     fn set_tuning(
         &mut self,
         effects: crate::dev_tuning::Effects,
@@ -827,7 +797,6 @@ impl Gpu {
                 },
             )?;
         }
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let blur = blur * self.tuning_effects.blur_strength;
         let values = [
             protection.0,
@@ -1285,7 +1254,6 @@ impl SurfaceRenderer {
     ) -> Result<(FrameStats, f64), Error> {
         self.render_surface(scene, Some(overlay), band, frame, true, glow, blur, content)
     }
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn tuning_transition_ready(&self, already_presented: bool) -> Result<bool, String> {
         if !already_presented {
             return Ok(true);
@@ -1299,7 +1267,6 @@ impl SurfaceRenderer {
                     || self.completed() >= self.blend.history_retired_at)))
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn set_tuning(&mut self, tuning: crate::dev_tuning::DevRenderTuning) {
         self.gpu.set_tuning(tuning.effects, tuning.colors);
     }
@@ -1423,7 +1390,6 @@ struct ContentBlend {
     last_composite: Option<CompositeImage>,
     fade: Option<CompositeFade>,
     history_retired_at: u64,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     resized_outgoing: Option<Texture>,
 }
 
@@ -1444,7 +1410,6 @@ impl ContentBlend {
     }
 
     fn resize_source(&self, gpu: &Gpu, carry: bool) -> Option<Texture> {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         if carry {
             return self
                 .resized_outgoing
@@ -1456,7 +1421,6 @@ impl ContentBlend {
                     }
                 });
         }
-        let _ = (gpu, carry);
         None
     }
 
@@ -1466,12 +1430,7 @@ impl ContentBlend {
         if self.history.take().is_some() {
             self.history_retired_at = submitted;
         }
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
-        {
-            self.resized_outgoing = outgoing;
-        }
-        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-        let _ = outgoing;
+        self.resized_outgoing = outgoing;
     }
 
     fn prepare(
@@ -1481,7 +1440,6 @@ impl ContentBlend {
         completed: u64,
         content: ContentFrame,
     ) -> Option<CompositeFade> {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         if let Some(outgoing) = self.resized_outgoing.take()
             && content.update == ContentUpdate::Fade
         {
@@ -1577,14 +1535,12 @@ struct BlendHistory {
     blit: [BindGroup; 2],
     groups: [BindGroup; 2],
     pipeline: RenderPipeline,
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     scaled_present: Option<RenderPipeline>,
 }
 
 impl BlendHistory {
     fn new(gpu: &Gpu, blitter: &SurfaceBlit) -> Self {
         let size = gpu.target.size();
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let size = bounded_history_extent(size);
         Self::with_extent(gpu, blitter, size)
     }
@@ -1617,14 +1573,11 @@ impl BlendHistory {
                 "fs_blend",
             )
         };
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let pipeline = if size == gpu.target.size() {
             same_extent_pipeline()
         } else {
             scaled_surface_pipeline(device, TextureFormat::Rgba8Unorm, "fs_scaled_blend")
         };
-        #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
-        let pipeline = same_extent_pipeline();
         let layout = pipeline.get_bind_group_layout(0);
         let groups = std::array::from_fn(|outgoing| {
             device.create_bind_group(&BindGroupDescriptor {
@@ -1636,15 +1589,12 @@ impl BlendHistory {
                 ],
             })
         });
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let scaled_present = (size != gpu.target.size())
             .then(|| scaled_surface_pipeline(device, blitter.format, "fs_scaled_present"));
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let scaled_layout = scaled_present
             .as_ref()
             .map(|pipeline| pipeline.get_bind_group_layout(0));
         let layout = &blitter.layout;
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         let layout = scaled_layout.as_ref().unwrap_or(layout);
         let blit = views
             .each_ref()
@@ -1655,13 +1605,11 @@ impl BlendHistory {
             blit,
             groups,
             pipeline,
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             scaled_present,
         }
     }
 
     fn capture_current(&self, gpu: &Gpu) {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         if self.textures[0].size() != gpu.target.size() {
             self.capture_resized(gpu, &gpu.target);
             return;
@@ -1675,7 +1623,6 @@ impl BlendHistory {
         gpu.queue.submit([encoder.finish()]);
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     fn capture_resized(&self, gpu: &Gpu, texture: &Texture) {
         let pipeline =
             scaled_surface_pipeline(&gpu.device, TextureFormat::Rgba8Unorm, "fs_resample");
@@ -1694,7 +1641,6 @@ impl BlendHistory {
         output: &TextureView,
         index: usize,
     ) {
-        #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
         if let Some(pipeline) = &self.scaled_present {
             draw_surface_copy(encoder, output, pipeline, &self.blit[index]);
             return;
@@ -1751,7 +1697,6 @@ pub struct SurfaceTiming {
     pub present_call_ms: f64,
 }
 struct SurfaceBlit {
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     format: TextureFormat,
     pipeline: RenderPipeline,
     layout: BindGroupLayout,
@@ -1812,7 +1757,6 @@ fn surface_pipeline_source(
         cache: None,
     })
 }
-#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
 fn bounded_history_extent(mut size: Extent3d) -> Extent3d {
     // An accepted fade survives even if rotation grows past the budget.
     // In that case render its temporary history at bounded resolution.
@@ -1823,7 +1767,6 @@ fn bounded_history_extent(mut size: Extent3d) -> Extent3d {
     size
 }
 
-#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
 fn scaled_surface_pipeline(
     device: &Device,
     format: TextureFormat,
@@ -1901,7 +1844,6 @@ impl SurfaceBlit {
         let layout = pipeline.get_bind_group_layout(0);
         let group = Self::input_group(device, &layout, input);
         Self {
-            #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
             format,
             pipeline,
             layout,
@@ -1943,14 +1885,14 @@ fn draw_surface_copy(
 }
 // A host drawable for exercising the same resize, blend and present state
 // with real pixel readback when there is no platform window to acquire from.
-#[cfg(all(test, all(kinesync_development_build, feature = "dev-live-tuning")))]
+#[cfg(test)]
 pub(crate) struct OffscreenContent {
     gpu: Gpu,
     blend: ContentBlend,
     blitter: SurfaceBlit,
 }
 
-#[cfg(all(test, all(kinesync_development_build, feature = "dev-live-tuning")))]
+#[cfg(test)]
 impl OffscreenContent {
     pub(crate) fn new(width: u32, height: u32) -> Self {
         let gpu = pollster::block_on(Gpu::new(width, height)).unwrap();
@@ -2025,7 +1967,6 @@ impl OffscreenContent {
 mod ownership_tests {
     use super::*;
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
     #[ignore = "requires an offscreen GPU"]
     fn reduced_resolution_history_preserves_premultiplied_fade() {
@@ -2159,7 +2100,6 @@ mod ownership_tests {
         assert_eq!(first_after_interrupt, middle);
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
     #[ignore = "requires a working Vulkan adapter; run explicitly for host tuning pixel proof"]
     fn tuning_reconstructs_independent_premultiplied_tints_and_preserves_footer() {
@@ -2601,19 +2541,17 @@ mod ownership_tests {
 mod filter_work_tests {
     use super::{LYRIC_BLUR_SIGMA_SCALE, required_blur_tiers};
 
-    #[cfg(not(all(kinesync_development_build, feature = "dev-live-tuning")))]
     #[test]
-    fn feature_off_compiles_the_original_compositor() {
+    fn baked_reference_matches_original_compositor() {
         use sha2::Digest;
         assert_eq!(
-            format!("{:x}", sha2::Sha256::digest(super::composite_source())),
+            format!("{:x}", sha2::Sha256::digest(super::BAKED_COMPOSITE)),
             "1a41bace61845580713269a071d3b3ad28b697dbea7914f0a204fbd55776a38a"
         );
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     #[test]
-    fn developer_compositor_shares_the_baked_production_path() {
+    fn shipped_compositor_shares_the_baked_production_path() {
         let mut common = String::new();
         let mut tail = super::composite_source();
         while let Some((section, optional)) = tail.split_once("/* DEV_TUNING_BEGIN */") {

@@ -178,7 +178,7 @@ const imports = {
   './rust-fps-overlay': { RustFpsOverlay: 'RustFpsOverlay' },
 };
 const mod = { exports: {} };
-vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: id => { assert.ok(imports[id], id); return imports[id]; }, __DEV__: true, performance, console });
+vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: id => { assert.ok(imports[id], id); return imports[id]; }, process: { env: {} }, __DEV__: true, performance, console });
 const RustLyricsView = mod.exports.RustLyricsView;
 function nodes(node) {
   if (node == null || typeof node !== 'object') return [];

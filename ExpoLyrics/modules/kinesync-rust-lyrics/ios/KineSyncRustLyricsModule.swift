@@ -92,8 +92,8 @@ public final class KineSyncRustLyricsModule: Module {
     Function("abiVersion") { kr_abi_version() }
     Function("contentTransitionAvailable") { true }
     Function("monotonicMs") { CACurrentMediaTime() * 1000 }
-    #if DEBUG
     Function("devTuningAvailable") { kr_dev_tuning_available() }
+    #if DEBUG
     Function("frameTraceAvailable") { kr_frame_trace_available() }
     Function("startRotationTrace") { RotationTrace.shared.start() }
     Function("hasRotationTrace") { RotationTrace.shared.hasCapture }
@@ -103,7 +103,7 @@ public final class KineSyncRustLyricsModule: Module {
       #if DEBUG
       Events("onStatus", "onFrameTrace", "onFrameTraceReset", "onDevTuningOwner")
       #else
-      Events("onStatus")
+      Events("onStatus", "onDevTuningOwner")
       #endif
       Prop("diagnosticScope") { (view: KineSyncRustLyricsView, value: String?) in
         view.setDiagnosticScope(value)
@@ -113,12 +113,14 @@ public final class KineSyncRustLyricsModule: Module {
       #if DEBUG
       Prop("traceSession") { (view: KineSyncRustLyricsView, value: String) in view.setFrameTrace(value) }
       Prop("tracePanelVisible") { (view: KineSyncRustLyricsView, value: Bool) in view.setTracePanelVisible(value) }
+      #endif
       AsyncFunction("getDevTuningOwner") { (view: KineSyncRustLyricsView) in
         MainActor.assumeIsolated { view.devTuningOwnerState() }
       }
       AsyncFunction("applyDevTuning") { (view: KineSyncRustLyricsView, sequence: Double, value: String, session: Double, promise: Promise) in
         MainActor.assumeIsolated { view.applyDevTuning(sequence, value, session, promise) }
       }
+      #if DEBUG
       AsyncFunction("exportFrameTrace") { (view: KineSyncRustLyricsView, session: String, promise: Promise) in
         MainActor.assumeIsolated { view.exportFrameTrace(session, promise) }
       }
@@ -381,12 +383,10 @@ private final class RotationTrace: @unchecked Sendable {
 // Only the serial queue touches Rust. Retirement is asynchronous and retains the
 // layer until the last bounded frame and surface destruction have completed.
 // HAL configuration synchronously dispatches only CAMetalLayer setters to main.
-#if DEBUG
 private struct DevTuningRequest {
   let sequence: UInt64
   let data: Data
 }
-#endif
 
 // Main must never wait for this worker. Never hold gate across a Rust call,
 // because main lifecycle callbacks also take gate. GPU waits stay on worker.
@@ -481,7 +481,6 @@ private final class RustOwner: @unchecked Sendable {
   private var pendingAnchor: Anchor?
   private var pendingSnap = false
   private var inputScheduled = false
-  #if DEBUG
   private struct PendingDevTuning {
     let request: DevTuningRequest
     let completion: @MainActor (String, String?) -> Void
@@ -493,7 +492,6 @@ private final class RustOwner: @unchecked Sendable {
   private var pendingDevTuning: PendingDevTuning?
   private var devTuningScheduled = false
   private var acceptedDevTuning: DevTuningRequest?
-  #endif
 
 
   init(layer: CAMetalLayer, viewID: UInt64, ownerID: UInt64, session: UInt64,
@@ -723,14 +721,12 @@ private final class RustOwner: @unchecked Sendable {
       if let capture = self.traceCapture { self.applyFrameTrace(capture) }
       #endif
       if !self.installFonts() { return }
-      #if DEBUG
       if kr_dev_tuning_available() {
         if let acceptedDevTuning, runDevTuning(acceptedDevTuning) != 0 {
           self.acceptedDevTuning = nil
         }
         self.emit(["state": "devTuningOwnerReady"])
       }
-      #endif
     } else if self.size != size || self.scale != scale {
       #if DEBUG
       let job = rotationJob(.resize, batch)
@@ -769,7 +765,6 @@ private final class RustOwner: @unchecked Sendable {
     // Immediate gate only; lifecycle never waits for GPU/worker completion on main.
     gate.lock(); visible = value; gate.unlock()
   }
-  #if DEBUG
   // Called before the view queues its first refresh. A zero-sized or inactive
   // attach can postpone initialization without consuming the seed.
   func seedDevTuning(_ request: DevTuningRequest) {
@@ -827,6 +822,7 @@ private final class RustOwner: @unchecked Sendable {
     }
   }
 
+  #if DEBUG
   private func applyFrameTrace(_ capture: TraceCapture?) {
     _ = kr_frame_trace_set(handle, capture?.token ?? 0, capture?.generation ?? 0,
                            capture?.surface ?? 0, capture?.startedMs ?? 0)
@@ -962,14 +958,10 @@ private final class RustOwner: @unchecked Sendable {
     retired = true; visible = false
     pendingUpdate = nil; pendingAnchor = nil
     pendingSnap = false
-    #if DEBUG
     let tuning = pendingDevTuning
     pendingDevTuning = nil
-    #endif
     gate.unlock()
-    #if DEBUG
     tuning?.finish("disposed")
-    #endif
     guard shouldRetire else { return }
     #if DEBUG
     RotationTrace.shared.phase("queued", job: rotationJob(.destroy, 0))
@@ -1462,10 +1454,10 @@ private enum DeviceViewDiagnostics {
 
 final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   let onStatus = EventDispatcher()
+  let onDevTuningOwner = EventDispatcher()
   #if DEBUG
   let onFrameTrace = EventDispatcher()
   let onFrameTraceReset = EventDispatcher()
-  let onDevTuningOwner = EventDispatcher()
   private var requestedHz = 0.0
   private var traceRequested = ""
   private var tracePanelVisible = false
@@ -1542,13 +1534,11 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     ] + DeviceViewDiagnostics.ancestorVisibility(self)
   }
 
-  #if DEBUG
   private var lastDevTuning: DevTuningRequest?
   // Main-actor reservation floor, independent of successfully retained content.
   // Includes requests whose native work or completion is still in flight.
   private var devTuningSequenceFloor: UInt64 = 0
   private var devTuningOwnerReady = false
-  #endif
   private var displayedGeneration: UInt64 = 0
   private var surfaceWaiting = false
   private var failed = false
@@ -1619,8 +1609,8 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       session &+= 1; busy = false; animating = false
       #if DEBUG
       rotationOwnerID = 0
-      publishDevTuningOwner(ready: false)
       #endif
+      publishDevTuningOwner(ready: false)
     } else if owner == nil {
       session &+= 1
       let epoch = session
@@ -1653,19 +1643,15 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         }
         #endif
         guard let self, self.session == epoch else { return }
-        #if DEBUG
         if event["state"] as? String == "devTuningOwnerReady" {
           self.publishDevTuningOwner(ready: true)
           return
         }
-        #endif
         guard (event["generation"] as? UInt64) == self.generation else { return }
         if event["state"] as? String == "error" {
           self.failed = true; self.metal.isHidden = true
           self.lifecycle()
-          #if DEBUG
           self.publishDevTuningOwner(ready: false)
-          #endif
         }
         if event["state"] as? String == "ready" {
           self.markDirty()
@@ -1676,9 +1662,9 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       }
       #if DEBUG
       rotationEvent("ownerAttached")
+      #endif
       if let lastDevTuning { owner?.seedDevTuning(lastDevTuning) }
       publishDevTuningOwner(ready: false)
-      #endif
       refresh()
     }
     #if DEBUG
@@ -1867,6 +1853,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     }
   }
 
+  #endif
   func devTuningOwnerState() -> [String: Any] {
     ["session": Double(session), "ready": devTuningOwnerReady,
      "acceptedSequence": Double(lastDevTuning?.sequence ?? 0)]
@@ -1911,6 +1898,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     }
   }
 
+  #if DEBUG
   func copyLayout(_ promise: Promise) {
     guard let owner else { promise.reject("ERR_RUST_LAYOUT", "Rust owner unavailable"); return }
     owner.copyLayout { receipt in

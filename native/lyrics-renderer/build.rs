@@ -1,4 +1,3 @@
-// Tuning requires both its Cargo feature and an explicit development identity.
 // Optimization and debug assertions do not establish that identity.
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(kinesync_development_build)");

@@ -6,7 +6,6 @@ mod android_fonts;
 pub mod appearance;
 mod auxiliary;
 mod credits;
-#[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
 mod dev_tuning;
 pub mod ffi;
 #[cfg(test)]

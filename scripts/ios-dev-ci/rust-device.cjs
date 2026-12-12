@@ -5,7 +5,6 @@ const { execFileSync } = require('node:child_process');
 const config = require('./config.json');
 const developmentMarkers = [
   ['dev-frame-trace', 'kr_frame_trace_build_marker', 'trace'],
-  ['dev-live-tuning', 'kr_dev_live_tuning_build_marker', 'live tuning'],
 ];
 function effectiveRust(buildConfig = config, kind = process.env.KINESYNC_IOS_BUILD_KIND ?? 'release') {
   if (kind !== 'release' && kind !== 'development') throw new Error('Invalid KINESYNC_IOS_BUILD_KIND');
@@ -27,28 +26,6 @@ function validateDevelopmentMarkers(nm, rust) {
     if (hasMarker !== rust.features.includes(feature)) {
       throw new Error(`Static library ${label} feature mismatch`);
     }
-  }
-}
-function validateProductionShader(library, rust) {
-  if (rust.features.includes('dev-live-tuning')) return;
-  const markers = ['DEV_TUNING_BEGIN', 'LyricTint', '@group(0) @binding(7) var<uniform> tint'];
-  const overlap = Math.max(...markers.map(marker => marker.length)) - 1;
-  const bytes = Buffer.alloc(256 * 1024);
-  const fd = fs.openSync(library, 'r');
-  try {
-    let retained = 0;
-    for (;;) {
-      const length = fs.readSync(fd, bytes, retained, bytes.length - retained, null);
-      if (length === 0) return;
-      const window = bytes.subarray(0, length + retained);
-      if (markers.some(marker => window.includes(marker))) {
-        throw new Error('Static library contains developer tuning shader text');
-      }
-      retained = Math.min(overlap, window.length);
-      window.copy(bytes, 0, window.length - retained);
-    }
-  } finally {
-    fs.closeSync(fd);
   }
 }
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -116,7 +93,6 @@ function seal() {
   fs.writeFileSync(path.join(process.env.CI_EVIDENCE_DIR, 'rust-static-nm.txt'), nm);
   for (const symbol of symbols) if (!new RegExp(`\\b_${symbol}\\s*$`, 'm').test(nm)) throw new Error(`Static library missing ${symbol}`);
   validateDevelopmentMarkers(nm, rust);
-  validateProductionShader(checked.library, rust);
   const manifest = { cache_key: process.env.RUST_DEVICE_KEY, rust, files: checked.files,
     rustc: execFileSync('rustc', [`+${config.rust.toolchain}`, '-vV'], { encoding: 'utf8' }), symbols };
   fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
@@ -133,7 +109,6 @@ function validate() {
   for (const symbol of symbols) if (!new RegExp(`\\b_${symbol}\\s*$`, 'm').test(nm)) throw new Error(`Cached library missing ${symbol}`);
   const destination = path.join(process.env.GITHUB_WORKSPACE, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/Frameworks');
   validateDevelopmentMarkers(nm, rust);
-  validateProductionShader(checked.library, rust);
   fs.mkdirSync(destination, { recursive: true });
   fs.cpSync(path.join(root, config.rust.framework), path.join(destination, config.rust.framework), { recursive: true, verbatimSymlinks: true });
   fs.copyFileSync(path.join(root, 'manifest.json'), path.join(process.env.CI_EVIDENCE_DIR, 'rust-device-manifest.json'));
@@ -144,6 +119,6 @@ if (require.main === module) {
   else throw new Error('Expected seal or validate');
 }
 // Release can dead-strip diagnostics that are only called in Debug.
-const releaseSymbols = symbols.filter(symbol => symbol !== 'kr_copy_layout_json' && symbol !== 'kr_copy_error' && !tuningSymbols.includes(symbol));
+const releaseSymbols = symbols.filter(symbol => symbol !== 'kr_copy_layout_json');
 
 module.exports = { symbols, releaseSymbols, inspect, inventory, inspectFonts, effectiveRust, validateRustIdentity };

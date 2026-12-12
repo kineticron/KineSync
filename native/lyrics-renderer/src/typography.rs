@@ -304,15 +304,8 @@ pub struct VoiceBox {
     pub unit: f32,
     pub background: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(
-    all(kinesync_development_build, feature = "dev-live-tuning"),
-    derive(Deserialize, Serialize)
-)]
-#[cfg_attr(
-    all(kinesync_development_build, feature = "dev-live-tuning"),
-    serde(default, deny_unknown_fields)
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct GeometryTuning {
     pub text_scale: f32,
     pub weight_scale: f32,

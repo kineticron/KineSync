@@ -15,7 +15,6 @@ panic = "unwind"
 
 [features]
 dev-frame-trace = []
-dev-live-tuning = []
 
 [dependencies]
 vello = "=0.12.0"

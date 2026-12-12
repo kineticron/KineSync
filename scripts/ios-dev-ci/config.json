@@ -17,5 +17,5 @@
     "lto": "thin",
     "debugAssertions": false
   },
-  "developmentRustFeatures": ["dev-frame-trace", "dev-live-tuning"]
+  "developmentRustFeatures": ["dev-frame-trace"]
 }

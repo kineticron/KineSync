@@ -177,6 +177,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn empty_revision_preserves_untuned_renderer_values() {
+        let revision = Revision::parse(&message(1, serde_json::json!({}))).unwrap();
+        let parameters = revision.parameters;
+        for geometry in [parameters.amll, parameters.spicy] {
+            assert_eq!(
+                [
+                    geometry.text_scale,
+                    geometry.weight_scale,
+                    geometry.leading_scale,
+                    geometry.horizontal_margin_scale,
+                    geometry.row_padding_scale,
+                    geometry.row_min_scale,
+                    geometry.background_spacing_scale,
+                ],
+                [1.0; 7]
+            );
+        }
+        let timing = parameters.timing;
+        assert_eq!(timing.spicy_emphasis_end_lead_ms, 250.0);
+        assert_eq!(timing.spicy_row_opacity_ms, 200.0);
+        assert_eq!(timing.amll_row_opacity_ms, 400.0);
+        assert_eq!(timing.amll_float_min_ms, 1000.0);
+        assert_eq!(parameters.effects.blur_strength, 1.0);
+        assert_eq!(parameters.effects.sigma_scale, 0.4);
+        assert_eq!(parameters.colors.foreground, [1.0; 3]);
+        assert_eq!(parameters.colors.glow, [1.0; 3]);
+    }
+
+    #[test]
     fn complete_snapshot_defaults_and_strict_bounds() {
         use serde_json::json;
         let tuned = Revision::parse(&message(1, json!({"amll": {"text_scale": 1.4}}))).unwrap();

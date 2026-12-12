@@ -2298,13 +2298,11 @@ impl LayoutCache {
         ))?;
         Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
     }
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn take_tuning(&mut self, key: &str) -> Option<(usize, TrackScene)> {
         let index = self.entries.iter().position(|(stored, _)| stored == key)?;
         self.entries.remove(index).map(|(_, scene)| (index, scene))
     }
 
-    #[cfg(all(kinesync_development_build, feature = "dev-live-tuning"))]
     pub(crate) fn restore_tuning(&mut self, index: usize, key: String, scene: TrackScene) {
         self.entries.insert(index, (key, scene));
     }
