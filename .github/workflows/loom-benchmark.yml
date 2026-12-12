@@ -97,7 +97,7 @@ jobs:
           mkdir "$sdk"
           cp -R "${ANDROID_HOME:?}/licenses" "$sdk/"
           manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          packages=('platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.30.5' 'cmake;3.22.1')
+          packages=('platforms;android-37.0' 'build-tools;37.0.0' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.30.5' 'cmake;3.22.1')
           for attempt in 1 2 3; do
             if "$manager" --sdk_root="$sdk" --channel=0 --install "${packages[@]}" </dev/null; then
               break
@@ -117,6 +117,7 @@ jobs:
           pins = {
               "platforms;android-37.0": ("2", "platform-37.0_r02.zip", "ed8ebf7f8822a4de5686d427f237d2fa30ff7410"),
               "build-tools;37.0.0": ("37.0.0", "build-tools_r37_linux.zip", "70954e99f4c3d9d46ee70fa32624672fe7cd6ebe"),
+              "build-tools;36.0.0": ("36.0.0", "build-tools_r36_linux.zip", "b0b6376977657e8ad9b969bacf4093601da2c6fb"),
               "ndk;27.1.12297006": ("27.1.12297006", "android-ndk-r27b-linux.zip", "6fc476b2e57d7c01ac0c95817746b927035b9749"),
               "cmake;3.30.5": ("3.30.5", "cmake-3.30.5-linux.zip", "c999a37fa18cb3e24dc003386cffe1d86add91b5"),
               "cmake;3.22.1": ("3.22.1", "cmake-3.22.1-linux.zip", "fd0a48b4a758310df8c7aa51f59840ed48fe7ed8"),
