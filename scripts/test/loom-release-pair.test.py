@@ -57,6 +57,21 @@ class ReleasePair(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pair.verify_source("baseline", head, wrong)
 
+        # Source regression only. AGP/CMake execution requires the hosted build.
+        source = (ROOT / pair.PREFIX / "build.sh").read_text()
+        start = source.index("      components.finalizeDsl { android ->")
+        end = source.index("        if (android.compileSdk", start)
+        block = source[start:end]
+        condition = "if (plugin == 'com.android.application' || android.externalNativeBuild.cmake.path != null) {"
+        self.assertEqual(block.count(condition), 1)
+        self.assertIn("if (nativePool != null)", block)
+        self.assertIn("if (nativePool != '1') throw new GradleException('Invalid native job pool')", block)
+        self.assertIn("throw new GradleException(\"Conflicting native pool arguments", block)
+        for argument in ("-DCMAKE_JOB_POOLS=kinesync_native=1",
+                         "-DCMAKE_JOB_POOL_COMPILE=kinesync_native",
+                         "-DCMAKE_JOB_POOL_LINK=kinesync_native"):
+            self.assertEqual(block.count(argument), 1)
+
     def test_external_runtime_rejected_before_device_access(self):
         env = dict(os.environ, KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA=pair.SOURCES["baseline"][0],
                    KINESYNC_EXPECTED_HARNESS_SHA=self.harness.head)
