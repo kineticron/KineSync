@@ -3,6 +3,7 @@
 import base64,datetime,hashlib,json,os,re,shutil,stat,subprocess,sys,traceback,zipfile
 from pathlib import Path
 PIN='f2f244c8e20dd858b6dd197fdf7e81f23a354c91'
+CI_PARENT='cb5e9a808ce13c9f7354652f5cbecfe436a04892'
 TREES={'ExpoLyrics':'6f06df8df55d754ba8b7070f0a24ecf93322faef','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'9937380370f6b82e2430f7de30a0072e1aa41434'}
 SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
 SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
@@ -95,14 +96,14 @@ def verify_identities():
  checkout=CONTROL.parents[1]
  actual=output(['git','rev-parse','HEAD'],checkout)
  need(actual==expected,'Controller checkout does not match dispatched CI commit')
- need(output(['git','rev-parse','HEAD^'],checkout)==PIN,'CI commit is not a direct child of exact app f2')
+ need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller cb5e9a8')
  need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
  ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
  need(ci_trees==TREES,'CI commit app trees differ from app f2')
  clean_source()
  app=output(['git','rev-parse','HEAD'],SOURCE)
  app_trees={p:output(['git','rev-parse','HEAD:'+p],SOURCE) for p in TREES}
- return {'ci_commit':actual,'github_sha':expected,'ci_parent':PIN,'app_commit':app,'ci_app_trees':ci_trees,'app_trees':app_trees,'selected_branch':SELECTED_BRANCH,'github_ref':os.environ['GITHUB_REF'],'run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT'],'repository':os.environ['GITHUB_REPOSITORY'],'event':os.environ['GITHUB_EVENT_NAME'],'controller_files_sha256':{p.name:sha(p) for p in CONTROL.iterdir() if p.is_file()}}
+ return {'ci_commit':actual,'github_sha':expected,'ci_parent':CI_PARENT,'app_commit':app,'ci_app_trees':ci_trees,'app_trees':app_trees,'selected_branch':SELECTED_BRANCH,'github_ref':os.environ['GITHUB_REF'],'run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT'],'repository':os.environ['GITHUB_REPOSITORY'],'event':os.environ['GITHUB_EVENT_NAME'],'controller_files_sha256':{p.name:sha(p) for p in CONTROL.iterdir() if p.is_file()}}
 def main():
  global E,ENV,JDK_ROOT,JDK_INITIAL
  need(os.environ.get('GITHUB_ACTIONS')=='true','Hosted only')
@@ -158,6 +159,8 @@ def main():
  need(lock['packages']['node_modules/react-native-loom']['integrity']==expected,'Wrong Loom lock integrity')
  vendor=SOURCE/'vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz'
  need(sha(vendor)=='b4e6dd100958100e6e7ab1abd46a7e3971ecf17d11fdce308cce704a2a5ab661','Vendor hash')
+ need(output(['node','--version'],app)=='v24.21.0','Wrong Node version')
+ need(output(['npm','--version'],app)=='11.19.0','Wrong npm version')
  run('npm-ci',['npm','ci','--ignore-scripts','--legacy-peer-deps=false','--strict-peer-deps','--no-audit','--no-fund'],app)
  run('rust',['bash','scripts/build-rust-lyrics-android.sh','x86_64'])
  run('prebuild',['node','node_modules/expo/bin/cli','prebuild','--platform','android','--no-install','--template','expo-template-bare-minimum@58.0.35','--skip-dependency-update','expo,react,react-native,expo-status-bar'],app)
