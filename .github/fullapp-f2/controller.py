@@ -5,7 +5,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 PIN='e6ee17e3c644be47fd6c00d293356806bf2e98f8'
-CI_PARENT='915c28ad4da7fac3978a2f32ab86b7874e3dd680'
+CI_PARENT='7f0a83c344afec02d6d8decde19a45cf821c8d8e'
 TREES={'ExpoLyrics':'52d56ec33d1f76bd74a234995dcfae822e5fc394','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'5e535a71a30c44874f6bdb6ec8392469488c73f4'}
 SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
 SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
@@ -219,7 +219,7 @@ def verify_identities():
  checkout=CONTROL.parents[1]
  actual=output(['git','rev-parse','HEAD'],checkout)
  need(actual==expected,'Controller checkout does not match dispatched CI commit')
- need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller 915c28ad')
+ need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller 7f0a83c3')
  need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
  ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
  need(ci_trees==TREES,'CI commit app trees differ from pinned app e6ee17')
