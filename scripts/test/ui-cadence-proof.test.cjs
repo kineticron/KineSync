@@ -172,7 +172,7 @@ test('Swift proof rejects missing class or compiled provider metadata accessor d
  assert.throws(()=>validateSwift('public final class KineSyncUICadenceDiagnosticsModule: Module {}',provider));
 });
 test('link map proves unique live object members not dead stripped names',()=>{
- const text='# Object files:\n[ 1] /p/lib.a(RCTLoomDisplayLink.o)\n[ 2] /p/lib.a(RCTScheduler.o)\n# Sections:\n# Symbols:\n0x10 0x10 [ 1] +[RCTLoomDisplayLink load]\n0x20 0x10 [ 2] +[RCTScheduler load]\n# Dead Stripped Symbols:\n';
+ const text=exactMap;
  assert.equal(parseLinkMap(text).live('RCTLoomDisplayLink.o','+[RCTLoomDisplayLink load]').id,1);
  assert.throws(()=>parseLinkMap(text.replace('0x10 0x10 [ 1] +[RCTLoomDisplayLink load]','')).live('RCTLoomDisplayLink.o','+[RCTLoomDisplayLink load]'));
  assert.throws(()=>parseLinkMap(text.replace('# Sections:','[ 3] /other/RCTLoomDisplayLink.o\n# Sections:')).live('RCTLoomDisplayLink.o','+[RCTLoomDisplayLink load]'));
@@ -369,7 +369,181 @@ test('metadata payload suffix and prefix whitespace remains identity in rehashed
  }
  assert.doesNotThrow(()=>validateMetadata(checkedText(metadata.replace(/^ /gm,'\t  ')),finalSnapshot));
 });
-const exactMap='# Object files:\n[ 1] /p/lib.a(RCTLoomDisplayLink.o)\n[ 2] /p/lib.a(RCTScheduler.o)\n# Sections:\n# Symbols:\n0x10 0x10 [ 1] +[RCTLoomDisplayLink load]\n0x20 0x10 [ 2] +[RCTScheduler load]\n# Dead Stripped Symbols:\n';
+const exactMap='# Path: /p/App\n# Arch: arm64\n# Object files:\n[ 1] /p/lib.a(RCTLoomDisplayLink.o)\n[ 2] /p/lib.a(RCTScheduler.o)\n# Sections:\n# Address\tSize    \tSegment\tSection\n0x10\t0x20\t__TEXT\t__text\n# Symbols:\n# Address\tSize    \tFile  Name\n0x10 0x10 [ 1] +[RCTLoomDisplayLink load]\n0x20 0x10 [ 2] +[RCTScheduler load]\n\n# Dead Stripped Symbols:\n#        \tSize    \tFile  Name\n';
+const terminal='\n# Dead Stripped Symbols:\n#        \tSize    \tFile  Name\n';
+const required='+[RCTLoomDisplayLink load]',requiredLine='0x10 0x10 [ 1] '+required+'\n';
+const descriptor='___block_descriptor_40_ea8_32c80_ZTSKZZ54-[RCTAnimatedModuleProvider getTurboModule:jsInvoker:]ENK3$_2clEbEUlvE__e5_v8\x01?0l';
+const address=0x103b79e30n;
+function mapBytes(live,dead='',base=exactMap){
+ return Buffer.from(base.replace(terminal,()=>live+terminal+dead),'latin1');
+}
+function imageFixture(payload,types=[]){
+ const image=Buffer.alloc(2048+payload.length+1);
+ const word=(offset,value)=>image.writeUInt32LE(value,offset);
+ const wide=(offset,value)=>image.writeBigUInt64LE(value,offset);
+ word(0,0xfeedfacf);word(4,0x0100000c);word(12,2);word(16,3);word(20,216);
+ word(32,0x19);word(36,152);wide(56,address-2048n);wide(64,BigInt(image.length));
+ wide(80,BigInt(image.length));word(96,1);
+ image.write('__objc_methname',104);wide(136,address);wide(144,BigInt(payload.length+1));
+ word(152,2048);word(168,types.length?0:0x80000002);
+ word(184,0x32);word(188,40);word(204,2);word(208,1);word(216,3);word(220,27037*65536+256);
+ word(224,2);word(228,24);word(232,256);word(236,types.length);word(240,352);word(244,descriptor.length+2);
+ image.write(descriptor,353,'latin1');
+ types.forEach((type,index)=>{
+  const offset=256+16*index;
+  word(offset,1);image[offset+4]=type;image[offset+5]=1;wide(offset+8,address);
+ });
+ payload.copy(image,2048);return image;
+}
+function literalLine(size,serialized){
+ return '0x103B79E30\t0x'+size.toString(16)+'\t[  1] literal string: '+serialized+'\n';
+}
+test('LinkMap literal bytes require exact executable mapping, serialization, extent and terminator',()=>{
+ const raw=Buffer.from([129,10,13,9,34,92]),encoded='\x81\\n\\r\\t\\"\\';
+ const image=imageFixture(raw),line=literalLine(7,encoded),map=mapBytes(line,'<<dead>> 0x7 [ 1] literal string: \x81\n');
+ assert.equal(parseLinkMap(map,image).dead_metadata,'UNVERIFIED');
+ assert.throws(()=>parseLinkMap(map));
+ for(const mutation of [line.replace('E30','E31'),line.replace('0x7','0x6'),line.replace('0x7','0x8'),
+  line.replace('\x81','A'),line.replace('\\n','\n# Dead Stripped Symbols:\n'),line.replace('string: ','string:'),
+  line.replace('\\t','\t'),line.replace('\\r','\r'),line.replace('\n',' \n')])
+  assert.throws(()=>parseLinkMap(mapBytes(mutation),image));
+ for(const [offset,value] of [[0,0],[4,7],[12,1],[20,215],[36,160],[80,1],[96,2],[144,6],[152,2047],[168,0],[2049,0],[2054,1]]){
+  const changed=Buffer.from(image);changed[offset]=value;
+  assert.throws(()=>parseLinkMap(map,changed),String(offset));
+ }
+ const overlap=Buffer.alloc(image.length);
+ image.copy(overlap,0,0,184);image.copy(overlap,184,104,184);image.copy(overlap,264,184,248);image.copy(overlap,2048,2048);
+ overlap.writeUInt32LE(296,20);overlap.writeUInt32LE(232,36);overlap.writeUInt32LE(2,96);
+ overlap.writeUInt32LE(336,312);
+ assert.throws(()=>parseLinkMap(map,overlap),/Ambiguous VA/);
+});
+test('LinkMap accepts full serialization or exactly 4095 serialized bytes only for unique supported linker',()=>{
+ const payload='a'.repeat(4094)+'\nZ',encoded='a'.repeat(4094)+'\\nZ';
+ const image=imageFixture(Buffer.from(payload)),make=value=>mapBytes(literalLine(payload.length+1,value));
+ for(const length of [4095,encoded.length])assert.doesNotThrow(()=>parseLinkMap(make(encoded.slice(0,length)),image));
+ for(const length of [4094,4096])assert.throws(()=>parseLinkMap(make(encoded.slice(0,length)),image));
+ const truncated=make(encoded.slice(0,4095));
+ for(const [offset,value] of [[221,0],[216,2],[208,3],[204,1],[184,1],[image.length-1,65],[image.length-2,0]]){
+  const changed=Buffer.from(image);changed[offset]=value;
+  assert.throws(()=>parseLinkMap(truncated,changed));
+ }
+ assert.throws(()=>parseLinkMap(make('a'.repeat(4095)),image));
+});
+test('LinkMap exact framing and original required identities cannot be swallowed or rescued',()=>{
+ const lookup=bytes=>parseLinkMap(bytes).live('RCTLoomDisplayLink.o',required);
+ for(const value of [exactMap.slice(0,-1),exactMap+'\n',exactMap+'# Symbols:\n',exactMap+requiredLine,
+  exactMap+'unknown\n',exactMap.replace('Size    ','Size '),exactMap.replace('arm64','arm64\r'),
+  exactMap.replace('/p/','/p\x81/'),exactMap.replace('[ 1]','[ 01]'),exactMap.replace('[ 1]','[ \x811]'),
+  exactMap.replace(required,required+'\x01'),exactMap.replace(requiredLine,''),exactMap.replace(requiredLine,requiredLine.replace('[ 1]','[ 2]')),
+  exactMap.replace(requiredLine,'')+'<<dead>> 0x10 [ 1] '+required+'\n',
+  exactMap.replace(requiredLine,'')+'<<dead>> 0x10 [ 1] literal string: '+required+'\n',
+  exactMap.replace(terminal,'0x30 0x10 [ 2] '+required+'\n'+terminal),
+  exactMap.replace(terminal,'0x30 0x10 [ 1] '+required+'\n'+terminal),
+  exactMap.replace('[ 1] /p/lib.a(RCTLoomDisplayLink.o)\n',''),
+  exactMap+'<<dead>> 0x1 [ 7] bad\n',exactMap+terminal])assert.throws(()=>lookup(Buffer.from(value,'latin1')));
+ const image=imageFixture(Buffer.from(required));
+ const map=parseLinkMap(mapBytes(literalLine(required.length+1,required),'',exactMap.replace(requiredLine,'')),image);
+ assert.throws(()=>map.live('RCTLoomDisplayLink.o',required));
+ assert.throws(()=>map.live('RCTLoomDisplayLink.o'));
+});
+test('LinkMap accepts a single empty separator only before the exact dead header',()=>{
+ for(const replacement of [terminal.slice(1),'\n'+terminal,terminal.replace('File','file'),'\n# Symbols:\n'+terminal])
+  assert.throws(()=>parseLinkMap(exactMap.replace(terminal,replacement)));
+ assert.throws(()=>parseLinkMap(exactMap.replace(requiredLine,requiredLine+'\n')));
+ assert.throws(()=>parseLinkMap(exactMap+'<<dead>> 0x8 [ 2] row\n\n<<dead>> 0x8 [ 2] other\n'));
+});
+test('LinkMap raw block descriptor with spaces requires one matching defined N_SECT, never proof identity',()=>{
+ const line='0x104060340 0x30 [ 1] '+descriptor+'\n';
+ const live=line.replace('104060340','103B79E30'),dead=line.replace('0x104060340','<<dead>>');
+ const image=types=>imageFixture(Buffer.alloc(47),types);
+ const bytes=mapBytes(live,dead,exactMap.replace(requiredLine,''));
+ const map=parseLinkMap(bytes,image([0x01,0xe,0xee]));
+ assert.throws(()=>map.live('RCTLoomDisplayLink.o'));
+ assert.throws(()=>map.live('RCTLoomDisplayLink.o',required));
+ assert.throws(()=>map.live('RCTLoomDisplayLink.o',descriptor));
+ assert.equal(parseLinkMap(mapBytes('',dead)).dead_metadata,'UNVERIFIED');
+ for(const types of [[],[0x01],[0xee],[0x02],[0xe,0xf],[0xe,0x02]])assert.throws(()=>parseLinkMap(bytes,image(types)));
+ const conflict=image([0xe,0xe]);conflict.writeBigUInt64LE(address+1n,280);
+ assert.throws(()=>parseLinkMap(bytes,conflict));
+ for(const changed of [line,live+live,live.replace('0x30','0x31'),live.replace('0x30','0x0'),live.replace('RCT','RXT')])
+  assert.throws(()=>parseLinkMap(mapBytes(changed),image([0xe])));
+ for(const [offset,value] of [[224,1],[228,16],[232,249],[236,9],[240,1],[245,255],[256,255],[261,0],[261,2],[264,0],[353+descriptor.length,1]]){
+  const changed=image([0xe]);changed[offset]=value;
+  assert.throws(()=>parseLinkMap(bytes,changed),String(offset));
+ }
+ const duplicate=image([0xe]);duplicate.copy(duplicate,272,256,272);
+ duplicate.writeUInt32LE(272,232);duplicate.copy(duplicate,248,224,248);
+ duplicate.writeUInt32LE(4,16);duplicate.writeUInt32LE(240,20);
+ assert.throws(()=>parseLinkMap(bytes,duplicate),/duplicate LC_SYMTAB/);
+});
+test('LinkMap dead descriptor grammar rejects malformed signatures, controls and high bytes',()=>{
+ const row=name=>mapBytes('','<<dead>> 0x30 [ 1] '+name+'\n');
+ for(const name of [descriptor+' ',descriptor.replace('_e5_','_e6_'),descriptor.replace('40_e','40_'),descriptor.replace('v8','v '),
+  descriptor.replace('\x01',''),descriptor.replace('?0','?1'),descriptor.replace('RCT','A'.repeat(584)),'___block_descriptor_40_e\x01'])
+  assert.throws(()=>parseLinkMap(row(name)));
+ for(let byte=0;byte<256;byte++){
+  if(byte===1||byte>=32&&byte<127)continue;
+  assert.throws(()=>parseLinkMap(row(descriptor.replace('\x01',String.fromCharCode(byte)))),String(byte));
+ }
+});
+function captureFixture(change=()=>{}){
+ const root='/derived/Build/',arm=root+'Intermediates.noindex/Mod/Objects-normal/arm64/';
+ const files=new Map(),saved=new Map(),calls=[];
+ const names=['RCTLoomDisplayLink','RCTScheduler','KineSyncUICadenceDiagnosticsModule','ExpoModulesProvider'];
+ for(const name of names)files.set(arm+name+'.o',Buffer.from(name));
+ for(const name of ['libReact-RCTFabric.a','libKineSyncRustLyrics.a'])files.set(root+'Products/'+name,Buffer.from(name));
+ files.set(arm.replace('arm64','x86_64')+'RCTScheduler.o',Buffer.from('wrong architecture'));
+ const setup={derived:'/derived',out:'/out',state:{sha:'a'.repeat(40),run_id:'42',attempt:'3'},linkPath:'/map',
+  find:(base,match)=>[...files.keys()].filter(file=>file.startsWith(base+'/')&&match(file)),
+  readBytes:file=>{
+   if(file==='/map')return Buffer.from('malformed\n');
+   return files.get(file)||saved.get(file);
+  },
+  save:(file,data)=>saved.set('/out/'+file,Buffer.from(data)),
+  tool:(command,args,file,input,bytes)=>{
+   calls.push({command,args,file,input,bytes});
+   return 'output:'+file;
+  }};
+ change({files,arm,setup});
+ assert.throws(()=>proof.captureAndParse(setup),/LinkMap framing/);
+ return {saved,calls,files,arm,receipt:JSON.parse(saved.get('/out/capture-tools.json'))};
+}
+test('early capture retains all synthetic inputs and bound inspection calls before LinkMap failure',()=>{
+ const {saved,calls,files,receipt}=captureFixture();
+ assert.equal(receipt.purpose,'CAPTURE_ONLY_NOT_PROOF');
+ assert.deepEqual([receipt.sha,receipt.run_id,receipt.attempt],['a'.repeat(40),'42','3']);
+ assert.equal(receipt.inputs.length,6);assert.equal(calls.length,18);
+ assert(saved.has('/out/capture-inputs.json'));assert.equal([...saved.keys()].at(-1),'/out/LinkMap.txt');
+ for(const record of receipt.inputs){
+  assert.equal(record.status,'RETAINED');assert.deepEqual(record.candidates,[record.source]);
+  assert.equal(record.source_sha256,hash(files.get(record.source)));
+  assert.equal(record.retained_sha256,hash(saved.get(record.retained)));
+  assert.equal(record.source_sha256,record.retained_sha256);
+  if(!record.tools)continue;
+  const commands=Object.values(record.tools).map(entry=>calls.find(call=>call.file===entry.file));
+  const owner=/RCTScheduler|RCTLoomDisplayLink/.test(record.target);
+  assert.deepEqual(commands.map(call=>call.args[0]),owner?['-a',undefined,'-l','-nm','--macho','-tvV','--full-contents']:['-a',undefined]);
+  assert.equal(commands[1].input,'output:'+commands[0].file);
+  for(const call of commands.filter(call=>call.command!=='swift-demangle')){
+   assert.equal(call.args.at(-1),record.retained);assert.equal(hash(call.bytes),record.source_sha256);
+  }
+ }
+});
+test('early capture never substitutes missing, ambiguous or changed inputs or failed tool output',()=>{
+ const {receipt,calls}=captureFixture(({files,arm,setup})=>{
+  files.set(arm.replace('/Mod/','/Other/')+'RCTScheduler.o',Buffer.from('duplicate'));
+  const find=setup.find,read=setup.readBytes,tool=setup.tool;
+  setup.find=(base,match)=>find(base,match).filter(file=>!file.endsWith('ExpoModulesProvider.o')&&!file.endsWith('libReact-RCTFabric.a'));
+  setup.readBytes=file=>file==='/out/capture-KineSyncUICadenceDiagnosticsModule.o'?Buffer.from('changed'):read(file);
+  setup.tool=(command,...args)=>{if(command==='nm')throw Error('tool failed');return tool(command,...args);};
+ });
+ const [owner,ambiguous,changed,missing,archive]=receipt.inputs;
+ assert.equal(owner.tools.nm.status,'NOT_AVAILABLE');assert.equal(owner.tools.demangled.status,'NOT_AVAILABLE');
+ for(const record of [ambiguous,changed,missing,archive])assert.equal(record.status,'NOT_AVAILABLE');
+ assert.equal(ambiguous.candidates.length,2);assert.deepEqual(missing.candidates,[]);
+ assert.notEqual(changed.source_sha256,changed.retained_sha256);
+ assert(calls.every(call=>call.args.at(-1)===owner.retained));
+});
 test('LinkMap ID-to-path bijection rejects duplicate IDs, paths, rows, headers and unknown symbol IDs',()=>{
  for(const row of ['[ 1] /wrong/Other.o','[ 1] /p/lib.a(RCTLoomDisplayLink.o)','[ 3] /p/lib.a(RCTLoomDisplayLink.o)','[ 01] /wrong/Other.o','[ 9007199254740993] /wrong/Other.o','unparsed object row']){
   const mutation=exactMap.replace('# Sections:',row+'\n# Sections:');
@@ -406,4 +580,19 @@ test('LF record boundaries and exact final-symbol/callee payload boundaries are 
  }
  assert.throws(()=>validateMetadata(metadata,finalSnapshot.replace(' t ',' t  ')));
  rejects(mutate('disassembly',s=>s.replaceAll('bl _objc_msgSend','bl  _objc_msgSend')));
+});
+
+test('raw build decorations never rewrite original compilation identities',()=>{
+ const log='CompileC /d/RCTLoomDisplayLink.o /s/RCTLoomDisplayLink.mm normal arm64 objective-c++\nCompileC /d/RCTScheduler.o /s/RCTScheduler.mm normal arm64 objective-c++\nSwiftCompile normal arm64 /s/KineSyncUICadenceDiagnosticsModule.swift\nSwiftCompile normal arm64 /s/ExpoModulesProvider.swift\n';
+ assert.doesNotThrow(()=>validateCompilation(Buffer.from("        ➜ Explicit dependency on target 'Pods'\n\x1b[36m\x1b[1m[Codegen]\x1b[0m Analyzing package.json\n"+log)));
+ for(const [from,to] of [
+  ['CompileC','Com\x1b[31mpileC'],['SwiftCompile','Swift\x1b[0mCompile'],
+  ['/s/','/s/\x1b[31m'],['arm64','arm\x1b[0m64'],
+  ['/s/','/s/é'],['arm64','arm６4'],['CompileC','CompileC\r'],
+  ['/s/','/s/\b'],['/s/','/s/\x1b[2D'],['/s/','/s/\x1b]0;title\x07'],
+ ])assert.throws(()=>validateCompilation(log.replaceAll(from,to)),JSON.stringify(to));
+ for(const tail of ['\r','\b','\x1b[2D','\x1b]0;title\x07','\x00'])
+  assert.throws(()=>validateCompilation(log+'diagnostic'+tail));
+ for(const bytes of [Buffer.from([0xff]),Buffer.from([0xc3,0x28]),Buffer.from([0xe9])])
+  assert.throws(()=>validateCompilation(Buffer.concat([Buffer.from(log),bytes])));
 });

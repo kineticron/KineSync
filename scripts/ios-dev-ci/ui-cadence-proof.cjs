@@ -30,7 +30,20 @@ function validateIdentity(v){
  need(/^[a-f0-9]{64}$/.test(v.built)&&v.built===v.packaged,'Packaged executable mismatch');
 }
 function validateCompilation(log){
- asciiIdentity(log);
+ // Decode the original bytes strictly. Decorations never become identity bytes.
+ if(Buffer.isBuffer(log))log=strictUtf8(log);
+ need(typeof log==='string'&&strictUtf8(Buffer.from(log,'utf8'))===log,'Invalid compilation UTF-8');
+ const lines=log.split('\n');
+ for(const line of lines){
+  // A task record or named input is validated intact, before any decoration handling.
+  const identity=/^(?:CompileC|SwiftCompile)/.test(line)||/RCTLoomDisplayLink|RCTScheduler|KineSyncUICadenceDiagnosticsModule|ExpoModulesProvider/.test(line);
+  if(identity){asciiIdentity(line);continue;}
+  // Only SGR color decorations are allowed outside identity-bearing records.
+  // This copy is used solely to reject other controls, never to discover records.
+  const decoration=line.replace(/\x1b\[[0-9;]*m/g,'');
+  need(!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(decoration),'Unsupported raw-log control');
+ }
+
  for(const name of ['RCTLoomDisplayLink','RCTScheduler'])
   need(log.split('\n').some(l=>/^CompileC[ \t]/.test(l)&&l.includes('/'+name+'.o ')&&l.includes('/'+name+'.mm ')&&/\barm64\b/.test(l)),'Missing compilation '+name);
  for(const name of ['KineSyncUICadenceDiagnosticsModule','ExpoModulesProvider'])
@@ -44,34 +57,185 @@ function validateSwift(final,provider){
  need(lines.some(l=>l.endsWith(cls+'.definition() -> ExpoModulesCore.ModuleDefinition')),'Missing linked definition');
  need(provider.split('\n').some(l=>/\bU[ \t]/.test(l)&&l.endsWith('type metadata accessor for '+cls)),'Missing compiled provider reference');
 }
-function parseLinkMap(text){
- asciiIdentity(text);
- const lines=text.split('\n'),headers=['# Object files:','# Sections:','# Symbols:','# Dead Stripped Symbols:'];
- const positions=headers.map(header=>{
-  const found=lines.flatMap((line,i)=>line===header?[i]:[]);
-  need(found.length===1,'Missing/ambiguous LinkMap header '+header);return found[0];
- });
- need(positions.every((n,i)=>i===0||n>positions[i-1]),'Unordered LinkMap tables');
- const rows=(from,to)=>lines.slice(from+1,to).filter(line=>line!==''&&!line.startsWith('# '));
+const descriptorPrefix=Buffer.from('___block_descriptor_');
+function descriptorName(field){
+ need(field.length<=583,'Oversized block descriptor');
+ const name=field.toString('latin1');
+ const match=/^___block_descriptor_([1-9]\d{1,2})(?:_ea?8_(?:32|40)[rbswc][ A-Za-z0-9$:\[\]_-]*)?_e([1-9]\d{0,2})_([\x01 "#()*,0-9:<=>?A-Za-z\[\]^_{}]+)$/.exec(name);
+ need(match&&Number(match[1])>=32&&Number(match[1])<=260,'Unsupported block descriptor');
+ const length=Number(match[2]),signature=match[3].slice(0,length);
+ need(/^l(?:u(?:32|40|48)l8)?$/.test(match[3].slice(length))&&
+  /^(?:[vBdq#]|\x01(?:"[A-Za-z<>]+"|\?<v\x01\?>)?|\{[A-Za-z0-9_:<>=^\x01{}]+\})[1-9]\d{0,2}\x01\?0(?:.*\d)?$/.test(signature),
+  'Malformed block descriptor signature');
+ return name;
+}
+function descriptorIndex(bytes,table,ordinals){
+ need(table,'Missing LC_SYMTAB');
+ const {symbols,count,strings,size}=table,end=strings+size,index=new Map();
+ for(let pos=symbols;pos<symbols+count*16;pos+=16){
+  const type=bytes[pos+4];
+  if((type&0xe0)!==0||(type&0x0e)===0)continue;
+  const start=strings+bytes.readUInt32LE(pos);
+  need(start<end,'Invalid symbol string offset');
+  if(start+descriptorPrefix.length>end||!bytes.subarray(start,start+descriptorPrefix.length).equals(descriptorPrefix))continue;
+  const stop=bytes.indexOf(0,start);
+  need(stop>=start&&stop<end,'Unterminated symbol string');
+  const name=bytes.toString('latin1',start,stop);
+  const definition={type:type&0x0e,section:ordinals[bytes[pos+5]-1],address:bytes.readBigUInt64LE(pos+8)};
+  index.set(name,index.has(name)?null:definition);
+ }
+ return index;
+}
+function linkMapImage(bytes){
+ need(Buffer.isBuffer(bytes)&&bytes.length>=32&&bytes.readUInt32LE(0)===0xfeedfacf&&
+  bytes.readUInt32LE(4)===0x0100000c&&bytes.readUInt32LE(12)===2,'Expected thin arm64 Mach-O executable');
+ const count=bytes.readUInt32LE(16),end=32+bytes.readUInt32LE(20),sections=[],segments=[];
+ need(end<=bytes.length,'Truncated load commands');
+ let offset=32,buildVersion=false,table,indexByName;
+ const ordinals=[];
+ const linkers=[];
+ for(let index=0;index<count;index++){
+  need(offset+8<=end,'Missing load command');
+  const command=bytes.readUInt32LE(offset),length=bytes.readUInt32LE(offset+4);
+  need(length>=8&&length%8===0&&offset+length<=end,'Invalid load command size');
+  if(command===2){
+   need(!table&&length===24,'Invalid or duplicate LC_SYMTAB');
+   const symbols=bytes.readUInt32LE(offset+8),entries=bytes.readUInt32LE(offset+12);
+   const strings=bytes.readUInt32LE(offset+16),size=bytes.readUInt32LE(offset+20);
+   need(symbols>=end&&symbols+entries*16<=strings&&strings+size<=bytes.length,'Invalid symbol table bounds');
+   table={symbols,count:entries,strings,size};
+  }
+  if(command===0x32){
+   need(!buildVersion&&length>=24&&length===24+8*bytes.readUInt32LE(offset+20),'Invalid LC_BUILD_VERSION');
+   buildVersion=true;
+   for(let pos=offset+24;pos<offset+length;pos+=8)
+    if(bytes.readUInt32LE(pos)===3)linkers.push(bytes.readUInt32LE(pos+4));
+  }
+  if(command===0x19){
+   need(length>=72&&length===72+80*bytes.readUInt32LE(offset+64),'Invalid segment command');
+   const start=bytes.readBigUInt64LE(offset+24),limit=start+bytes.readBigUInt64LE(offset+32);
+   const file=bytes.readBigUInt64LE(offset+40),size=bytes.readBigUInt64LE(offset+48);
+   need(limit<=1n<<64n&&size<=limit-start&&file+size<=bytes.length,'Invalid segment bounds');
+   if(limit>start)segments.push({start,limit});
+   for(let pos=offset+72;pos<offset+length;pos+=80){
+    const address=bytes.readBigUInt64LE(pos+32),stop=address+bytes.readBigUInt64LE(pos+40);
+    need(address>=start&&stop<=limit,'Section outside segment');
+    const literal=(bytes.readUInt32LE(pos+64)&255)===2,base=BigInt(bytes.readUInt32LE(pos+48));
+    if(literal)need(base===file+address-start&&base>=end&&stop-start<=size,'Invalid literal file mapping');
+    const section={start:address,limit:stop,literal,base};
+    ordinals.push(section);
+    if(stop>address)sections.push(section);
+   }
+  }
+  offset+=length;
+ }
+ need(offset===end,'Unconsumed load commands');
+ for(const ranges of [segments,sections]){
+  ranges.sort((left,right)=>left.start<right.start?-1:left.start>right.start?1:0);
+  need(ranges.every((range,index)=>!index||ranges[index-1].limit<=range.start),'Ambiguous VA mapping');
+ }
+ const literals=sections.filter(section=>section.literal);
+ function literal(address,size,payload){
+  need(linkers.length===1&&linkers[0]===27037*65536+256,'Expected unique linker 27037.1.0');
+  const section=literals.find(range=>address>=range.start&&address<range.limit);
+  need(section&&size>0n&&address+size<=section.limit,'Unmapped literal extent');
+  const begin=Number(section.base+address-section.start),last=begin+Number(size)-1;
+  need(bytes[last]===0,'Missing literal terminator');
+  let written=0;
+  const emit=value=>{
+   if(written<4095||payload.length!==4095)need(payload[written]===value,'Literal byte mismatch');
+   written++;
+  };
+  for(let pos=begin;pos<last;pos++){
+   const value=bytes[pos];
+   need(value!==0,'Embedded literal terminator');
+   if(value===10||value===13||value===9||value===34){
+    emit(92);emit(value===10?110:value===13?114:value===9?116:34);
+   }else emit(value);
+  }
+  need(payload.length===written||payload.length===4095&&written>4095,'Invalid literal length');
+ }
+ function descriptor(address,size,name){
+  indexByName??=descriptorIndex(bytes,table,ordinals);
+  const definition=indexByName.get(name);
+  need(definition&&definition.type===0x0e&&definition.address===address,'Missing or conflicting block descriptor definition');
+  const section=definition.section;
+  need(section&&!section.literal&&size>0n&&address>=section.start&&address+size<=section.limit,'Invalid descriptor section extent');
+ }
+ return {literal,descriptor};
+}
+function parseLinkMap(input,executable){
+ const bytes=typeof input==='string'?Buffer.from(asciiIdentity(input)):input;
+ need(Buffer.isBuffer(bytes),'Expected LinkMap bytes');
+ const verify=executable===undefined?null:linkMapImage(executable);
+ const descriptors=new Set();
+ let cursor=0;
+ const next=()=>{
+  const end=bytes.indexOf(10,cursor);
+  need(end>=0,'Expected LF-terminated LinkMap record');
+  const row=bytes.subarray(cursor,end);cursor=end+1;return row;
+ };
+ const ascii=row=>asciiIdentity(row.toString('latin1'));
+ const expect=pattern=>need(pattern.test(ascii(next())),'Invalid LinkMap framing '+pattern);
  const id=value=>{const number=Number(value);need(Number.isSafeInteger(number)&&number>=0,'Unsupported object ID');return number;};
- const objects=rows(positions[0],positions[1]).map(line=>{
-  const m=/^\[[ \t]*([0-9]+)\] (.+)$/.exec(line);need(m,'Unsupported object table row');
-  return {id:id(m[1]),member:m[2]};
- });
- need(objects.length>0&&new Set(objects.map(o=>o.id)).size===objects.length&&new Set(objects.map(o=>o.member)).size===objects.length,'Duplicate object ID/path');
- const symbols=rows(positions[2],positions[3]).map(line=>{
-  const m=/^(0x[0-9a-fA-F]+)[ \t]+(0x[0-9a-fA-F]+)[ \t]+\[[ \t]*([0-9]+)\] (.+)$/.exec(line);
-  need(m,'Unsupported symbol table row');
-  const row={address:BigInt(m[1]),size:BigInt(m[2]),id:id(m[3]),name:m[4]};
-  need(objects.some(o=>o.id===row.id),'Unknown symbol object ID');return row;
- });
- const keys=symbols.map(s=>[s.address,s.size,s.id,s.name].join('|'));
- need(new Set(keys).size===keys.length,'Duplicate symbol table row');
- return {live(name,symbol){
-  const found=objects.filter(o=>new RegExp('(?:[/(:])'+escape(name)+'\\)?$').test(o.member));
+ const objects=[],ids=new Set(),paths=new Set(),symbols=[],keys=new Set();
+ expect(/^# Path: \/[ -~]*[!-~]$/);
+ expect(/^# Arch: arm64$/);
+ expect(/^# Object files:$/);
+ for(let line=ascii(next());line!=='# Sections:';line=ascii(next())){
+  const match=/^\[[ \t]*(0|[1-9][0-9]*)\] ([!-~](?:[ -~]*[!-~])?)$/.exec(line);
+  need(match,'Unsupported object table row');
+  const number=id(match[1]),member=match[2];
+  need(!ids.has(number)&&!paths.has(member),'Duplicate object ID/path');
+  ids.add(number);paths.add(member);objects.push({id:number,member});
+ }
+ need(objects.length,'Missing objects');
+ expect(/^# Address\tSize    \tSegment\tSection$/);
+ for(let line=ascii(next());line!=='# Symbols:';line=ascii(next()))
+  need(/^0x[\da-fA-F]{1,16}[ \t]+0x[\da-fA-F]{1,16}[ \t]+[!-~]+[ \t]+[!-~]+$/.test(line),'Unsupported section row');
+ expect(/^# Address\tSize    \tFile  Name$/);
+ const terminal=Buffer.from('# Dead Stripped Symbols:'),literal=Buffer.from('literal string: ');
+ let dead=false;
+ while(cursor<bytes.length){
+  const row=next();
+  if(!dead&&row.length===0){
+   need(next().equals(terminal),'Expected terminal dead table after separator');
+   dead=true;expect(/^#        \tSize    \tFile  Name$/);continue;
+  }
+  const close=row.indexOf(93);
+  need(close>=0&&row[close+1]===32&&row.length>close+2,'Malformed symbol row');
+  const match=/^(0x[\da-fA-F]{1,16}|<<dead>>)[ \t]+(0x[\da-fA-F]{1,16})[ \t]+\[[ \t]*(0|[1-9][0-9]*)\]$/.exec(ascii(row.subarray(0,close+1)));
+  need(match&&(match[1]==='<<dead>>')===dead,'Unexpected LinkMap row or table reentry');
+  const number=id(match[3]),size=BigInt(match[2]),field=row.subarray(close+2);
+  need(ids.has(number),'Unknown symbol object ID');
+  const data=field.subarray(0,literal.length).equals(literal);
+  if(data){
+   const payload=field.subarray(literal.length);
+   need(!payload.includes(0)&&!payload.includes(13)&&!payload.includes(9),'Invalid literal framing');
+   if(dead)continue;
+   need(verify,'Missing literal executable');
+   verify.literal(BigInt(match[1]),size,payload);
+  }else if(field.subarray(0,descriptorPrefix.length).equals(descriptorPrefix)){
+   const descriptor=descriptorName(field);
+   if(dead)continue;
+   need(verify&&!descriptors.has(descriptor),'Missing executable or repeated descriptor');
+   verify.descriptor(BigInt(match[1]),size,descriptor);
+   descriptors.add(descriptor);continue;
+  }
+  const name=data?null:ascii(field);
+  if(!data)need(/^[!-~]/.test(name)&&!name.startsWith('literal string:'),'Malformed symbol name');
+  if(dead)continue;
+  const address=BigInt(match[1]),key=[address,size,number,name].join('|');
+  need(!keys.has(key),'Duplicate symbol table row');keys.add(key);
+  if(!data)symbols.push({address,size,id:number,name});
+ }
+ need(dead,'Missing dead table');
+ return {dead_metadata:'UNVERIFIED',live(name,symbol){
+  const found=objects.filter(object=>new RegExp('(?:[/(:])'+escape(name)+'\\)?$').test(object.member));
   need(found.length===1,'Missing/ambiguous object '+name);
-  need(symbols.some(s=>s.id===found[0].id&&(!symbol||s.name===symbol)),'Object not live '+name);
-  return {...found[0],definitions:symbols.filter(s=>s.id===found[0].id&&(!symbol||s.name===symbol))};
+  const definitions=symbols.filter(row=>symbol===undefined?row.id===found[0].id:row.name===symbol);
+  need(definitions.length&&(symbol===undefined||definitions.length===1&&definitions[0].id===found[0].id),'Missing/ambiguous live identity '+name);
+  return {...found[0],definitions};
  }};
 }
 
@@ -361,6 +525,61 @@ function walk(dir,predicate){
  return found;
 }
 function one(values,label){need(values.length===1,'Missing/ambiguous '+label);return values[0];}
+const objectNames=['RCTLoomDisplayLink','RCTScheduler','KineSyncUICadenceDiagnosticsModule','ExpoModulesProvider'];
+const ownerCommands={
+ sections:['otool',['-l']],
+ symbols:['nm',['-nm']],
+ relocations:['llvm-objdump',['--macho','--reloc']],
+ disassembly:['otool',['-tvV']]
+};
+function captureAndParse({derived,out,state,save,tool,linkPath,packaged,find=walk,readBytes=fs.readFileSync}){
+ const build=path.join(derived,'Build'),intermediates=path.join(build,'Intermediates.noindex');
+ const receipt={purpose:'CAPTURE_ONLY_NOT_PROOF',sha:state.sha,run_id:state.run_id,attempt:state.attempt,inputs:[]};
+ const targets=[...objectNames.map(name=>name+'.o'),'libReact-RCTFabric.a','libKineSyncRustLyrics.a'];
+ for(const target of targets){
+  const object=target.endsWith('.o'),record={target,status:'NOT_AVAILABLE',candidates:[]};
+  receipt.inputs.push(record);
+  try{
+   record.candidates=find(object?intermediates:build,file=>path.basename(file)===target&&(!object||file.includes('/Objects-normal/arm64/')));
+   if(record.candidates.length!==1)continue;
+   record.source=record.candidates[0];
+   const bytes=readBytes(record.source),file='capture-'+target;
+   record.source_sha256=hash(bytes);
+   save(file,bytes);
+   record.retained=path.join(out,file);
+   record.retained_sha256=hash(readBytes(record.retained));
+   need(record.retained_sha256===record.source_sha256&&hash(readBytes(record.source))===record.source_sha256,'Capture bytes changed');
+   record.status='RETAINED';
+  }catch(error){record.error=String(error.message);}
+ }
+ save('capture-inputs.json',JSON.stringify(receipt,null,2));
+ for(const record of receipt.inputs){
+  if(record.status!=='RETAINED'||!record.target.endsWith('.o'))continue;
+  const name=record.target.slice(0,-2),prefix='capture-'+name+'.',binary=record.retained;
+  const inspect=(kind,command,args,input)=>{
+   const file=prefix+kind+'.txt';
+   try{
+    const bytes=readBytes(binary);
+    need(hash(bytes)===record.source_sha256,'Changed captured object');
+    const result=tool(command,args,file,input,input===undefined?bytes:undefined);
+    need(hash(readBytes(binary))===record.source_sha256,'Changed captured object');
+    record.tools[kind]={status:'RETAINED',file};return result;
+   }catch(error){record.tools[kind]={status:'NOT_AVAILABLE',error:String(error.message)};}
+  };
+  record.tools={};
+  const nm=inspect('nm','nm',['-a',binary]);
+  if(nm!==undefined)inspect('demangled','swift-demangle',[],nm);
+  else record.tools.demangled={status:'NOT_AVAILABLE',error:'Missing nm output'};
+  if(objectNames.slice(0,2).includes(name)){
+   for(const [kind,[command,args]] of Object.entries(ownerCommands))inspect(kind,command,[...args,binary]);
+   inspect('section-bytes','llvm-objdump',['--full-contents',binary]);
+  }
+ }
+ save('capture-tools.json',JSON.stringify(receipt,null,2));
+ const link=readBytes(linkPath);save('LinkMap.txt',link);
+ return parseLinkMap(link,packaged);
+}
+module.exports.captureAndParse=captureAndParse;
 function artifact(env=process.env){
  need(process.platform==='darwin','Requires Apple artifact tooling');
  need(env.UI_CADENCE_STATIC_PROOF_FORMAT==='apple-slot-relocations-v1','Unexpected static proof workflow format');
@@ -430,8 +649,8 @@ function artifact(env=process.env){
    arch,built:hash(fs.readFileSync(binary)),packaged:hash(packaged)};
   save('identity.json',JSON.stringify(identity,null,2));validateIdentity(identity);
   validateCompilation(read(path.join(evidence,'native-build.log')));
-  const link=read(path.join(evidence,'app-rust-LinkMap.txt'));save('LinkMap.txt',link);
-  const map=parseLinkMap(link),names=['RCTLoomDisplayLink','RCTScheduler','KineSyncUICadenceDiagnosticsModule','ExpoModulesProvider'],objects={};
+  const linkPath=path.join(evidence,'app-rust-LinkMap.txt');
+  const map=captureAndParse({derived,out,state,save,tool,linkPath,packaged}),names=objectNames,objects={};
   for(const name of names){
    const member=map.live(name+'.o',names.indexOf(name)<2?'+['+name+' load]':undefined);
    const object=one(walk(path.join(derived,'Build/Intermediates.noindex'),f=>path.basename(f)===name+'.o'&&f.includes('/Objects-normal/arm64/')),name+' object');
@@ -456,16 +675,10 @@ function artifact(env=process.env){
   const owners=[];
   for(const [index,name] of names.slice(0,2).entries()){
    const retained=objects[name].object,bytes=fs.readFileSync(retained);
-   const commands={
-    sections:['otool',['-l',retained]],
-    symbols:['nm',['-nm',retained]],
-    relocations:['llvm-objdump',['--macho','--reloc',retained]],
-    disassembly:['otool',['-tvV',retained]]
-   };
    const outputs={};
-   for(const [kind,[decoder,args]] of Object.entries(commands)){
+   for(const [kind,[decoder,args]] of Object.entries(ownerCommands)){
     const file=name+'.'+kind+'.txt';
-    tool(decoder,args,file,undefined,bytes);outputs[kind]=toolRecords[file];
+    tool(decoder,[...args,retained],file,undefined,bytes);outputs[kind]=toolRecords[file];
    }
    tool('llvm-objdump',['--full-contents',retained],name+'.section-bytes.txt',undefined,bytes);
    need(hash(fs.readFileSync(retained))===objects[name].sha256,'Retained object changed during inspection');
@@ -502,6 +715,7 @@ function artifact(env=process.env){
   const report={status:'STATIC_ARTIFACT_PROOF_PASS',identity,run_id:state.run_id,attempt:state.attempt,
    ipa_sha256:hash(fs.readFileSync(ipa)),vendor_sha256:hash(fs.readFileSync(vendor)),source,objects,owners,proof_format:'apple-slot-relocations-v1',
    tools:toolIdentities,tool_evidence_files:Object.keys(toolRecords),provider_sha256:hash(fs.readFileSync(provider)),swift_sha256:hash(fs.readFileSync(swift)),
+   linkmap_scope:'Required live identities only',dead_metadata:map.dead_metadata,
    runtime_module_lookup:'NOT_RUN',runtime_protocol_cast:'NOT_RUN',runtime_export:'NOT_RUN',
    packaged_runtime_js_proven:false,device_artifact_verified:false,
    control_flow_scope:'Validated contiguous method-entry straight-line prefixes only; no CFG reconstruction or runtime reachability claim',
