@@ -452,6 +452,11 @@ impl Filter {
     }
 }
 impl Gpu {
+    /// Identity of the adapter backing this device, for offscreen verification.
+    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.adapter_handle.get_info()
+    }
+
     pub async fn new(width: u32, height: u32) -> Result<Self, Error> {
         Self::new_scaled(width, height, 1.0).await
     }
