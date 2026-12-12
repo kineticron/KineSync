@@ -5,7 +5,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 PIN='f2f244c8e20dd858b6dd197fdf7e81f23a354c91'
-CI_PARENT='c5df71f79c35610b76aa09d278af99d280f91463'
+CI_PARENT='810db64b4c7b4ac9c84fe4f4f95814be7be4b881'
 TREES={'ExpoLyrics':'6f06df8df55d754ba8b7070f0a24ecf93322faef','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'9937380370f6b82e2430f7de30a0072e1aa41434'}
 SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
 SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
@@ -219,7 +219,7 @@ def verify_identities():
  checkout=CONTROL.parents[1]
  actual=output(['git','rev-parse','HEAD'],checkout)
  need(actual==expected,'Controller checkout does not match dispatched CI commit')
- need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller c5df71f')
+ need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller 810db64')
  need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
  ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
  need(ci_trees==TREES,'CI commit app trees differ from app f2')
@@ -261,6 +261,7 @@ def main():
   GRADLE_USER_HOME=str(paths['gradle']),ANDROID_USER_HOME=str(paths['android-user']),ANDROID_HOME=str(paths['sdk']),ANDROID_SDK_ROOT=str(paths['sdk']),
   CARGO_TARGET_DIR=str(paths['cargo-target']),JAVA_HOME=str(jdk),CI='1',KINESYNC_RENDERER='loom',KINESYNC_ANDROID_RETAIN_OUTPUTS='1',
   CARGO_BUILD_JOBS='1',CMAKE_BUILD_PARALLEL_LEVEL='1',KINESYNC_NATIVE_JOB_POOL_SIZE='1',KINESYNC_NATIVE_POOL_VERIFIER=str(CONTROL/'verify-native-pools.py'),
+  KINESYNC_NATIVE_POOL_DIAGNOSTIC_RUNNER=str(CONTROL/'retain-native-pool.py'),KINESYNC_NATIVE_POOL_DIAGNOSTICS=str(E/'native-pool'),
   KINESYNC_ANDROID_COMPILE_API='37',KINESYNC_ANDROID_COMPILE_TARGET='android-37.0',KINESYNC_ANDROID_COMPILE_JAR=str(paths['sdk']/'platforms/android-37.0/android.jar'),
   JAVA_TOOL_OPTIONS='-Djava.io.tmpdir='+str(paths['tmp']),JAVA_OPTS='-Xmx128m -XX:MaxMetaspaceSize=128m',
   ORG_GRADLE_PROJECT_org_gradle_java_installations_auto_download='false',

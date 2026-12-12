@@ -27,7 +27,9 @@ gradle.beforeProject { project ->
               def graph = modelKt.getMethod('getNinjaBuildFile', abiType).invoke(null, abiModel).canonicalFile
               logger.lifecycle("Native pool graph ${nativeTask.path} variant=${abiModel.variant.variantName} abi=${abiModel.info} graph=${graph}")
               def proof = project.providers.exec {
-                commandLine 'python3', System.getenv('KINESYNC_NATIVE_POOL_VERIFIER'),
+                ignoreExitValue = true
+                commandLine 'python3', System.getenv('KINESYNC_NATIVE_POOL_DIAGNOSTIC_RUNNER'),
+                            System.getenv('KINESYNC_NATIVE_POOL_VERIFIER'),
                             graph.absolutePath, nativeTask.path, abiModel.variant.variantName,
                             abiModel.info.toString()
               }
