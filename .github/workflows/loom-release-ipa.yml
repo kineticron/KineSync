@@ -1,8 +1,7 @@
 name: Loom unsigned iOS Release IPA
 
 on:
-  push:
-    branches: [loom-spike]
+  workflow_dispatch:
 
 permissions:
   contents: read

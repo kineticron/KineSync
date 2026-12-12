@@ -1,13 +1,13 @@
 name: Loom Android emulator benchmark
 
 on:
-  push:
-    branches: [loom-spike]
+  workflow_dispatch:
 
 env:
   BASELINE_SHA: 630b3f75146f6dad7f49cd98284f72f1d0cdc0e2
   LOOM_ORIGINAL_SHA: 951b97e6036c2e5a6bf3f13df4dfbeca221ca699
-  KINESYNC_EXPECTED_HARNESS_SHA: ${{ github.sha }}
+  KINESYNC_EXPECTED_HARNESS_SHA: 71b5f3dbde2c4c8e81c8196563c0d7f316a47685
+  KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA: 6fb02b469b63dc58f54b312371b7477cca085092
   BASELINE_PEER_POLICY: recorded-baseline
 
 permissions:
@@ -40,7 +40,7 @@ jobs:
       - name: Checkout benchmark harness
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.KINESYNC_EXPECTED_HARNESS_SHA }}
           path: harness
           fetch-depth: 0
           persist-credentials: false
@@ -99,9 +99,16 @@ jobs:
       - name: Checkout benchmark harness
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.KINESYNC_EXPECTED_HARNESS_SHA }}
           path: harness
           fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout runtime with its required build parent
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA }}
+          path: runtime
+          fetch-depth: 2
           persist-credentials: false
       - name: Checkout baseline Metro source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -128,8 +135,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence
-          printf 'runner_image=%s %s\nrun=%s\nharness=%s\nbaseline=%s\nloom=%s\n' \
-            "${ImageOS:-}" "${ImageVersion:-}" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$BASELINE_SHA" "$LOOM_ORIGINAL_SHA" \
+          printf 'runner_image=%s %s\nrun=%s\nworkflow_sha=%s\nharness=%s\nruntime_harness=%s\nbaseline=%s\nloom=%s\n' \
+            "${ImageOS:-}" "${ImageVersion:-}" "$GITHUB_RUN_ID" "$GITHUB_SHA" \
+            "$KINESYNC_EXPECTED_HARNESS_SHA" "$KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA" "$BASELINE_SHA" "$LOOM_ORIGINAL_SHA" \
             > evidence/session.txt
           uname -a >> evidence/session.txt
           for variant in baseline loom; do
@@ -138,7 +146,7 @@ jobs:
             test "$(git -C "sources/$variant" rev-parse HEAD)" = "$source_sha"
             (cd "downloaded/apk-$variant" && sha256sum --check "$variant.apk.sha256")
             grep -Fx "source_sha=$source_sha" "downloaded/apk-$variant/build-info.txt"
-            grep -Fx "harness_sha=$GITHUB_SHA" "downloaded/apk-$variant/build-info.txt"
+            grep -Fx "harness_sha=$KINESYNC_EXPECTED_HARNESS_SHA" "downloaded/apk-$variant/build-info.txt"
             mkdir -p "apks/$variant"
             mv "downloaded/apk-$variant/$variant.apk" "apks/$variant/"
             cp "downloaded/apk-$variant/build-info.txt" "evidence/$variant-build-info.txt"
@@ -211,7 +219,7 @@ jobs:
           disable-linux-hw-accel: 'false'
           disable-animations: 'true'
           emulator-options: -no-window -noaudio -no-boot-anim -no-snapshot -gpu swiftshader -feature Vulkan
-          script: python3 harness/scripts/loom-benchmark/run.py --baseline sources/baseline --loom sources/loom --apk-dir apks --output evidence
+          script: python3 runtime/scripts/loom-benchmark/run.py --build-harness harness --baseline sources/baseline --loom sources/loom --apk-dir apks --output evidence
       - name: Verify and summarize complete trials
         run: |
           python3 harness/scripts/loom-benchmark/summarize.py --output evidence --trace-processor "$TRACE_PROCESSOR"
