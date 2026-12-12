@@ -4,9 +4,9 @@ import base64,datetime,hashlib,json,os,re,shutil,stat,subprocess,sys,traceback,z
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
-PIN='f2f244c8e20dd858b6dd197fdf7e81f23a354c91'
-CI_PARENT='810db64b4c7b4ac9c84fe4f4f95814be7be4b881'
-TREES={'ExpoLyrics':'6f06df8df55d754ba8b7070f0a24ecf93322faef','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'9937380370f6b82e2430f7de30a0072e1aa41434'}
+PIN='e6ee17e3c644be47fd6c00d293356806bf2e98f8'
+CI_PARENT='81f4a8e51d1c19e3db1219b5cca2e8985d485647'
+TREES={'ExpoLyrics':'52d56ec33d1f76bd74a234995dcfae822e5fc394','native':'f5332b040e1a2e522950c35b80a2c36a25d1b6f9','vendor':'5e535a71a30c44874f6bdb6ec8392469488c73f4'}
 SIGNING_KEYS=('ANDROID_KEYSTORE_BASE64','ANDROID_KEYSTORE_PASSWORD','ANDROID_KEY_ALIAS','ANDROID_KEY_PASSWORD')
 SELECTED_BRANCH='ci/fullapp-f2-dec12-35cc64549d'
 os.umask(0o077)
@@ -219,10 +219,10 @@ def verify_identities():
  checkout=CONTROL.parents[1]
  actual=output(['git','rev-parse','HEAD'],checkout)
  need(actual==expected,'Controller checkout does not match dispatched CI commit')
- need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller 810db64')
+ need(output(['git','rev-parse','HEAD^'],checkout)==CI_PARENT,'CI commit is not a direct child of reviewed controller 81f4a8e')
  need(output(['git','diff','--name-only','HEAD'],checkout)=='','Controller checkout modified')
  ci_trees={p:output(['git','rev-parse','HEAD:'+p],checkout) for p in TREES}
- need(ci_trees==TREES,'CI commit app trees differ from app f2')
+ need(ci_trees==TREES,'CI commit app trees differ from pinned app e6ee17')
  clean_source()
  app=output(['git','rev-parse','HEAD'],SOURCE)
  app_trees={p:output(['git','rev-parse','HEAD:'+p],SOURCE) for p in TREES}
@@ -290,10 +290,10 @@ def main():
  run('cargo-ndk',['cargo','+1.97.0','install','cargo-ndk','--version','4.1.2','--locked'])
  app=SOURCE/'ExpoLyrics'
  lock=json.loads((app/'package-lock.json').read_text())
- expected='sha512-Ie7PFLuTEf4LehynZ8cvx5ypusNPzw2qLLAbNlb69bul5h24JNgG1b/oiuXjEbfCphN7GS+ykkwAZ0tb0F9oMQ=='
+ expected='sha512-w0U5o15rBvlm+Y8zz8q0mUJbviKmS5BMmzCDH/7oA5QNXfRj2HXw2ZiEh6/xEJPa8oSFblqKxSrmkEi3zfBgqg=='
  need(lock['packages']['node_modules/react-native-loom']['integrity']==expected,'Wrong Loom lock integrity')
  vendor=SOURCE/'vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz'
- need(sha(vendor)=='b4e6dd100958100e6e7ab1abd46a7e3971ecf17d11fdce308cce704a2a5ab661','Vendor hash')
+ need(sha(vendor)=='f0b5a90a68688e41aec1700baa3ff2468c6bbbe88181c04d5778bba9aa64271b','Vendor hash')
  need(output(['node','--version'],app)=='v24.21.0','Wrong Node version')
  need(output(['npm','--version'],app)=='11.19.0','Wrong npm version')
  run('npm-ci',['npm','ci','--ignore-scripts','--legacy-peer-deps=false','--strict-peer-deps','--no-audit','--no-fund'],app)

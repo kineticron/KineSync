@@ -33,7 +33,7 @@ jobs:
       - name: Checkout exact delivered app
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: f2f244c8e20dd858b6dd197fdf7e81f23a354c91
+          ref: e6ee17e3c644be47fd6c00d293356806bf2e98f8
           path: source
           persist-credentials: false
           clean: false
