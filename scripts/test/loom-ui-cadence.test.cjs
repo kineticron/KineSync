@@ -148,6 +148,7 @@ test('canonical patch reconstructs exactly two full override members with unchan
   assert.deepEqual([...am.keys()].sort(),[...bm.keys()].sort());
   assert.deepEqual([...am].filter(([k,v])=>bm.get(k)!==v).map(([k])=>k).sort(),members.map(m=>'package/'+m).sort());
   execFileSync('patch',['-p1','--batch','-i',path.join(root,'vendor',name+'-ui-cadence.patch')],{cwd:path.join(before,'package')});
+  execFileSync('patch',['-p1','--batch','-i',path.join(root,'vendor',name+'-promotion.patch')],{cwd:path.join(before,'package')});
   for(const member of members) assert.equal(fs.readFileSync(path.join(before,'package',member),'utf8'),source(member));
   const manifest=JSON.parse(source('overrides.json'));
   assert.equal(manifest.overrides.find(o=>o.file==='React/Fabric/RCTScheduler.mm').baseHash,'0d1ede5f7e414798c83eef3b0a0f235a26eb60c023787e68397e067d9795814f');
