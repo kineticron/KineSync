@@ -18,6 +18,12 @@ const indentation=text=>text.replace(/^[ \t]+/,'');
 function oneLine(text){need(typeof text==='string'&&!text.includes('\0')&&strictUtf8(Buffer.from(text,'utf8'))===text&&/^[^\r\n]+\r?\n?$/.test(text),'Ambiguous line output');return text.replace(/\r?\n$/,'');}
 const read=f=>strictUtf8(fs.readFileSync(f));
 const escape=s=>s.replace(/[.*+?^$()|[\]\\{}]/g,'\\$&');
+function validateLoomRef(ref){
+ need(typeof ref==='string','Loom-only artifact proof');
+ const branch=ref.startsWith('refs/heads/')?ref.slice('refs/heads/'.length):ref;
+ need(branch==='loom-spike','Loom-only artifact proof');
+ return branch;
+}
 function validateIdentity(v){
  need(/^[a-f0-9]{40}$/.test(v.event)&&v.event===v.checkout&&v.event===v.diagnostics,'Source SHA mismatch');
  need(v.configuration==='Debug'&&v.platform==='iphoneos'&&v.arch==='arm64','Wrong target');
@@ -343,7 +349,7 @@ function validateBindings(evidence,id){
  for(const [selector,calls] of Object.entries(found))need(calls.length>0,'Missing supported binding '+selector);
  return found;
 }
-module.exports={validateMetadata,validateOwner,validateBindings,validateSwift,parseLinkMap,validateCompilation,validateIdentity,parseObject,checkedOutput,validateToolHelp,strictUtf8,asciiIdentity,oneLine};
+module.exports={validateLoomRef,validateMetadata,validateOwner,validateBindings,validateSwift,parseLinkMap,validateCompilation,validateIdentity,parseObject,checkedOutput,validateToolHelp,strictUtf8,asciiIdentity,oneLine};
 
 function walk(dir,predicate){
  const found=[];
@@ -404,7 +410,7 @@ function artifact(env=process.env){
   save('sdk-path.txt',run('xcrun',['--show-sdk-path']));
   const state=JSON.parse(read(path.join(evidence,'state.json')));
   const built=JSON.parse(read(path.join(evidence,'built-app.json')));
-  need(state.ref==='loom-spike','Loom-only artifact proof');
+  validateLoomRef(state.ref);
   need(state.sha===env.GITHUB_SHA&&String(state.run_id)===env.GITHUB_RUN_ID&&String(state.attempt)===env.GITHUB_RUN_ATTEMPT,'Stale run identity');
   const derived=fs.realpathSync(state.paths.derived),app=fs.realpathSync(built.app);
   need(app.startsWith(derived+path.sep),'App outside DerivedData');

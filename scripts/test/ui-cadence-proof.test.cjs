@@ -184,6 +184,20 @@ test('same-run compilation requires compiler tasks for both TUs Swift and provid
   assert.throws(()=>validateCompilation(log.replaceAll(name,'missing')));
  assert.throws(()=>validateCompilation(log.replaceAll('CompileC','echo').replaceAll('SwiftCompile','echo')));
 });
+test('Loom ref accepts only exact short or single heads-prefixed branch',()=>{
+ for(const ref of ['loom-spike','refs/heads/loom-spike'])
+  assert.equal(proof.validateLoomRef(ref),'loom-spike');
+ for(const ref of [undefined,null,0,{},[],['loom-spike'],'','main','rust-renderer-spike',
+  'refs/heads/main','refs/heads/refs/heads/loom-spike','refs/heads/refs/heads/refs/heads/loom-spike',
+  'refs/tags/loom-spike','refs/remotes/origin/loom-spike','refs/pull/1/head',
+  'heads/loom-spike','refs/heads//loom-spike','/refs/heads/loom-spike',
+  'prefixloom-spike','loom-spike-suffix','refs/heads/loom-spike/child','LOOM-SPIKE',
+  ...['loom-spike','refs/heads/loom-spike'].flatMap(ref=>
+   [' ', '\t', '\n', '\r', '\r\n', '\0', '\u00a0'].flatMap(pad=>[pad+ref,ref+pad]))])
+  assert.throws(()=>proof.validateLoomRef(ref),/Loom-only artifact proof/);
+ const source=fs.readFileSync(path.resolve(__dirname,'../ios-dev-ci/ui-cadence-proof.cjs'),'utf8');
+ assert.match(source,/validateLoomRef\(state\.ref\);/);
+});
 test('artifact identity fails closed on source target and packaged executable bytes',()=>{
  const value={event:'a'.repeat(40),checkout:'a'.repeat(40),diagnostics:'a'.repeat(40),configuration:'Debug',platform:'iphoneos',arch:'arm64',built:'b'.repeat(64),packaged:'b'.repeat(64)};
  assert.doesNotThrow(()=>validateIdentity(value));
