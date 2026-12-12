@@ -8,10 +8,12 @@ They are development clients and need the matching checkout to supply JS.
 
 ## Trigger and baseline
 
-The two read-only workflows start on an approved push to `loom-spike`.
-The Android workflow pins the baseline to the merged development commit
-`630b3f75146f6dad7f49cd98284f72f1d0cdc0e2`. The Loom side uses the pushed
-commit. The APK and Metro checkouts are separate from the harness checkout.
+The workflows are manual-only. The Android whole-release comparison pins the
+actual `v1.3.0` baseline `d932f8c4d093d3c19724292bc6312325d6b51d08` and Loom
+candidate `e6ee17e3c644be47fd6c00d293356806bf2e98f8`. Source identities, ordered
+parents, dependency bytes, GPU postimages and generated probe postimages are
+checked independently of the coordinated harness revision. APK and Metro
+checkouts are separate from the harness checkout.
 
 Loom uses strict peer resolution. The RC baseline uses its own recorded npm
 peer policy and the exact lockfile with `npm ci --ignore-scripts`. Async
@@ -49,15 +51,26 @@ Spotify playback controls or a provider track transition.
 
 A temporary generated copy of the Kotlin view logs the runtime track length,
 native ready event, accepted anchors, first successful Rust present call and
-native metrics. The APK check requires the x86_64 Rust JNI library and those
+successful present samples at most once per second. Native metrics are retained
+only as raw diagnostics. The APK check requires the x86_64 Rust JNI library and those
 logging statements in the packaged DEX. The trial requires a 100-line track,
-a native ready event and two increasing positive Rust samples from the same
-view, generation and accepted anchor sequence. The samples must follow a
+a native ready event and two positive, time-advancing samples with increasing
+successful present-call counts from the same view, generation and accepted
+anchor sequence. The samples must follow a
 successful present call for that anchor. Each swipe direction must reach
 native scrolling. A fixture remount must prove a new view identity.
 The summarizer replays these gates from raw logcat. Portrait and landscape
 screenshots must also contain light pixels in the lyric viewport. This
 rejects blank samples and keeps screenshots available for visual inspection.
+
+The frozen baseline declares and requires `dev-render-metrics` for its Debug
+JNI archive. The current candidate does not declare that feature. A generated
+copy of the authenticated harness Rust builder enables it only for the baseline,
+without editing either app source. Both retain the release Cargo profile and
+locked dependency resolution. Receipts bind the Cargo manifest and selected
+features. This instrumentation asymmetry is reported explicitly. Optional native
+counters are neither compared nor replaced with invented zeros. Both sides use
+the same successful-present proof and external FrameTimeline/HWUI measurements.
 
 The artifacts retain APKs and build logs, adb activity timings, screenshots,
 logcat, native events, meminfo, HWUI gfxinfo framestats and SurfaceFlinger

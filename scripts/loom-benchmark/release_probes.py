@@ -8,14 +8,15 @@ import sys
 VIEW = "dev/kineticron/rustlyrics/KineSyncRustLyricsView.kt"
 # Different production views require distinct whole-file postimages.
 GENERATED = {
-    "baseline": "e1993b047fa63e10a660c1e01c9f80a45fd3d305ce555deb64725e99a79eb9f2",
-    "loom": "698e3eddad81d43836121e1be462512c707fe50726486bed3a9e410723a411da",
+    "baseline": "53d5e7113a4d00501363d8c64f1670cb9df87b05198d4a63edf57c5ca367349d",
+    "loom": "c18619662c2be9e09a8abbfa7b44480a0bb7483397fe725853e46262bba7b75e",
 }
 PROBES = {
     "  private var session = 0L": '''
   private var benchmarkPresentedFrame = ""
   private var benchmarkPresents = 0L
   private var benchmarkCallbacks = 0L
+  private var benchmarkSampleNativeMs = 0.0
   private fun benchmarkScroll(delta: Double) {
     if (delta != 0.0 && delta.isFinite()) {
       android.util.Log.i("KineSyncBench", "state=scroll view=${System.identityHashCode(this)} generation=$generation direction=${if (delta > 0) 1 else -1}")
@@ -24,7 +25,6 @@ PROBES = {
     "  private fun tick(frameNs: Long) {": "    benchmarkCallbacks++",
     '    if (session != epoch || (event["generation"] as? Long) != generation) return': '''
     if (event["state"] == "metrics") {
-      android.util.Log.i("KineSyncBench", "state=metrics view=${System.identityHashCode(this)} generation=$generation sequence=$sequence frames=${event["frames"]} sampleNativeMs=${event["sampleNativeMs"]} position=${event["positionMs"]} width=$width height=$height presentCalls=$benchmarkPresents callbacks=$benchmarkCallbacks")
       android.util.Log.i("KineSyncBench", "nativeMetrics=" + JSONObject(event.mapValues { (_, v) -> if (v is Double && !v.isFinite()) null else v }).toString())
     } else {
       android.util.Log.i("KineSyncBench", "state=${event["state"]} view=${System.identityHashCode(this)} generation=$generation")
@@ -44,6 +44,11 @@ PROBES = {
     android.util.Log.i("KineSyncBench", "state=surfaceDestroyed view=${System.identityHashCode(this)} generation=$generation")''',
     "        nextCueNativeMs = r.nextCueMs": '''
         benchmarkPresents++
+        val benchmarkNow = RustBridge.nowMs()
+        if (benchmarkNow - benchmarkSampleNativeMs >= 1000.0) {
+          benchmarkSampleNativeMs = benchmarkNow
+          android.util.Log.i("KineSyncBench", "state=presentSample view=${System.identityHashCode(this)} generation=$generation sequence=$sequence sampleNativeMs=$benchmarkNow width=$width height=$height presentCalls=$benchmarkPresents callbacks=$benchmarkCallbacks")
+        }
         val benchmarkFrame = "$session:$sequence:$width:$height"
         if (benchmarkFrame != benchmarkPresentedFrame) {
           benchmarkPresentedFrame = benchmarkFrame

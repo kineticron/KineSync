@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from functools import partial
 import csv
 import json
 import math
@@ -11,7 +12,7 @@ import re
 from statistics import median
 import subprocess
 
-from run import APP, ORDER, check_screenshot, events, proof
+from run import APP, ORDER, check_screenshot, events, proof as native_proof
 
 FRAME_SQL = f"""
 SELECT f.surface_frame_token, f.layer_name, f.present_type, f.jank_type,
@@ -101,6 +102,10 @@ def counter(text, pattern):
 
 def collect(directory, processor):
     trial = json.loads((directory / "trial.json").read_text())
+    mode = trial.get("native_proof", "rust-metrics-v1")
+    if mode not in ("rust-metrics-v1", "present-samples-v1"):
+        raise ValueError("Unknown native proof mode")
+    proof = partial(native_proof, present_samples=mode == "present-samples-v1")
     rows = events((directory / "logcat-final.txt").read_text())
     if any(row["state"] == "error" for row in rows):
         raise ValueError(f"Rust native status reported an error in {directory}")
@@ -147,7 +152,9 @@ def collect(directory, processor):
         "pss_after_kib": counter((directory / "meminfo-after.txt").read_text(), r"^\s*TOTAL PSS:\s*(\d+)"),
         "hwui_frames": len(gfx),
         "hwui_frame_completion_p95_ms": percentile(gfx, 0.95),
-        "native_rust_frames_at_completion": int(float(completion["samples"][-1]["frames"])),
+        "successful_present_calls_at_completion": int(float(completion["samples"][-1]["presentCalls"])),
+        **({"native_rust_frames_at_completion": int(float(completion["samples"][-1]["frames"]))}
+           if mode == "rust-metrics-v1" else {}),
     }
 
 
@@ -169,6 +176,12 @@ def report(directory, processor):
         collect(directory / f"{index:02d}-{variant}", processor)
         for index, variant in enumerate(ORDER, 1)
     ]
+    modes = {row.get("native_proof", "rust-metrics-v1") for row in rows}
+    if len(modes) != 1:
+        raise ValueError("Cannot compare different native proof modes")
+    attestation = json.loads((directory / "runtime-transport-attestation.json").read_text())
+    if attestation.get("schema") == 4 and modes != {"present-samples-v1"}:
+        raise ValueError("Release comparison requires common successful-present proof")
     for variant in set(ORDER):
         if len({row["apk_sha256"] for row in rows if row["variant"] == variant}) != 1:
             raise ValueError(f"APK changed between {variant} trials")
@@ -181,8 +194,11 @@ def report(directory, processor):
         "# Loom Android emulator benchmark", "",
         "Three alternating paired trials on one emulator. Medians are descriptive.",
         "Cold launch covers Android's dev-client activity with Metro prewarmed.",
-        "FrameTimeline and HWUI measure app frames. Rust counters are independent runtime gates.",
-        "The baseline and Loom builds use different source and dependency versions.", "",
+        "FrameTimeline and HWUI measure app frames. Successful current native submissions are independent runtime gates.",
+        "The baseline and Loom builds use different source and dependency versions.",
+        "Baseline Debug JNI requires dev-render-metrics; Loom has no such Cargo feature.",
+        "Native metric counters are diagnostic only and are not compared or filled with zeros.",
+        "Common successful-present observations and external FrameTimeline/HWUI measurements apply to both.", "",
         "| Metric | Baseline median | Loom median | Paired median Loom minus baseline |",
         "| --- | ---: | ---: | ---: |",
     ]
@@ -196,6 +212,7 @@ def report(directory, processor):
 
 
 def self_test():
+    proof = partial(native_proof, present_samples=True)
     assert percentile([3, 1, 2], 0.95) == 3
     assert gfx_durations(
         "---PROFILEDATA---\nFlags,FrameCompleted,IntendedVsync,\n"
@@ -226,17 +243,23 @@ def self_test():
             "state=track view=9 generation=2 lines=100", "state=ready view=9 generation=2",
             "state=anchor view=9 generation=2 sequence=3 position=38000 nativeMs=500",
             "state=presented view=9 generation=2 sequence=3 nativeMs=600",
-            "state=metrics view=9 generation=2 sequence=3 frames=4 sampleNativeMs=800 width=500 height=800 presentCalls=4",
-            "state=metrics view=9 generation=2 sequence=3 frames=5 sampleNativeMs=1800 width=500 height=800 presentCalls=5",
+            "state=presentSample view=9 generation=2 sequence=3 sampleNativeMs=800 width=500 height=800 presentCalls=4",
+            "state=presentSample view=9 generation=2 sequence=3 sampleNativeMs=1800 width=500 height=800 presentCalls=5",
         )
     )
     assert proof(events(log), position=38000, required_view="9")["generation"] == "2"
+    assert native_proof(events(log), present_samples=False) is None
+    legacy = log.replace("state=presentSample", "state=metrics").replace(
+        "presentCalls=4", "frames=4 presentCalls=4").replace("presentCalls=5", "frames=5 presentCalls=5")
+    assert native_proof(events(legacy), present_samples=False)
+    assert proof(events(legacy)) is None
+    assert native_proof(events(legacy.replace("frames=5", "frames=4")), present_samples=False) is None
     for invalid in (
-        log.replace("lines=100", "lines=0"), log.replace("frames=4", "frames=0"),
+        log.replace("lines=100", "lines=0"), log.replace("presentCalls=4", "presentCalls=0"),
         log.replace("state=ready", "state=waiting"), log.replace("state=presented", "state=waiting"),
-        log.replace("state=metrics view=9", "state=metrics view=10"),
-        log.replace("generation=2 sequence=3 frames=5", "generation=4 sequence=3 frames=5"),
-        log.replace("frames=5", "frames=4"), "\n".join(log.splitlines()[:-1]),
+        log.replace("state=presentSample view=9", "state=presentSample view=10"),
+        log.replace("generation=2 sequence=3", "generation=4 sequence=3"),
+        log.replace("sampleNativeMs=1800", "sampleNativeMs=800"), "\n".join(log.splitlines()[:-1]),
         log.replace("presentCalls=5", "presentCalls=4"),
         log.replace("sampleNativeMs=800", "sampleNativeMs=499"),
         log + "\n01-01 I KineSyncBench: state=waiting view=9 generation=2",

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -35,7 +36,7 @@ class ReleasePair(unittest.TestCase):
             subprocess.run(["git", "init", "-q", "--template=", str(repo)], check=True)
             (repo / ".git/objects/info/alternates").write_bytes(objects)
             files = [pair.GPU, pair.VIEW, "ExpoLyrics/package.json", "ExpoLyrics/package-lock.json",
-                     "ExpoLyrics/.npmrc", "native/lyrics-renderer/Cargo.lock"]
+                     "ExpoLyrics/.npmrc", "native/lyrics-renderer/Cargo.lock", pair.CARGO]
             if variant == "loom":
                 files.append(pair.VENDOR)
             for name in files:
@@ -107,7 +108,7 @@ class ReleasePair(unittest.TestCase):
 
     def test_tamper(self):
         repo = self.root / "loom"
-        for relative in [pair.GPU, "ExpoLyrics/package-lock.json", pair.VENDOR]:
+        for relative in [pair.GPU, "ExpoLyrics/package-lock.json", pair.VENDOR, pair.CARGO]:
             path = repo / relative
             data = path.read_bytes()
             try:
@@ -126,9 +127,74 @@ class ReleasePair(unittest.TestCase):
         for variant in pair.SOURCES:
             original = (self.root / variant / pair.VIEW).read_text()
             generated = probes.instrument(original, variant)
-            for state in ("metrics", "track", "anchor", "error", "presented", "surfaceDestroyed", "waiting", "scroll"):
+            for state in ("presentSample", "track", "anchor", "error", "presented", "surfaceDestroyed", "waiting", "scroll"):
                 self.assertEqual(generated.count("state=" + state + " "), 1)
             self.assertIn(probes.SCROLL[variant][1], generated)
+            self.assertNotIn('state=metrics ', generated)
+            self.assertIn('nativeMetrics=', generated)
+            # Common observations are made only in the unique successful-result
+            # branch, after the production current revision/generation rejection.
+            self.assertLess(generated.index('frameRevision != requestedRevision'),
+                            generated.index('benchmarkPresents++'))
+            self.assertIn('benchmarkNow - benchmarkSampleNativeMs >= 1000.0', generated)
+            fields = pair.rust_features(self.root / variant, variant)
+            self.assertEqual(fields['rust_features'],
+                             'dev-render-metrics' if variant == 'baseline' else '')
+            self.assertEqual(fields['native_metrics_comparable'], 'false')
+            self.assertEqual(fields['measurement'], pair.MEASUREMENT)
+            self.assertEqual(fields['generated_view_sha256'], probes.GENERATED[variant])
+            # Execute the adapted real builder with only external cargo/rustup
+            # replaced by retained fixture executables. This proves the selected
+            # command and archive-copy path, not a real Rust compilation.
+            builder = pair.git(ROOT, 'show', self.harness.head + ':scripts/build-rust-lyrics-android.sh').decode()
+            script = self.root / (variant + '-rust-builder.sh')
+            adapted = pair.adapt_rust_builder(builder, variant)
+            script.write_text(adapted)
+            if variant == 'loom':
+                self.assertEqual(adapted, builder)
+            else:
+                self.assertEqual(adapted.count('--features dev-render-metrics'), 1)
+            for bad in (builder.replace('--lib --release --locked', '--lib --release'), builder + builder):
+                with self.assertRaises(ValueError):
+                    pair.adapt_rust_builder(bad, variant)
+            fixture = self.root / ('rust-' + variant)
+            (fixture / 'bin').mkdir(parents=True)
+            source = fixture / 'source'
+            (source / pair.CARGO).parent.mkdir(parents=True)
+            (source / pair.CARGO).write_bytes((self.root / variant / pair.CARGO).read_bytes())
+            (source / 'ExpoLyrics/modules/kinesync-rust-lyrics/android').mkdir(parents=True)
+            (fixture / 'ndk').mkdir()
+            (fixture / 'ndk/source.properties').write_text('fixture only')
+            cargo = fixture / 'bin/cargo'
+            cargo.write_text("#!/bin/bash\nset -eu\n" +
+                'printf "%s\\n" "$*" >> "$TEST_COMMANDS"\n' +
+                'if [[ "$*" == *"build --manifest-path"* ]]; then\n' +
+                '  mkdir -p "$CARGO_TARGET_DIR/x86_64-linux-android/release"\n' +
+                '  printf fixture > "$CARGO_TARGET_DIR/x86_64-linux-android/release/liblyrics_renderer.a"\nfi\n')
+            cargo.chmod(0o755)
+            rustup = fixture / 'bin/rustup'
+            rustup.write_text('#!/bin/sh\nexit 0\n')
+            rustup.chmod(0o755)
+            commands = fixture / 'commands.txt'
+            env = dict(os.environ, PATH=str(fixture / 'bin') + os.pathsep + os.environ['PATH'],
+                       KINESYNC_ANDROID_SOURCE_ROOT=str(source), KINESYNC_ANDROID_RETAIN_OUTPUTS='1',
+                       CARGO_TARGET_DIR=str(fixture / 'target'), ANDROID_NDK_HOME=str(fixture / 'ndk'),
+                       TEST_COMMANDS=str(commands), TEST_BIN=str(fixture / 'bin'))
+            # Shell functions invoke retained fixture scripts explicitly, so tests
+            # also run on noexec tmpfs without changing mounts or installing tools.
+            invocation = ('cargo() { bash "$TEST_BIN/cargo" "$@"; }; '
+                          'rustup() { bash "$TEST_BIN/rustup" "$@"; }; '
+                          'export -f cargo rustup; bash "$1" x86_64')
+            subprocess.run(['bash', '-c', invocation, 'fixture', str(script)],
+                           check=True, env=env, capture_output=True)
+            line = next(line for line in commands.read_text().splitlines() if 'build --manifest-path' in line)
+            args = shlex.split(line)
+            self.assertEqual('--features' in args, variant == 'baseline')
+            if variant == 'baseline':
+                self.assertEqual(args[args.index('--features') + 1], 'dev-render-metrics')
+            self.assertIn('--release', args)
+            self.assertIn('--locked', args)
+            self.assertEqual((source / 'ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/jniLibs/x86_64/liblyrics_renderer.a').read_bytes(), b'fixture')
             with self.assertRaises(ValueError):
                 probes.instrument(original, "loom" if variant == "baseline" else "baseline")
 

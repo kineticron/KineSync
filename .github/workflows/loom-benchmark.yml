@@ -5,7 +5,7 @@ on:
 
 env:
   BASELINE_SHA: d932f8c4d093d3c19724292bc6312325d6b51d08
-  LOOM_ORIGINAL_SHA: ad2a27df18aeba40f8250f5537d5a3678abb28d4
+  LOOM_ORIGINAL_SHA: e6ee17e3c644be47fd6c00d293356806bf2e98f8
   KINESYNC_EXPECTED_HARNESS_SHA: ${{ github.sha }}
   KINESYNC_EXPECTED_RUNTIME_HARNESS_SHA: ${{ github.sha }}
   BASELINE_PEER_POLICY: recorded-baseline
@@ -97,7 +97,7 @@ jobs:
           mkdir "$sdk"
           cp -R "${ANDROID_HOME:?}/licenses" "$sdk/"
           manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          packages=('platforms;android-37.0' 'build-tools;37.0.0' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.30.5' 'cmake;3.22.1')
+          packages=('platforms;android-37.0' 'build-tools;37.0.0' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.30.5' 'cmake;3.22.1' 'cmdline-tools;19.0')
           for attempt in 1 2 3; do
             if "$manager" --sdk_root="$sdk" --channel=0 --install "${packages[@]}" </dev/null; then
               break
@@ -121,6 +121,7 @@ jobs:
               "ndk;27.1.12297006": ("27.1.12297006", "android-ndk-r27b-linux.zip", "6fc476b2e57d7c01ac0c95817746b927035b9749"),
               "cmake;3.30.5": ("3.30.5", "cmake-3.30.5-linux.zip", "c999a37fa18cb3e24dc003386cffe1d86add91b5"),
               "cmake;3.22.1": ("3.22.1", "cmake-3.22.1-linux.zip", "fd0a48b4a758310df8c7aa51f59840ed48fe7ed8"),
+              "cmdline-tools;19.0": ("19.0", "commandlinetools-linux-13114758_latest.zip", "5fdcc763663eefb86a5b8879697aa6088b041e70"),
           }
           if sys.argv[2:] != list(pins):
               raise SystemExit("Unexpected SDK package selection")
@@ -176,6 +177,13 @@ jobs:
                           raise SystemExit("SDK payload mismatch " + str(target))
               print("Verified", package, version, name, checksum)
           PY
+          # Hermes resolves this path during configuration even when CMake is installed.
+          launcher="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          mkdir -p "$(dirname "$launcher")"
+          ln -s ../../19.0/bin/sdkmanager "$launcher"
+          test -x "$launcher"
+          test "$(realpath "$launcher")" = "$sdk/cmdline-tools/19.0/bin/sdkmanager"
+          "$launcher" --sdk_root="$sdk" --version
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - name: Build debug APK and release Rust archive
         run: |

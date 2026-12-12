@@ -283,7 +283,12 @@ test -s "$KINESYNC_ANDROID_COMPILE_JAR"
 rustup toolchain install 1.97.0 --profile minimal 2>&1 | tee "$output/rust-toolchain.log"
 rustc +1.97.0 -vV >> "$output/build-info.txt"
 cargo +1.97.0 install cargo-ndk --version 4.1.2 --locked 2>&1 | tee "$output/cargo-ndk.log"
-KINESYNC_ANDROID_SOURCE_ROOT="$repo" bash "$harness_dir/scripts/build-rust-lyrics-android.sh" x86_64 2>&1 | tee "$output/rust.log"
+# Adapt only the authenticated harness builder, never the frozen app source.
+# Baseline Debug JNI requires metrics; Loom does not declare that feature.
+python3 -I -B "$harness_dir/scripts/loom-benchmark/release_pair.py" \
+  "$variant" "$repo" "$output/rust-builder.sh" --rust-builder
+(cd "$output" && sha256sum rust-builder.sh > rust-builder.sh.sha256)
+KINESYNC_ANDROID_SOURCE_ROOT="$repo" bash "$output/rust-builder.sh" x86_64 2>&1 | tee "$output/rust.log"
 archive=modules/kinesync-rust-lyrics/android/src/main/jniLibs/x86_64/liblyrics_renderer.a
 test -s "$archive"
 sha256sum "$archive" >> "$output/build-info.txt"

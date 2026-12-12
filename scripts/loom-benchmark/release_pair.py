@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "scripts/loom-benchmark/"
@@ -16,12 +17,57 @@ VIEW = "ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/java/dev/kineti
 VENDOR = "vendor/react-native-loom-355e53b9e36129fbee6d6bc1257156755965c720.tgz"
 SOURCES = {
     "baseline": ("d932f8c4d093d3c19724292bc6312325d6b51d08", ["6259590bcad176590802f51e9bacd597347d43b6"]),
-    "loom": ("ad2a27df18aeba40f8250f5537d5a3678abb28d4", ["fc25469dc278184c141d894ce87ee3517c7ce4f2"]),
+    "loom": ("e6ee17e3c644be47fd6c00d293356806bf2e98f8", ["f2f244c8e20dd858b6dd197fdf7e81f23a354c91"]),
 }
 GPU_RESULT = {
     "baseline": "368f553c72556f93d3e1d23c241608fd4a2391a039551cd938ba1e5dab3d0354",
     "loom": "fe1884e9bdbfd9a264ebbb4aa853a5acb47a1d69fdb99ac173d7e4725a23424b",
 }
+
+CARGO = "native/lyrics-renderer/Cargo.toml"
+RUST_FEATURES = {"baseline": ["dev-render-metrics"], "loom": []}
+PROBE_RESULT = {
+    "baseline": "53d5e7113a4d00501363d8c64f1670cb9df87b05198d4a63edf57c5ca367349d",
+    "loom": "c18619662c2be9e09a8abbfa7b44480a0bb7483397fe725853e46262bba7b75e",
+}
+# Native counters are diagnostic only. Both sides must prove successful current
+# render submissions and use the same external FrameTimeline/HWUI measurements.
+MEASUREMENT = "successful-present-samples+external-frametimeline-hwui-v1"
+
+
+def rust_features(repo, variant):
+    head, _ = SOURCES[variant]
+    data = dependency(repo, head, CARGO).read_bytes()
+    declared = tomllib.loads(data.decode())["features"]
+    expected = ({"dev-render-metrics": [], "dev-frame-trace": ["dev-render-metrics"]}
+                if variant == "baseline" else {"dev-frame-trace": []})
+    if declared != expected:
+        raise ValueError("Unexpected frozen Rust feature declarations")
+    return {"cargo_manifest_sha256": sha(data),
+            "rust_features": ",".join(RUST_FEATURES[variant]),
+            "measurement": MEASUREMENT,
+            "generated_view_sha256": PROBE_RESULT[variant],
+            "native_metrics_comparable": "false"}
+
+
+def rust_builder(harness, repo, variant, output):
+    # Validate the source including its manifest again before selecting flags.
+    expected = source_receipt(harness, repo, variant)
+    builder = harness.build_dependency("scripts/build-rust-lyrics-android.sh").read_text()
+    output.write_text(adapt_rust_builder(builder, variant))
+    digest = sha(output.read_bytes())
+    if digest != expected["rust_builder_sha256"]:
+        raise ValueError("Generated Rust builder mismatch")
+    return digest
+
+
+def adapt_rust_builder(builder, variant):
+    anchor = 'build --manifest-path "${crate}/Cargo.toml" --lib --release --locked'
+    if builder.count(anchor) != 1:
+        raise ValueError("Unexpected authenticated Rust builder command")
+    features = RUST_FEATURES[variant]
+    suffix = " --features " + ",".join(features) if features else ""
+    return builder.replace(anchor, anchor + suffix)
 
 
 def sha(data):
@@ -137,10 +183,13 @@ def source_receipt(harness, repo, variant, *, prepare=False):
 def verify_files(harness, repo, variant, *, prepare):
     head, parents = SOURCES[variant]
     original, result = source_objects(repo, variant, head, harness.policy, harness.patch, harness.limits)
-    fields = dict(schema_version="3", variant=variant, source_sha=head, source_parents=" ".join(parents),
+    fields = dict(schema_version="4", variant=variant, source_sha=head, source_parents=" ".join(parents),
                   harness_sha=harness.head, runtime_sha=harness.head, original_sha256=sha(original),
                   gpu_result_sha256=sha(result), canonical_patch_sha256=sha(harness.patch),
                   preparation="injected" if variant == "baseline" else "already-present")
+    fields.update(rust_features(repo, variant))
+    builder = dependency(ROOT, harness.head, "scripts/build-rust-lyrics-android.sh").read_text()
+    fields["rust_builder_sha256"] = sha(adapt_rust_builder(builder, variant).encode())
     files = {"package": "ExpoLyrics/package.json", "lock": "ExpoLyrics/package-lock.json",
              "npmrc": "ExpoLyrics/.npmrc", "cargo": "native/lyrics-renderer/Cargo.lock", "view": VIEW}
     if variant == "loom":
@@ -159,7 +208,9 @@ def validate_inputs(harness, output, paths, apk_dir):
     for variant in SOURCES:
         expected = source_receipt(harness, paths[variant], variant)
         records[variant] = validate_receipt(harness, output, variant, expected, apk_dir)
-    report = dict(schema=3, comparison="whole v1.3.0 release versus Loom candidate",
+    report = dict(schema=4, measurement=MEASUREMENT, native_metrics_comparable=False,
+                  instrumentation_asymmetry="baseline requires dev-render-metrics for Debug JNI; Loom has no such feature",
+                  comparison="whole v1.3.0 release versus Loom candidate",
                   build_h=harness.head, runtime_h=harness.head, dependencies=harness.dependencies,
                   variants=records, same_runtime_transport_both_variants=True, performance_claim=False,
                   build_success_proven=False, build_exit_status_recovered=False)
@@ -191,6 +242,10 @@ if __name__ == "__main__":
     parser.add_argument("variant", choices=SOURCES)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--rust-builder", action="store_true")
     args = parser.parse_args()
+    if args.rust_builder:
+        rust_builder(Harness(ROOT), args.source.absolute(), args.variant, args.output)
+        raise SystemExit(0)
     receipt = source_receipt(Harness(ROOT), args.source.absolute(), args.variant, prepare=True)
     args.output.write_text(json.dumps(receipt, indent=2) + "\n")

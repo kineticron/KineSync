@@ -29,6 +29,7 @@ PORT = 8081
 SERIAL = None
 IS_WINDOWS = os.name == "nt"
 TRANSPORT = None
+PRESENT_SAMPLE_PROOF = False
 ORDER = ("baseline", "loom") * 3
 
 
@@ -173,8 +174,10 @@ def events(log):
 
 
 def proof(rows, *, after=0, exclude_view=None, required_view=None, position=None,
-          landscape=False, samples_after=None):
+          landscape=False, samples_after=None, present_samples=None):
     """Prove the current view presented and advanced after the qualifying event."""
+    if present_samples is None:
+        present_samples = PRESENT_SAMPLE_PROOF
     identity = None
     track = ready = anchor = presented = None
     samples = []
@@ -204,17 +207,21 @@ def proof(rows, *, after=0, exclude_view=None, required_view=None, position=None
             elif anchor and ready and row.get("sequence") == anchor.get("sequence"):
                 if state == "presented" and index >= after:
                     presented, samples = row, []
-                elif state == "metrics" and presented and index >= (samples_after or after):
-                    frames, sampled, width, height, calls = (
-                        float(row[field]) for field in ("frames", "sampleNativeMs", "width", "height", "presentCalls")
-                    )
-                    if (not all(math.isfinite(value) and value > 0 for value in (frames, sampled, width, height, calls))
+                elif state == ("presentSample" if present_samples else "metrics") and presented and index >= (samples_after or after):
+                    fields = ("sampleNativeMs", "width", "height", "presentCalls")
+                    increasing = ("sampleNativeMs", "presentCalls")
+                    if not present_samples:
+                        fields += ("frames",)
+                        increasing += ("frames",)
+                    values = {field: float(row[field]) for field in fields}
+                    sampled, width, height, calls = (values[field] for field in fields[:4])
+                    if (not all(math.isfinite(value) and value > 0 for value in values.values())
                             or sampled <= max(float(anchor["nativeMs"]), float(presented["nativeMs"]))
                             or (landscape and width <= height)):
                         samples = []
                         continue
                     if samples and any(float(row[field]) <= float(samples[-1][field])
-                                       for field in ("frames", "sampleNativeMs", "presentCalls")):
+                                       for field in increasing):
                         samples = []
                     samples.append(row)
 
@@ -383,7 +390,8 @@ def run_trial(directory, source, apk, variant, index, *, proof_only=False):
     directory.mkdir()
     with apk.open("rb") as stream:
         apk_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    write_json(directory / "trial.json", {"variant": variant, "trial": index, "apk_sha256": apk_hash})
+    write_json(directory / "trial.json", {"variant": variant, "trial": index, "apk_sha256": apk_hash,
+                                                "native_proof": "present-samples-v1" if PRESENT_SAMPLE_PROOF else "rust-metrics-v1"})
     shell("wm", "user-rotation", "lock", "0")
     time.sleep(1)
     subprocess.run(adb_args("uninstall", APP), capture_output=True, timeout=30)
@@ -531,7 +539,7 @@ def validate_pair_inputs(output, paths, apk_dir, *, build_output=None):
 
 
 def main():
-    global SERIAL, PORT, TRANSPORT
+    global SERIAL, PORT, TRANSPORT, PRESENT_SAMPLE_PROOF
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("baseline", "loom", "apk-dir", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
@@ -552,6 +560,7 @@ def main():
     if not 1024 <= args.metro_port <= 65535:
         parser.error("--metro-port must be between 1024 and 65535")
     SERIAL, PORT = args.serial, args.metro_port
+    PRESENT_SAMPLE_PROOF = args.release_pair
     if args.release_pair:
         if IS_WINDOWS or args.build_output is not None:
             parser.error("Release comparison requires Linux and same-run receipts")
