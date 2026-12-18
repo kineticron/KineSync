@@ -62,13 +62,14 @@ function presence(image) {
 }
 
 function validateLoomRef(ref) {
-  need(ref === 'loom-spike' || ref === 'refs/heads/loom-spike', 'Loom-only artifact proof');
-  return 'loom-spike';
+  const branch = ['loom-spike', 'ci/loom-dev-ipa-dec18-ui'].find(name => ref === name || ref === `refs/heads/${name}`);
+  need(branch, 'Loom-only artifact proof');
+  return branch;
 }
 
 function validateRun(env, state, build, checkout) {
-  validateLoomRef(state.ref);
-  need(env.GITHUB_REF === 'refs/heads/loom-spike' && state.schema === 1 &&
+  const branch = validateLoomRef(state.ref);
+  need(env.GITHUB_REF === `refs/heads/${branch}` && state.schema === 1 &&
     /^[1-9]\d*$/.test(env.GITHUB_RUN_ID) && state.run_id === env.GITHUB_RUN_ID &&
     /^[1-9]\d*$/.test(env.GITHUB_RUN_ATTEMPT) && state.attempt === env.GITHUB_RUN_ATTEMPT, 'Stale run identity');
   need(/^[a-f0-9]{40}$/.test(checkout) && checkout === env.GITHUB_SHA &&

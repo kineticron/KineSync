@@ -816,7 +816,6 @@ function lifecycleHarness({ enabled = true, renderEffects = true } = {}) {
   const hosts = {
     root: createComponentHost({ effects: renderEffects }), provider: createComponentHost({ effects: renderEffects }),
     onboarding: createComponentHost({ effects: renderEffects }), preview: createComponentHost({ effects: renderEffects }),
-    button: createComponentHost({ effects: renderEffects }),
   };
   let active = hosts.root;
   const react = new Proxy({}, { get: (_, key) => active.react[key] });
@@ -890,32 +889,20 @@ function lifecycleHarness({ enabled = true, renderEffects = true } = {}) {
     provider: () => render('provider', BridgeProvider, { children: 'test stack' }),
     onboarding: props => render('onboarding', Onboarding, props),
     preview: props => render('preview', RendererPreview, props),
-    clickRoot: tree => {
-      const child = nodes(tree).find(node => typeof node.type === 'function' && node.type.name === 'RootDiagnostics');
-      if (!child) return;
-      const overlay = render('button', child.type, child.props);
-      assert.equal(overlay.props.pointerEvents, 'box-none');
-      assert.equal(overlay.props.style.top, 92);
-      const button = render('button', overlay.props.children.type, overlay.props.children.props);
-      assert(button.props.style[0].minHeight >= 44 && button.props.style[0].minWidth >= 44);
-      button.props.onPress();
-      return true;
-    },
+    hasRootButton: tree => nodes(tree).some(node => node.type.name === 'RootDiagnostics' || node.props.origin === 'root'),
     snapshot: () => JSON.parse(load('lib/device-diagnostics.ts').exports.getDeviceDiagnostics().snapshot()),
     hosts, gate, writes,
   };
 }
 
-test('root exports before provider setup resolves, then actual provider and preview callers report lifecycle', async () => {
+test('root records diagnostics without an overlay before provider setup resolves, then actual provider and preview callers report lifecycle', async () => {
   const h = lifecycleHarness();
   const root = h.root();
   const provider = h.provider();
   assert.equal(provider.props.ready, false);
   assert.equal(nodes(provider).some(node => node.type.name === 'OnboardingScreen'), false);
-  assert(h.clickRoot(root));
-  await flush();
-  const early = JSON.parse(h.writes[0]);
-  assert.equal(early.origin, 'root');
+  assert.equal(h.hasRootButton(root), false);
+  const early = h.snapshot();
   assert.equal(early.step, null);
   assert(early.boot.root.entered && early.boot.provider.entered);
   assert(early.boot.onboarding.evaluated && !early.boot.onboarding.entered);
@@ -963,7 +950,7 @@ test('entry-only witnesses distinguish an attempted render and disabled root exp
   assert(entry.boot.root.entered && entry.boot.provider.entered);
   assert.equal(entry.preview.entries.length, 0);
   const stock = lifecycleHarness({ enabled: false });
-  assert.equal(stock.clickRoot(stock.root()), undefined);
+  assert.equal(stock.hasRootButton(stock.root()), false);
 });
 
 const loomCompiler = process.env.KINESYNC_DIAGNOSTICS_LOOM_BABEL ?? (() => {

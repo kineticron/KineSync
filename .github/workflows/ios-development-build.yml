@@ -25,7 +25,7 @@ on:
         type: string
         default: routine
       expected_sha:
-        description: 'Full pushed source SHA, required for loom-spike'
+        description: 'Full pushed source SHA, required for Loom builds'
         type: string
 
 permissions:
@@ -55,7 +55,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify requested Loom source SHA
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/loom-spike'
+        if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui')
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
@@ -73,7 +73,7 @@ jobs:
 
   ios-development-build:
     # Pushes only validate workflow contracts. macOS builds require a manual dispatch.
-    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/rust-renderer-spike' || github.ref == 'refs/heads/development' || github.ref == 'refs/heads/loom-spike')
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/rust-renderer-spike' || github.ref == 'refs/heads/development' || github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui')
     needs: validate
     runs-on: xcode-27
     timeout-minutes: 120
@@ -85,7 +85,7 @@ jobs:
           persist-credentials: false
 
       - name: Configure exact-source Loom development client
-        if: github.ref == 'refs/heads/loom-spike'
+        if: github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui'
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
@@ -105,7 +105,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Fetch historical Loom test inputs
-        if: github.ref == 'refs/heads/loom-spike'
+        if: github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui'
         run: |
           set -euo pipefail
           # Fast lyric loading, artwork history, and device diagnostics fixture commits.
@@ -123,7 +123,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: ${{ github.ref == 'refs/heads/loom-spike' && '24.21.0' || '22' }}
+          node-version: ${{ (github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui') && '24.21.0' || '22' }}
           # npm has its own epoch-scoped cache below, so cold really skips its restore.
 
       - name: Install compiler cache tool
@@ -154,7 +154,7 @@ jobs:
 
       - name: Install JS dependencies
         run: |
-          if [[ "$GITHUB_REF" == refs/heads/loom-spike ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/loom-spike || "$GITHUB_REF" == refs/heads/ci/loom-dev-ipa-dec18-ui ]]; then
             node scripts/ios-dev-ci/ci.cjs time npm-ci npm --prefix ExpoLyrics ci \
               --ignore-scripts --legacy-peer-deps=false --strict-peer-deps --no-audit --no-fund
           else
@@ -162,7 +162,7 @@ jobs:
           fi
 
       - name: Verify exact-lock Loom development source
-        if: github.ref == 'refs/heads/loom-spike'
+        if: github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui'
         working-directory: ExpoLyrics
         run: |
           set -euo pipefail
@@ -222,7 +222,7 @@ jobs:
         working-directory: ExpoLyrics
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/heads/loom-spike ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/loom-spike || "$GITHUB_REF" == refs/heads/ci/loom-dev-ipa-dec18-ui ]]; then
             test ! -e ios
             node ../scripts/ios-dev-ci/ci.cjs time expo-prebuild node node_modules/expo/bin/cli prebuild \
               --platform ios --no-install --template expo-template-bare-minimum@58.0.35 \
@@ -286,7 +286,7 @@ jobs:
         run: node scripts/ios-dev-ci/ci.cjs keys
 
       - name: Verify Loom source and development launcher Pods
-        if: github.ref == 'refs/heads/loom-spike'
+        if: github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui'
         working-directory: ExpoLyrics
         run: |
           set -euo pipefail
@@ -330,7 +330,7 @@ jobs:
             --entry-file node_modules/expo-router/entry.js --platform ios --dev true --minify false \
             --bundle-output "$CI_EVIDENCE_DIR/rust-js-path.jsbundle" \
             --sourcemap-output "$CI_EVIDENCE_DIR/rust-js-path.map" --max-workers 2
-          if [[ "$GITHUB_REF" == refs/heads/loom-spike ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/loom-spike || "$GITHUB_REF" == refs/heads/ci/loom-dev-ipa-dec18-ui ]]; then
             grep -Fq "$EXPO_PUBLIC_KINESYNC_DIAGNOSTICS_SHA" "$CI_EVIDENCE_DIR/rust-js-path.jsbundle"
             grep -Fq 'Export diagnostics' "$CI_EVIDENCE_DIR/rust-js-path.jsbundle"
           fi
@@ -347,7 +347,7 @@ jobs:
         run: node scripts/ios-dev-ci/apple-tuning-proof.cjs package-inventory
 
       - name: Verify packaged Loom development client and record source evidence
-        if: github.ref == 'refs/heads/loom-spike'
+        if: github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui'
         env:
           IPA_PATH: ${{ steps.plan.outputs.path-ipa }}
         run: |
@@ -401,7 +401,7 @@ jobs:
           PY
 
       - name: Check Loom UI cadence symbol presence in packaged app
-        if: github.ref_name == 'loom-spike'
+        if: github.ref == 'refs/heads/loom-spike' || github.ref == 'refs/heads/ci/loom-dev-ipa-dec18-ui'
         env:
           UI_CADENCE_PRESENCE_FORMAT: packaged-symbols-v1
         run: node scripts/ios-dev-ci/ui-cadence-proof.cjs artifact

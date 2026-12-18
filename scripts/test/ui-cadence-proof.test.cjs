@@ -140,9 +140,21 @@ test('wrong bytes fail even with all symbols and matching digests cannot replace
   assert.throws(() => proof.inspectPackage({ ...input, extract: incomplete }), /Missing packaged definition/);
 });
 
+test('dedicated Loom proof requires the dispatched branch to match the recorded ref', () => {
+  const { env, state, build, checkout } = fixture();
+  env.GITHUB_REF = 'refs/heads/ci/loom-dev-ipa-dec18-ui';
+  assert.throws(() => proof.validateRun(env, state, build, checkout), /Stale run identity/);
+  state.ref = env.GITHUB_REF;
+  proof.validateRun(env, state, build, checkout);
+});
+
 test('Loom ref accepts only exact short or single heads-prefixed branch',()=>{
- for(const ref of ['loom-spike','refs/heads/loom-spike'])
-  assert.equal(proof.validateLoomRef(ref),'loom-spike');
+ for(const branch of ['loom-spike','ci/loom-dev-ipa-dec18-ui']) {
+  for(const ref of [branch,'refs/heads/'+branch])
+   assert.equal(proof.validateLoomRef(ref),branch);
+  assert.throws(()=>proof.validateLoomRef('refs/tags/'+branch));
+  assert.throws(()=>proof.validateLoomRef('refs/heads/'+branch+'-other'));
+ }
  for(const ref of [undefined,null,0,{},[],['loom-spike'],'','main','rust-renderer-spike',
   'refs/heads/main','refs/heads/refs/heads/loom-spike','refs/heads/refs/heads/refs/heads/loom-spike',
   'refs/tags/loom-spike','refs/remotes/origin/loom-spike','refs/pull/1/head',
@@ -163,7 +175,7 @@ test('workflow proof shares the single build with unchanged existing Apple gates
  assert(w.includes('tee "$CI_EVIDENCE_DIR/native-build.log"'));
  assert(w.includes('ci.cjs package'));
  assert(w.indexOf('ui-cadence-proof.cjs artifact')>w.indexOf('apple-tuning-proof.cjs package-inventory'));
- assert.match(w,/if: github\.ref_name == 'loom-spike'\n        env:\n          UI_CADENCE_PRESENCE_FORMAT: packaged-symbols-v1\n        run: node scripts\/ios-dev-ci\/ui-cadence-proof\.cjs artifact/);
+ assert.match(w,/if: github\.ref == 'refs\/heads\/loom-spike' \|\| github\.ref == 'refs\/heads\/ci\/loom-dev-ipa-dec18-ui'\n        env:\n          UI_CADENCE_PRESENCE_FORMAT: packaged-symbols-v1\n        run: node scripts\/ios-dev-ci\/ui-cadence-proof\.cjs artifact/);
 });
 
 test('source receipts use materialized override paths, never archive src paths or fallback roots', () => {
