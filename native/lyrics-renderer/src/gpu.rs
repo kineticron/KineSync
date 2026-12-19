@@ -124,6 +124,10 @@ pub struct Gpu {
     filter: Filter,
     tuning_effects: crate::dev_tuning::Effects,
     tuning_colors: crate::dev_tuning::Colors,
+    retained: crate::frame_reuse::RetainedFrameState,
+    frame_reuse_enabled: bool,
+    last_frame_reused: bool,
+    last_reuse_check_ms: f64,
     timestamps: Option<Timestamps>,
     width: u32,
     height: u32,
@@ -668,6 +672,10 @@ impl Gpu {
             filter,
             tuning_effects: Default::default(),
             tuning_colors: Default::default(),
+            retained: crate::frame_reuse::RetainedFrameState::default(),
+            frame_reuse_enabled: false,
+            last_frame_reused: false,
+            last_reuse_check_ms: 0.0,
             timestamps,
             width,
             height,
@@ -710,6 +718,8 @@ impl Gpu {
             supports_hw_bilinear(&self.adapter_handle),
         );
         self.write_tuning_uniforms(Default::default(), Default::default());
+        self.retained.invalidate_and_bump();
+        self.last_frame_reused = false;
         self.check_error()
     }
 
@@ -755,7 +765,29 @@ impl Gpu {
     ) {
         let previous_effects = std::mem::replace(&mut self.tuning_effects, effects);
         let previous_colors = std::mem::replace(&mut self.tuning_colors, colors);
+        if previous_effects != self.tuning_effects || previous_colors != self.tuning_colors {
+            self.retained.invalidate_and_bump();
+        }
         self.write_tuning_uniforms(previous_effects, previous_colors);
+    }
+
+    pub fn set_frame_reuse_enabled(&mut self, enabled: bool) {
+        self.frame_reuse_enabled = enabled;
+        if !enabled {
+            self.retained.invalidate();
+        }
+    }
+
+    pub fn invalidate_retained_frame(&mut self) {
+        self.retained.invalidate_and_bump();
+    }
+
+    pub fn last_frame_reused(&self) -> bool {
+        self.last_frame_reused
+    }
+
+    pub fn last_reuse_check_ms(&self) -> f64 {
+        self.last_reuse_check_ms
     }
 
     pub fn render(
@@ -810,7 +842,96 @@ impl Gpu {
         appearance: bool,
         glow: bool,
     ) -> Result<FrameStats, Error> {
-        self.check_error()?;
+        self.render_frame_with_overlay_reusable(
+            scene,
+            overlay,
+            protection,
+            blur,
+            profile,
+            appearance,
+            glow,
+            true,
+        )
+    }
+    /// Opt-in per-attempt reuse entry point for host verification and benchmarks.
+    /// Standalone `render`/`render_appearance` keep `frame_reuse_enabled = false`.
+    pub fn render_appearance_with_permit(
+        &mut self,
+        scene: &Scene,
+        protection: (f32, f32),
+        blur: bool,
+        glow: bool,
+        allow_reuse: bool,
+    ) -> Result<FrameStats, Error> {
+        self.render_frame_with_overlay_reusable(
+            scene,
+            None,
+            protection,
+            if blur { 1.0 } else { 0.0 },
+            true,
+            true,
+            glow,
+            allow_reuse,
+        )
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit render pass configuration"
+    )]
+    pub(crate) fn render_frame_with_overlay_reusable(
+        &mut self,
+        scene: &Scene,
+        overlay: Option<&Scene>,
+        protection: (f32, f32),
+        blur: f32,
+        profile: bool,
+        appearance: bool,
+        glow: bool,
+        allow_reuse: bool,
+    ) -> Result<FrameStats, Error> {
+        if let Err(err) = self.check_error() {
+            self.retained.invalidate_and_bump();
+            self.last_frame_reused = false;
+            return Err(err);
+        }
+        let overlay = overlay.filter(|scene| !scene.encoding().is_empty());
+        let reuse_start = Instant::now();
+        let candidate_key = if self.frame_reuse_enabled && allow_reuse {
+            crate::frame_reuse::compute_key(
+                self.retained.resource_gen(),
+                self.width,
+                self.height,
+                self.scale,
+                protection,
+                blur,
+                appearance,
+                glow,
+                self.tuning_effects,
+                self.tuning_colors,
+                scene,
+                overlay,
+            )
+        } else {
+            None
+        };
+        let overlay_ready = overlay.is_some() || !self.overlay_needs_clear;
+        let can_skip = candidate_key
+            .as_ref()
+            .is_some_and(|key| self.retained.matches(key) && overlay_ready);
+        let reuse_check_ms = reuse_start.elapsed().as_secs_f64() * 1000.0;
+        self.last_reuse_check_ms = reuse_check_ms;
+        if can_skip {
+            self.last_frame_reused = true;
+            return Ok(FrameStats {
+                cpu_encode_ms: reuse_check_ms,
+                wait_readback_ms: 0.0,
+                gpu_interval_ms: None,
+            });
+        }
+        self.last_frame_reused = false;
+        // Invalidate BEFORE any fallible draw/submit/readback so an early `?`
+        // exit after a miss can never leave a stale key committed.
+        self.retained.invalidate();
         let start = Instant::now();
         let timestamps = self.timestamps.as_ref().filter(|_| profile);
         if let Some(ts) = timestamps {
@@ -830,7 +951,6 @@ impl Gpu {
                 antialiasing_method: AaConfig::Area,
             },
         )?;
-        let overlay = overlay.filter(|scene| !scene.encoding().is_empty());
         if let Some(overlay) = overlay {
             self.overlay_needs_clear = true;
             self.renderer.render_to_texture(
@@ -903,9 +1023,17 @@ impl Gpu {
         } else {
             None
         };
-        self.check_error()?;
+        if let Err(err) = self.check_error() {
+            self.retained.invalidate_and_bump();
+            return Err(err);
+        }
+        if allow_reuse && self.frame_reuse_enabled {
+            self.retained.commit(candidate_key);
+        } else {
+            self.retained.invalidate();
+        }
         Ok(FrameStats {
-            cpu_encode_ms,
+            cpu_encode_ms: reuse_check_ms + cpu_encode_ms,
             wait_readback_ms: wait.elapsed().as_secs_f64() * 1000.0,
             gpu_interval_ms,
         })
@@ -1051,6 +1179,7 @@ pub struct SurfaceRenderer {
     config: SurfaceConfiguration,
     blitter: SurfaceBlit,
     blend: ContentBlend,
+    next_frame_reuse_allowed: bool,
     pub timing: SurfaceTiming,
     flight: Flight,
     #[cfg(feature = "dev-frame-trace")]
@@ -1072,7 +1201,8 @@ impl SurfaceRenderer {
         height: u32,
         scale: f32,
     ) -> Result<Self, Error> {
-        let gpu = Gpu::create(&instance, Some(&surface), width, height, scale).await?;
+        let mut gpu = Gpu::create(&instance, Some(&surface), width, height, scale).await?;
+        gpu.set_frame_reuse_enabled(true);
         let mut config = surface
             .get_default_config(&gpu.adapter_handle, width, height)
             .ok_or("No supported surface configuration")?;
@@ -1104,6 +1234,7 @@ impl SurfaceRenderer {
             config,
             blitter,
             blend: ContentBlend::default(),
+            next_frame_reuse_allowed: false,
             timing: SurfaceTiming::default(),
             flight: Flight::default(),
             #[cfg(feature = "dev-frame-trace")]
@@ -1238,12 +1369,17 @@ impl SurfaceRenderer {
             CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => {
                 frame
             }
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(None),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
+                self.gpu.invalidate_retained_frame();
+                return Ok(None);
+            }
             CurrentSurfaceTexture::Outdated => {
+                self.gpu.invalidate_retained_frame();
                 self.surface.configure(&self.gpu.device, &self.config);
                 return Ok(None);
             }
             other => {
+                self.gpu.invalidate_retained_frame();
                 return Err(format!(
                     "Surface unavailable: {other:?}; remount renderer to recreate device/surface"
                 )
@@ -1320,6 +1456,13 @@ impl SurfaceRenderer {
         self.gpu.set_tuning(tuning.effects, tuning.colors);
     }
 
+    pub(crate) fn set_next_frame_reuse_allowed(&mut self, allowed: bool) {
+        self.next_frame_reuse_allowed = allowed;
+        if !allowed {
+            self.gpu.retained.invalidate();
+        }
+    }
+
     pub(crate) fn blending_content(&self) -> bool {
         self.blend.fade.is_some()
     }
@@ -1363,9 +1506,22 @@ impl SurfaceRenderer {
         let fade = self
             .blend
             .prepare(&self.gpu, &self.blitter, self.flight.completed(), content);
-        let stats = self
-            .gpu
-            .render_frame_with_overlay(scene, overlay, band, blur, false, appearance, glow)?;
+        let permit = std::mem::replace(&mut self.next_frame_reuse_allowed, false);
+        let allow_reuse = permit
+            && fade.is_none()
+            && self.blend.resized_outgoing.is_none()
+            && !self.blending_content()
+            && content.update == ContentUpdate::Keep;
+        let stats = self.gpu.render_frame_with_overlay_reusable(
+            scene,
+            overlay,
+            band,
+            blur,
+            false,
+            appearance,
+            glow,
+            allow_reuse,
+        )?;
         let start = Instant::now();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let output = frame.texture.create_view(&Default::default());
@@ -1407,7 +1563,10 @@ impl SurfaceRenderer {
                 attempt.marker_cpu(overhead);
             }
         }
-        self.gpu.check_error()?;
+        if let Err(err) = self.gpu.check_error() {
+            self.gpu.invalidate_retained_frame();
+            return Err(err);
+        }
         self.blend.presented(last, fade);
         Ok((stats, start.elapsed().as_secs_f64() * 1000.0))
     }
@@ -2685,5 +2844,119 @@ mod filter_work_tests {
             1
         );
         assert_eq!(required_blur_tiers(900, (0.0, 899.0), 1.0, false, true), 2);
+    }
+
+    #[test]
+    #[ignore = "requires a working Vulkan adapter; run explicitly for retained-frame reuse GPU proof"]
+    fn gpu_reuse_permit_overlay_tuning_and_default_off() {
+        let mut gpu = pollster::block_on(super::Gpu::new_scaled(256, 256, 1.0))
+            .expect("create Vulkan GPU for reuse proof");
+        let has_ts = (gpu.capabilities & 16) != 0;
+        let mut sc = vello::Scene::new();
+        sc.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            vello::peniko::Color::WHITE,
+            None,
+            &vello::kurbo::Rect::new(40.0, 40.0, 120.0, 120.0),
+        );
+        let mut ov1 = vello::Scene::new();
+        ov1.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            vello::peniko::Color::from_rgba8(220, 220, 220, 255),
+            None,
+            &vello::kurbo::Rect::new(10.0, 200.0, 240.0, 220.0),
+        );
+        let mut ov2 = vello::Scene::new();
+        ov2.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            vello::peniko::Color::from_rgba8(120, 255, 180, 255),
+            None,
+            &vello::kurbo::Rect::new(10.0, 200.0, 240.0, 220.0),
+        );
+
+        // 1. Standalone Gpu defaults to frame_reuse_enabled == false.
+        let _ = gpu.render_appearance(&sc, (30.0, 130.0), true, true).unwrap();
+        let _ = gpu.render_appearance(&sc, (30.0, 130.0), true, true).unwrap();
+        assert!(
+            !gpu.last_frame_reused(),
+            "standalone Gpu must not reuse by default"
+        );
+
+        // 2. Opt in: identical last active (allow_reuse=false) -> first settled -> second settled.
+        gpu.set_frame_reuse_enabled(true);
+        let st_act = gpu
+            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, false)
+            .unwrap();
+        assert!(!gpu.last_frame_reused());
+        if has_ts {
+            assert!(st_act.gpu_interval_ms.is_some());
+        }
+        let st_s1 = gpu
+            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .unwrap();
+        assert!(
+            !gpu.last_frame_reused(),
+            "first settled frame must draw even with identical bytes"
+        );
+        if has_ts {
+            assert!(st_s1.gpu_interval_ms.is_some());
+        }
+        let st_s2 = gpu
+            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .unwrap();
+        assert!(
+            gpu.last_frame_reused(),
+            "second identical settled frame must reuse"
+        );
+        assert!(st_s2.gpu_interval_ms.is_none());
+        assert_eq!(st_s2.cpu_encode_ms, gpu.last_reuse_check_ms());
+        let h_no_ov = gpu.read_pixels().unwrap();
+
+        // 3. Real nonempty overlay add -> repeat -> change -> remove.
+        let _ = gpu
+            .render_frame_with_overlay_reusable(&sc, Some(&ov1), (30.0, 130.0), 1.0, true, true, true, true)
+            .unwrap();
+        assert!(!gpu.last_frame_reused(), "overlay add must draw");
+        let h_ov1 = gpu.read_pixels().unwrap();
+        assert_ne!(h_ov1, h_no_ov);
+        let _ = gpu
+            .render_frame_with_overlay_reusable(&sc, Some(&ov1), (30.0, 130.0), 1.0, true, true, true, true)
+            .unwrap();
+        assert!(
+            gpu.last_frame_reused(),
+            "identical overlay repeat must reuse"
+        );
+        let _ = gpu
+            .render_frame_with_overlay_reusable(&sc, Some(&ov2), (30.0, 130.0), 1.0, true, true, true, true)
+            .unwrap();
+        assert!(!gpu.last_frame_reused(), "overlay change must draw");
+        let h_ov2 = gpu.read_pixels().unwrap();
+        assert_ne!(h_ov2, h_ov1);
+        let _ = gpu
+            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .unwrap();
+        assert!(!gpu.last_frame_reused(), "overlay removal must draw");
+        let h_removed = gpu.read_pixels().unwrap();
+        assert_eq!(h_removed, h_no_ov);
+
+        // 4. Tuning change invalidates retained key and changes pixels (rect extends outside band).
+        let _ = gpu
+            .render_frame_with_overlay_reusable(&sc, None, (70.0, 90.0), 1.0, true, true, true, true)
+            .unwrap();
+        let h_band = gpu.read_pixels().unwrap();
+        let ef = crate::dev_tuning::Effects {
+            blur_strength: 0.25,
+            ..Default::default()
+        };
+        gpu.set_tuning(ef, crate::dev_tuning::Colors::default());
+        let _ = gpu
+            .render_frame_with_overlay_reusable(&sc, None, (70.0, 90.0), 1.0, true, true, true, true)
+            .unwrap();
+        assert!(!gpu.last_frame_reused(), "tuning change must draw");
+        let h_tuned = gpu.read_pixels().unwrap();
+        assert_ne!(h_tuned, h_band);
     }
 }
