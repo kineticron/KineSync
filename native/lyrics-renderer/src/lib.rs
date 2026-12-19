@@ -13,6 +13,7 @@ mod fps_budget;
 #[cfg(feature = "dev-frame-trace")]
 mod frame_trace;
 mod frame_reuse;
+pub mod glyph_atlas;
 pub mod gpu;
 mod interlude;
 #[cfg(any(target_os = "ios", test))]

@@ -18,7 +18,9 @@ type Error = Box<dyn std::error::Error>;
 pub(crate) struct CachedVoice {
     pub(crate) white: Scene,
     pub(crate) plain: Scene,
+    pub(crate) plain_runs: Vec<crate::timed_scene::Glyphs>,
     pub(crate) idle: Option<Scene>,
+    pub(crate) idle_slices: Vec<crate::timed_scene::IdleSlice>,
     pub(crate) translation: Option<crate::auxiliary::Translation>,
     /// Shaped paragraph height, excluding this voice's padding and translation.
     pub(crate) height: f64,
@@ -52,7 +54,9 @@ impl CachedVoice {
         Self {
             white: Scene::new(),
             plain: Scene::new(),
+            plain_runs: Vec::new(),
             idle: None,
+            idle_slices: Vec::new(),
             translation: None,
             height: 0.0,
             atoms: Vec::new(),
@@ -140,6 +144,7 @@ pub struct TrackScene {
     #[cfg(test)]
     return_timing_misses: usize,
     manual_anchor: Option<ManualAnchor>,
+    atlas_capture: bool,
 }
 
 #[cfg(test)]
@@ -643,7 +648,7 @@ impl TrackScene {
     ) -> Result<Self, Error> {
         let Some(settings) = settings else {
             let mut track = Self::with_fonts_eager(
-                lines, width, height, scale, None, fonts, true, false, tuning,
+                lines, width, height, scale, None, fonts, true, false, tuning, false,
             )?;
             track.fonts = Some(fonts.clone());
             track.cues = crate::scheduling::VisualCues::new(&track.lines);
@@ -742,6 +747,7 @@ impl TrackScene {
             #[cfg(test)]
             return_timing_misses: 0,
             manual_anchor: None,
+            atlas_capture: false,
         })
     }
 
@@ -815,6 +821,7 @@ impl TrackScene {
                     detailed,
                     false,
                     self.geometry_tuning,
+                    self.atlas_capture,
                 )?;
                 self.glyph_count += prepared.glyph_count;
                 self.missing_glyphs += prepared.missing_glyphs;
@@ -913,6 +920,7 @@ impl TrackScene {
                     false,
                     false,
                     self.geometry_tuning,
+                    self.atlas_capture,
                 )?;
                 self.glyph_count += prepared.glyph_count;
                 self.missing_glyphs += prepared.missing_glyphs;
@@ -957,6 +965,11 @@ impl TrackScene {
     pub fn lines(&self) -> &[Line] {
         &self.lines
     }
+    /// Opt-in flag enabling retention of `plain_runs` and `idle_slices` during lazy row
+    /// preparation for the glyph atlas path. Defaults to `false` (zero clone/memory overhead).
+    pub fn set_atlas_capture(&mut self, enabled: bool) {
+        self.atlas_capture = enabled;
+    }
 
     pub(crate) fn row_top(&self, row: usize) -> f64 {
         self.prefix.top(row)
@@ -976,6 +989,7 @@ impl TrackScene {
         detailed: bool,
         collect_diagnostics: bool,
         tuning: GeometryTuning,
+        atlas_capture: bool,
     ) -> Result<Self, Error> {
         if lines.is_empty()
             || width == 0
@@ -1104,6 +1118,7 @@ impl TrackScene {
                 );
                 let mut white = Scene::new();
                 let mut plain = Scene::new();
+                let mut plain_runs = Vec::new();
                 let mut atoms = Vec::new();
                 let mut faces = Vec::new();
                 for row in layout.lines() {
@@ -1129,17 +1144,25 @@ impl TrackScene {
                                 })
                                 .collect();
                             if settings.is_some() {
+                                let coords: Vec<i16> = run
+                                    .normalized_coords()
+                                    .iter()
+                                    .map(|c| c.to_bits())
+                                    .collect();
                                 plain
                                     .draw_glyphs(run.font())
                                     .font_size(run.font_size())
-                                    .normalized_coords(
-                                        &run.normalized_coords()
-                                            .iter()
-                                            .map(|c| c.to_bits())
-                                            .collect::<Vec<_>>(),
-                                    )
+                                    .normalized_coords(&coords)
                                     .brush(Color::new([1.0, 0.0, 0.0, 1.0]))
                                     .draw(Fill::NonZero, glyphs.iter().copied());
+                                if atlas_capture {
+                                    plain_runs.push(crate::timed_scene::Glyphs {
+                                        font: run.font().clone(),
+                                        size: run.font_size(),
+                                        coords,
+                                        glyphs: glyphs.clone(),
+                                    });
+                                }
                             }
                             white
                                 .draw_glyphs(run.font())
@@ -1199,21 +1222,32 @@ impl TrackScene {
                 } else {
                     None
                 };
-                let idle = if spicy {
+                let (idle, idle_slices) = if spicy {
                     timed
                         .as_ref()
                         .zip(line.voice(index))
                         .map(|(timed, source)| {
-                            crate::timed_scene::spicy_idle(timed, source, f64::from(voice_box.unit))
+                            let unit = f64::from(voice_box.unit);
+                            (
+                                Some(crate::timed_scene::spicy_idle(timed, source, unit)),
+                                if atlas_capture {
+                                    crate::timed_scene::spicy_idle_slices(timed, source, unit)
+                                } else {
+                                    Vec::new()
+                                },
+                            )
                         })
+                        .unwrap_or((None, Vec::new()))
                 } else {
-                    None
+                    (None, Vec::new())
                 };
                 let timed = if detailed { timed } else { None };
                 let voice = CachedVoice {
                     white,
                     plain,
+                    plain_runs,
                     idle,
+                    idle_slices,
                     translation,
                     height: layout.height() as f64,
                     atoms,
@@ -1323,6 +1357,7 @@ impl TrackScene {
             #[cfg(test)]
             return_timing_misses: 0,
             manual_anchor: None,
+            atlas_capture,
         })
     }
 
@@ -1347,6 +1382,7 @@ impl TrackScene {
                     false,
                     true,
                     self.geometry_tuning,
+                    false,
                 )?;
                 self.diagnostics[i] = receipt.diagnostics.remove(0);
                 for (index, voice) in self.cached[i].voices.iter_mut().enumerate() {
@@ -2460,6 +2496,7 @@ mod lazy_tests {
                 true,
                 false,
                 GeometryTuning::default(),
+                false,
             )
             .unwrap();
             assert!(track.missing_glyphs > 0);
