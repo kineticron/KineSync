@@ -121,6 +121,12 @@ impl TestSurface {
             surface.resize_with_transition(width, height, scale, carry_transition)
         })
     }
+
+    pub(crate) fn set_next_frame_reuse_allowed(&mut self, allowed: bool) {
+        if let Some(surface) = &mut self.0 {
+            surface.set_next_frame_reuse_allowed(allowed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1411,6 +1417,20 @@ pub(crate) fn compose_live_frame(
     )
 }
 
+pub(crate) fn frame_reuse_permitted(
+    schedule_continuous: bool,
+    blur_animating: bool,
+    crossfading: bool,
+    tuning_handoff: bool,
+    content_update: ContentUpdate,
+) -> bool {
+    !(schedule_continuous
+        || blur_animating
+        || crossfading
+        || tuning_handoff
+        || content_update != ContentUpdate::Keep)
+}
+
 pub(crate) fn compose_live_pose(
     layout: &TrackScene,
     (offset, adjust, scroll_animating): (f64, &[f64], bool),
@@ -1734,6 +1754,14 @@ impl Engine {
         self.metrics.cpu_scene_ms =
             prepared.preparation_ms + started.elapsed().as_secs_f64() * 1000.0;
         let blur = self.blur.value;
+        let allow_reuse = frame_reuse_permitted(
+            schedule.continuous,
+            blur_animating,
+            self.crossfading,
+            self.tuning_handoff,
+            self.content_update,
+        );
+        self.surface.set_next_frame_reuse_allowed(allow_reuse);
         let result = submit(self, prepared.drawable, band, blur)?;
         if let Some(frame) = prepared.return_frame {
             apply_prepared_scroll(
@@ -3763,5 +3791,208 @@ mod tests {
             kr_copy_error(message.as_mut_ptr(), message.len());
         }
         assert_ne!(message[0], 0);
+    }
+
+    #[test]
+    fn frame_reuse_gate_follows_real_compose_live_pose_schedule() {
+        use crate::{credits_switch_tests::track, typography::Style};
+
+        let dt_ms = 1000.0 / 120.0;
+        for style in [Style::Spicy, Style::Amll] {
+            let mut layout = track(style, 900, 1329, 1.5);
+            let mut appearance = crate::appearance::AppearanceState::default();
+            let mut scroll = FollowScroll::default();
+            scroll.configure(style, 1.5, layout.lines().len());
+            let mut scene = vello::Scene::new();
+            let mut overlay = vello::Scene::new();
+
+            let mut native_ms = 0.0_f64;
+            let mut pos_ms = 6_000.0_f64;
+
+            // Warm into active playback (using real credits-switch track timings).
+            for _ in 0..120 {
+                layout.prepare(pos_ms).expect("prepare warm");
+                let cmd = layout.scroll_command(pos_ms, scroll.position());
+                scroll.sample(&cmd, native_ms, true);
+                let _ = compose_live_pose(
+                    &layout,
+                    (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                    &mut appearance,
+                    (&mut scene, &mut overlay),
+                    pos_ms,
+                    native_ms,
+                    (true, 1.0),
+                );
+                pos_ms += dt_ms;
+                native_ms += dt_ms;
+            }
+
+            // Active playback MUST deny reuse.
+            let (_, active_sched) = compose_live_pose(
+                &layout,
+                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                &mut appearance,
+                (&mut scene, &mut overlay),
+                pos_ms,
+                native_ms,
+                (true, 1.0),
+            );
+            assert!(active_sched.continuous, "{style:?}: active frame must be continuous");
+            assert!(!frame_reuse_permitted(
+                active_sched.continuous,
+                false,
+                false,
+                false,
+                ContentUpdate::Keep,
+            ));
+
+            // Pause and converge using real compose_live_pose scheduling.
+            let mut settled_tick = None;
+            let mut saw_converging_denied = false;
+            for tick in 0..480 {
+                native_ms += dt_ms;
+                layout.prepare(pos_ms).expect("prepare pause");
+                let cmd = layout.scroll_command(pos_ms, scroll.position());
+                scroll.sample(&cmd, native_ms, true);
+                let (_, sched) = compose_live_pose(
+                    &layout,
+                    (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                    &mut appearance,
+                    (&mut scene, &mut overlay),
+                    pos_ms,
+                    native_ms,
+                    (false, 1.0),
+                );
+                let allowed = frame_reuse_permitted(
+                    sched.continuous,
+                    false,
+                    false,
+                    false,
+                    ContentUpdate::Keep,
+                );
+                if sched.continuous {
+                    assert!(!allowed);
+                    saw_converging_denied = true;
+                } else {
+                    assert!(allowed, "{style:?}: settled tick {tick} must permit reuse");
+                    settled_tick = Some(tick);
+                    break;
+                }
+            }
+            assert!(
+                saw_converging_denied,
+                "{style:?}: expected at least one paused converging tick denied"
+            );
+            assert!(
+                settled_tick.is_some(),
+                "{style:?}: expected spring/appearance to settle within 4s"
+            );
+
+            // While settled, any invalidation flag must deny reuse.
+            assert!(!frame_reuse_permitted(false, true, false, false, ContentUpdate::Keep));
+            assert!(!frame_reuse_permitted(false, false, true, false, ContentUpdate::Keep));
+            assert!(!frame_reuse_permitted(false, false, false, true, ContentUpdate::Keep));
+            assert!(!frame_reuse_permitted(false, false, false, false, ContentUpdate::Fade));
+            assert!(!frame_reuse_permitted(false, false, false, false, ContentUpdate::Clear));
+
+            // Second settled tick stays permitted.
+            native_ms += dt_ms;
+            layout.prepare(pos_ms).expect("prepare settled2");
+            let cmd = layout.scroll_command(pos_ms, scroll.position());
+            scroll.sample(&cmd, native_ms, true);
+            let (_, settled2_sched) = compose_live_pose(
+                &layout,
+                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                &mut appearance,
+                (&mut scene, &mut overlay),
+                pos_ms,
+                native_ms,
+                (false, 1.0),
+            );
+            assert!(!settled2_sched.continuous);
+            assert!(frame_reuse_permitted(
+                settled2_sched.continuous,
+                false,
+                false,
+                false,
+                ContentUpdate::Keep,
+            ));
+
+            // Manual scroll denies reuse while moving.
+            let (_, manual_sched) = compose_live_pose(
+                &layout,
+                (scroll.position() + 42.0, &[], true),
+                &mut appearance,
+                (&mut scene, &mut overlay),
+                pos_ms,
+                native_ms,
+                (false, 1.0),
+            );
+            assert!(manual_sched.continuous);
+            assert!(!frame_reuse_permitted(
+                manual_sched.continuous,
+                false,
+                false,
+                false,
+                ContentUpdate::Keep,
+            ));
+
+            // Seek while paused perturbs schedule/scroll and gate matches !continuous.
+            let prev_scroll = scroll.position();
+            pos_ms = 12_000.0;
+            native_ms += dt_ms;
+            layout.prepare(pos_ms).expect("prepare seek");
+            let cmd = layout.scroll_command(pos_ms, scroll.position());
+            scroll.sample(&cmd, native_ms, false);
+            let (_, seek_sched) = compose_live_pose(
+                &layout,
+                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                &mut appearance,
+                (&mut scene, &mut overlay),
+                pos_ms,
+                native_ms,
+                (false, 1.0),
+            );
+            assert!(
+                seek_sched.continuous
+                    || seek_sched.visible_changes
+                    || (scroll.position() - prev_scroll).abs() > 0.5,
+                "{style:?}: seek must perturb schedule or scroll position"
+            );
+            assert_eq!(
+                frame_reuse_permitted(
+                    seek_sched.continuous,
+                    false,
+                    false,
+                    false,
+                    ContentUpdate::Keep,
+                ),
+                !seek_sched.continuous
+            );
+
+            // Resume playback immediately denies reuse.
+            pos_ms += dt_ms;
+            native_ms += dt_ms;
+            layout.prepare(pos_ms).expect("prepare resume");
+            let cmd = layout.scroll_command(pos_ms, scroll.position());
+            scroll.sample(&cmd, native_ms, true);
+            let (_, resume_sched) = compose_live_pose(
+                &layout,
+                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                &mut appearance,
+                (&mut scene, &mut overlay),
+                pos_ms,
+                native_ms,
+                (true, 1.0),
+            );
+            assert!(resume_sched.continuous);
+            assert!(!frame_reuse_permitted(
+                resume_sched.continuous,
+                false,
+                false,
+                false,
+                ContentUpdate::Keep,
+            ));
+        }
     }
 }
