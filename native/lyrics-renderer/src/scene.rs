@@ -747,7 +747,7 @@ impl TrackScene {
             #[cfg(test)]
             return_timing_misses: 0,
             manual_anchor: None,
-            atlas_capture: false,
+            atlas_capture: true,
         })
     }
 

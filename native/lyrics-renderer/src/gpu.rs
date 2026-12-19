@@ -131,6 +131,12 @@ pub struct Gpu {
     atlas: Option<crate::glyph_atlas::GlyphAtlas>,
     atlas_enabled: bool,
     atlas_init_ms: f64,
+    last_used_atlas: bool,
+    last_fallback_reason: Option<crate::glyph_atlas::FallbackReason>,
+    last_atlas_prep_ms: f64,
+    last_atlas_uploads: usize,
+    last_overlap_pairs: usize,
+    last_clip_count: usize,
     timestamps: Option<Timestamps>,
     width: u32,
     height: u32,
@@ -682,6 +688,12 @@ impl Gpu {
             atlas: None,
             atlas_enabled: false,
             atlas_init_ms: 0.0,
+            last_used_atlas: false,
+            last_fallback_reason: None,
+            last_atlas_prep_ms: 0.0,
+            last_atlas_uploads: 0,
+            last_overlap_pairs: 0,
+            last_clip_count: 0,
             timestamps,
             width,
             height,
@@ -849,14 +861,7 @@ impl Gpu {
         glow: bool,
     ) -> Result<FrameStats, Error> {
         self.render_frame_with_overlay_reusable(
-            scene,
-            overlay,
-            protection,
-            blur,
-            profile,
-            appearance,
-            glow,
-            true,
+            scene, overlay, protection, blur, profile, appearance, glow, true,
         )
     }
     /// Opt-in per-attempt reuse entry point for host verification and benchmarks.
@@ -895,12 +900,51 @@ impl Gpu {
         glow: bool,
         allow_reuse: bool,
     ) -> Result<FrameStats, Error> {
+        self.render_frame_with_overlay_reusable_atlas(
+            scene,
+            None,
+            overlay,
+            protection,
+            blur,
+            profile,
+            appearance,
+            glow,
+            allow_reuse,
+        )
+    }
+
+    /// Unified production/verification entry point supporting frame reuse, opt-in/default
+    /// glyph atlas dispatch, whole-scene Vello fallback, overlays, c2 + Gaussian, and
+    /// backend-aware cache keys. Live `SurfaceRenderer` passes `profile = false` (no waits).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit render pass configuration"
+    )]
+    pub fn render_frame_with_overlay_reusable_atlas(
+        &mut self,
+        scene: &Scene,
+        atlas_frame: Option<&crate::glyph_atlas::AtlasFrame>,
+        overlay: Option<&Scene>,
+        protection: (f32, f32),
+        blur: f32,
+        profile: bool,
+        appearance: bool,
+        glow: bool,
+        allow_reuse: bool,
+    ) -> Result<FrameStats, Error> {
+        use crate::glyph_atlas::FallbackReason;
+
         if let Err(err) = self.check_error() {
             self.retained.invalidate_and_bump();
             self.last_frame_reused = false;
+            self.last_used_atlas = false;
+            self.last_fallback_reason = None;
             return Err(err);
         }
         let overlay = overlay.filter(|scene| !scene.encoding().is_empty());
+        let atlas_requested = self.atlas_enabled
+            && appearance
+            && atlas_frame.is_some_and(|af| af.fallback_reason.is_none());
         let reuse_start = Instant::now();
         let candidate_key = if self.frame_reuse_enabled && allow_reuse {
             crate::frame_reuse::compute_key(
@@ -912,6 +956,7 @@ impl Gpu {
                 blur,
                 appearance,
                 glow,
+                atlas_requested,
                 self.tuning_effects,
                 self.tuning_colors,
                 scene,
@@ -928,6 +973,12 @@ impl Gpu {
         self.last_reuse_check_ms = reuse_check_ms;
         if can_skip {
             self.last_frame_reused = true;
+            self.last_used_atlas = false;
+            self.last_fallback_reason = None;
+            self.last_atlas_prep_ms = 0.0;
+            self.last_atlas_uploads = 0;
+            self.last_overlap_pairs = 0;
+            self.last_clip_count = 0;
             return Ok(FrameStats {
                 cpu_encode_ms: reuse_check_ms,
                 wait_readback_ms: 0.0,
@@ -935,9 +986,50 @@ impl Gpu {
             });
         }
         self.last_frame_reused = false;
+        self.last_used_atlas = false;
+        self.last_atlas_prep_ms = 0.0;
+        self.last_atlas_uploads = 0;
+        self.last_overlap_pairs = 0;
+        self.last_clip_count = atlas_frame.map_or(0, |af| af.clip_count);
         // Invalidate BEFORE any fallible draw/submit/readback so an early `?`
         // exit after a miss can never leave a stale key committed.
         self.retained.invalidate();
+
+        let mut prepared_atlas = None;
+        let mut fallback_reason = None;
+        if self.atlas_enabled && appearance {
+            if let Some(af) = atlas_frame {
+                if let Some(reason) = af.fallback_reason {
+                    fallback_reason = Some(reason);
+                } else {
+                    self.ensure_atlas_initialized();
+                    let res = self
+                        .atlas
+                        .as_mut()
+                        .expect("atlas initialized")
+                        .prepare_instances(&self.queue, af);
+                    match res {
+                        Ok(vals) => {
+                            self.last_overlap_pairs = vals.overlaps;
+                            self.last_atlas_uploads = vals.uploads;
+                            self.last_atlas_prep_ms = vals.prep_ms;
+                            prepared_atlas = Some(vals);
+                        }
+                        Err(reason) => {
+                            fallback_reason = Some(reason);
+                        }
+                    }
+                }
+            } else {
+                fallback_reason = Some(FallbackReason::UnsupportedContent);
+            }
+        } else if appearance {
+            fallback_reason = Some(FallbackReason::Disabled);
+        }
+        let used_atlas = prepared_atlas.is_some();
+        self.last_used_atlas = used_atlas;
+        self.last_fallback_reason = fallback_reason;
+
         let start = Instant::now();
         let timestamps = self.timestamps.as_ref().filter(|_| profile);
         if let Some(ts) = timestamps {
@@ -945,18 +1037,36 @@ impl Gpu {
             encoder.write_timestamp(&ts.queries, 0);
             self.queue.submit([encoder.finish()]);
         }
-        self.renderer.render_to_texture(
-            &self.device,
-            &self.queue,
-            scene,
-            &self.sharp_view,
-            &RenderParams {
-                base_color: Color::TRANSPARENT,
-                width: self.width,
-                height: self.height,
-                antialiasing_method: AaConfig::Area,
-            },
-        )?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(atlas_data) = prepared_atlas {
+            self.atlas
+                .as_mut()
+                .expect("atlas initialized")
+                .encode_instances(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &self.sharp_view,
+                    self.width,
+                    self.height,
+                    &atlas_data.instances,
+                    &atlas_data.runs,
+                    &atlas_data.groups,
+                );
+        } else {
+            self.renderer.render_to_texture(
+                &self.device,
+                &self.queue,
+                scene,
+                &self.sharp_view,
+                &RenderParams {
+                    base_color: Color::TRANSPARENT,
+                    width: self.width,
+                    height: self.height,
+                    antialiasing_method: AaConfig::Area,
+                },
+            )?;
+        }
         if let Some(overlay) = overlay {
             self.overlay_needs_clear = true;
             self.renderer.render_to_texture(
@@ -986,7 +1096,6 @@ impl Gpu {
         let blur_strength = blur.clamp(0.0, 1.0).to_le_bytes();
         self.queue
             .write_buffer(&self.filter.blur, 0, &blur_strength);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
         if overlay.is_none() && self.overlay_needs_clear {
             // The composite always samples this texture. Clear it once on
             // allocation or after credits, on the same queue as the composite.
@@ -1033,7 +1142,8 @@ impl Gpu {
             self.retained.invalidate_and_bump();
             return Err(err);
         }
-        if allow_reuse && self.frame_reuse_enabled {
+        // Only commit if the backend actually used matches the key's `atlas_backend` bit.
+        if allow_reuse && self.frame_reuse_enabled && used_atlas == atlas_requested {
             self.retained.commit(candidate_key);
         } else {
             self.retained.invalidate();
@@ -1118,7 +1228,7 @@ impl Gpu {
 
         // Prepare glyph atlas instances and uploads strictly BEFORE the encode timer
         // and outer GPU queue timestamp bracket so prep vs encode vs GPU stay separate.
-        let (instances, runs, groups, overlap_pairs, new_glyph_uploads, atlas_prep_ms) = {
+        let atlas_data = {
             let atlas = self.atlas.as_mut().expect("atlas initialized");
             match atlas.prepare_instances(&self.queue, atlas_frame) {
                 Ok(vals) => vals,
@@ -1149,17 +1259,21 @@ impl Gpu {
             self.queue.submit([ts_enc.finish()]);
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let draw_count = self.atlas.as_mut().expect("atlas initialized").encode_instances(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &self.sharp_view,
-            self.width,
-            self.height,
-            &instances,
-            &runs,
-            &groups,
-        );
+        let draw_count = self
+            .atlas
+            .as_mut()
+            .expect("atlas initialized")
+            .encode_instances(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.sharp_view,
+                self.width,
+                self.height,
+                &atlas_data.instances,
+                &atlas_data.runs,
+                &atlas_data.groups,
+            );
         let blur_val = (if blur { 1.0 } else { 0.0 }) * self.tuning_effects.blur_strength;
         let values = [
             protection.0,
@@ -1218,10 +1332,10 @@ impl Gpu {
             fallback_reason: None,
             glyph_count: atlas_frame.glyph_count(),
             clip_count: atlas_frame.clip_count,
-            overlap_pairs,
+            overlap_pairs: atlas_data.overlaps,
             draw_count,
-            new_glyph_uploads,
-            atlas_prep_ms,
+            new_glyph_uploads: atlas_data.uploads,
+            atlas_prep_ms: atlas_data.prep_ms,
         })
     }
 
@@ -1229,6 +1343,24 @@ impl Gpu {
         self.atlas
             .as_ref()
             .map_or((0, 0), |a| (a.cached_glyph_count(), a.total_uploads()))
+    }
+    pub fn last_used_atlas(&self) -> bool {
+        self.last_used_atlas
+    }
+    pub fn last_fallback_reason(&self) -> Option<crate::glyph_atlas::FallbackReason> {
+        self.last_fallback_reason
+    }
+    pub fn last_atlas_prep_ms(&self) -> f64 {
+        self.last_atlas_prep_ms
+    }
+    pub fn last_atlas_uploads(&self) -> usize {
+        self.last_atlas_uploads
+    }
+    pub fn last_overlap_pairs(&self) -> usize {
+        self.last_overlap_pairs
+    }
+    pub fn last_clip_count(&self) -> usize {
+        self.last_clip_count
     }
     fn check_error(&self) -> Result<(), Error> {
         if let Some(message) = self
@@ -1395,6 +1527,7 @@ impl SurfaceRenderer {
     ) -> Result<Self, Error> {
         let mut gpu = Gpu::create(&instance, Some(&surface), width, height, scale).await?;
         gpu.set_frame_reuse_enabled(true);
+        gpu.set_atlas_enabled(true);
         let mut config = surface
             .get_default_config(&gpu.adapter_handle, width, height)
             .ok_or("No supported surface configuration")?;
@@ -1598,6 +1731,7 @@ impl SurfaceRenderer {
         self.render_surface(
             scene,
             None,
+            None,
             band,
             frame,
             true,
@@ -1613,15 +1747,16 @@ impl SurfaceRenderer {
         frame: SurfaceTexture,
         content: ContentFrame,
     ) -> Result<(FrameStats, f64), Error> {
-        self.render_surface(scene, None, band, frame, false, false, 1.0, content)
+        self.render_surface(scene, None, None, band, frame, false, false, 1.0, content)
     }
     #[allow(
         clippy::too_many_arguments,
         reason = "Explicit render pass configuration"
     )]
-    pub(crate) fn render_overlay_scaled(
+    pub(crate) fn render_overlay_scaled_atlas(
         &mut self,
         scene: &Scene,
+        atlas_frame: &crate::glyph_atlas::AtlasFrame,
         overlay: &Scene,
         band: (f32, f32),
         frame: SurfaceTexture,
@@ -1629,7 +1764,17 @@ impl SurfaceRenderer {
         blur: f32,
         content: ContentFrame,
     ) -> Result<(FrameStats, f64), Error> {
-        self.render_surface(scene, Some(overlay), band, frame, true, glow, blur, content)
+        self.render_surface(
+            scene,
+            Some(atlas_frame),
+            Some(overlay),
+            band,
+            frame,
+            true,
+            glow,
+            blur,
+            content,
+        )
     }
     pub(crate) fn tuning_transition_ready(&self, already_presented: bool) -> Result<bool, String> {
         if !already_presented {
@@ -1665,6 +1810,7 @@ impl SurfaceRenderer {
     fn render_surface(
         &mut self,
         scene: &Scene,
+        atlas_frame: Option<&crate::glyph_atlas::AtlasFrame>,
         overlay: Option<&Scene>,
         band: (f32, f32),
         frame: SurfaceTexture,
@@ -1704,8 +1850,9 @@ impl SurfaceRenderer {
             && self.blend.resized_outgoing.is_none()
             && !self.blending_content()
             && content.update == ContentUpdate::Keep;
-        let stats = self.gpu.render_frame_with_overlay_reusable(
+        let stats = self.gpu.render_frame_with_overlay_reusable_atlas(
             scene,
+            atlas_frame,
             overlay,
             band,
             blur,
@@ -2983,7 +3130,9 @@ mod filter_work_tests {
     fn hw_bilinear_zero_padding_matches_manual_at_even_and_odd_borders() {
         for full_size in [1u32, 2, 3, 4, 5, 541, 963, 1080, 1081, 1920, 1921] {
             let t_size = full_size.div_ceil(4) as f32;
-            let tex: Vec<f32> = (0..t_size as usize).map(|i| (i as f32 + 1.0) * 0.13).collect();
+            let tex: Vec<f32> = (0..t_size as usize)
+                .map(|i| (i as f32 + 1.0) * 0.13)
+                .collect();
             let padded = |idx: i32| -> f32 {
                 if idx < 0 || idx >= t_size as i32 {
                     0.0
@@ -2991,7 +3140,16 @@ mod filter_work_tests {
                     tex[idx as usize]
                 }
             };
-            for p in [0u32, 1, 2, 3, full_size.saturating_sub(4), full_size.saturating_sub(3), full_size.saturating_sub(2), full_size.saturating_sub(1)] {
+            for p in [
+                0u32,
+                1,
+                2,
+                3,
+                full_size.saturating_sub(4),
+                full_size.saturating_sub(3),
+                full_size.saturating_sub(2),
+                full_size.saturating_sub(1),
+            ] {
                 let q = (p as f32 + 0.5) * 0.25 - 0.5;
                 let lo = q.floor() as i32;
                 let f = q - q.floor();
@@ -3000,7 +3158,8 @@ mod filter_work_tests {
                 let q_clamped = q.clamp(0.0, (t_size - 1.0).max(0.0));
                 let clo = q_clamped.floor() as i32;
                 let cf = q_clamped - q_clamped.floor();
-                let hw_raw = padded(clo) * (1.0 - cf) + padded((clo + 1).min(t_size as i32 - 1)) * cf;
+                let hw_raw =
+                    padded(clo) * (1.0 - cf) + padded((clo + 1).min(t_size as i32 - 1)) * cf;
                 let w = (1.0 + q).clamp(0.0, 1.0) * (t_size - q).clamp(0.0, 1.0);
                 let hw_padded = hw_raw * w;
                 assert!(
@@ -3009,7 +3168,10 @@ mod filter_work_tests {
                 );
             }
         }
-        assert!(super::composite_hw_bilinear_source().contains("textureSampleLevel(t, linear_sampler, uv, 0.0) * (wx * wy)"));
+        assert!(
+            super::composite_hw_bilinear_source()
+                .contains("textureSampleLevel(t, linear_sampler, uv, 0.0) * (wx * wy)")
+        );
     }
 
     #[test]
@@ -3070,8 +3232,12 @@ mod filter_work_tests {
         );
 
         // 1. Standalone Gpu defaults to frame_reuse_enabled == false.
-        let _ = gpu.render_appearance(&sc, (30.0, 130.0), true, true).unwrap();
-        let _ = gpu.render_appearance(&sc, (30.0, 130.0), true, true).unwrap();
+        let _ = gpu
+            .render_appearance(&sc, (30.0, 130.0), true, true)
+            .unwrap();
+        let _ = gpu
+            .render_appearance(&sc, (30.0, 130.0), true, true)
+            .unwrap();
         assert!(
             !gpu.last_frame_reused(),
             "standalone Gpu must not reuse by default"
@@ -3080,14 +3246,32 @@ mod filter_work_tests {
         // 2. Opt in: identical last active (allow_reuse=false) -> first settled -> second settled.
         gpu.set_frame_reuse_enabled(true);
         let st_act = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, false)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                false,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused());
         if has_ts {
             assert!(st_act.gpu_interval_ms.is_some());
         }
         let st_s1 = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(
             !gpu.last_frame_reused(),
@@ -3097,7 +3281,16 @@ mod filter_work_tests {
             assert!(st_s1.gpu_interval_ms.is_some());
         }
         let st_s2 = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(
             gpu.last_frame_reused(),
@@ -3109,26 +3302,62 @@ mod filter_work_tests {
 
         // 3. Real nonempty overlay add -> repeat -> change -> remove.
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, Some(&ov1), (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                Some(&ov1),
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "overlay add must draw");
         let h_ov1 = gpu.read_pixels().unwrap();
         assert_ne!(h_ov1, h_no_ov);
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, Some(&ov1), (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                Some(&ov1),
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(
             gpu.last_frame_reused(),
             "identical overlay repeat must reuse"
         );
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, Some(&ov2), (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                Some(&ov2),
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "overlay change must draw");
         let h_ov2 = gpu.read_pixels().unwrap();
         assert_ne!(h_ov2, h_ov1);
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "overlay removal must draw");
         let h_removed = gpu.read_pixels().unwrap();
@@ -3136,7 +3365,16 @@ mod filter_work_tests {
 
         // 4. Tuning change invalidates retained key and changes pixels (rect extends outside band).
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (70.0, 90.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (70.0, 90.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         let h_band = gpu.read_pixels().unwrap();
         let ef = crate::dev_tuning::Effects {
@@ -3145,7 +3383,16 @@ mod filter_work_tests {
         };
         gpu.set_tuning(ef, crate::dev_tuning::Colors::default());
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (70.0, 90.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (70.0, 90.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "tuning change must draw");
         let h_tuned = gpu.read_pixels().unwrap();

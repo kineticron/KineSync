@@ -28,6 +28,7 @@ pub(crate) struct RetainedFrameKey {
     blur_bits: u32,
     appearance: bool,
     glow: bool,
+    atlas_backend: bool,
     tuning_digest: [u8; 32],
     scene_digest: [u8; 32],
     overlay_digest: Option<[u8; 32]>,
@@ -260,6 +261,7 @@ pub(crate) fn compute_key(
     blur: f32,
     appearance: bool,
     glow: bool,
+    atlas_backend: bool,
     effects: Effects,
     colors: Colors,
     scene: &Scene,
@@ -282,6 +284,7 @@ pub(crate) fn compute_key(
         blur_bits: blur.to_bits(),
         appearance,
         glow,
+        atlas_backend,
         tuning_digest: hash_tuning(effects, colors),
         scene_digest,
         overlay_digest,
@@ -346,29 +349,288 @@ mod tests {
         let ef = Effects::default();
         let col = Colors::default();
 
-        let k1 = compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 1.0, true, true, ef, col, &s1, None).unwrap();
-        let k1b = compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 1.0, true, true, ef, col, &s1_copy, None).unwrap();
+        let k1 = compute_key(
+            1,
+            1080,
+            1920,
+            2.75,
+            (100.0, 400.0),
+            1.0,
+            true,
+            true,
+            true,
+            ef,
+            col,
+            &s1,
+            None,
+        )
+        .unwrap();
+        let k1b = compute_key(
+            1,
+            1080,
+            1920,
+            2.75,
+            (100.0, 400.0),
+            1.0,
+            true,
+            true,
+            true,
+            ef,
+            col,
+            &s1_copy,
+            None,
+        )
+        .unwrap();
         assert_eq!(k1, k1b);
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                true,
+                true,
+                false,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
 
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 1.0, true, true, ef, col, &s2, None).unwrap());
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 1.0, true, true, ef, col, &s1, Some(&ov)).unwrap());
-        assert_ne!(k1, compute_key(2, 1080, 1920, 2.75, (100.0, 400.0), 1.0, true, true, ef, col, &s1, None).unwrap());
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                true,
+                true,
+                true,
+                ef,
+                col,
+                &s2,
+                None
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                true,
+                true,
+                true,
+                ef,
+                col,
+                &s1,
+                Some(&ov)
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                2,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                true,
+                true,
+                true,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
         let mut ef2 = ef;
         ef2.blur_strength = 0.5;
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 1.0, true, true, ef2, col, &s1, None).unwrap());
-        assert_ne!(k1, compute_key(1, 1081, 1920, 2.75, (100.0, 400.0), 1.0, true, true, ef, col, &s1, None).unwrap());
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.0, (100.0, 400.0), 1.0, true, true, ef, col, &s1, None).unwrap());
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.75, (101.0, 400.0), 1.0, true, true, ef, col, &s1, None).unwrap());
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 0.9, true, true, ef, col, &s1, None).unwrap());
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 1.0, false, true, ef, col, &s1, None).unwrap());
-        assert_ne!(k1, compute_key(1, 1080, 1920, 2.75, (100.0, 400.0), 1.0, true, false, ef, col, &s1, None).unwrap());
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                true,
+                true,
+                true,
+                ef2,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1081,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                true,
+                true,
+                true,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.0,
+                (100.0, 400.0),
+                1.0,
+                true,
+                true,
+                true,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (101.0, 400.0),
+                1.0,
+                true,
+                true,
+                true,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                0.9,
+                true,
+                true,
+                true,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                false,
+                true,
+                true,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k1,
+            compute_key(
+                1,
+                1080,
+                1920,
+                2.75,
+                (100.0, 400.0),
+                1.0,
+                true,
+                false,
+                true,
+                ef,
+                col,
+                &s1,
+                None
+            )
+            .unwrap()
+        );
     }
 
     #[test]
     fn aba_and_settle_invalidation_force_redraw() {
         let mut st = RetainedFrameState::default();
-        let a = compute_key(0, 100, 100, 1.0, (0.0, 50.0), 1.0, true, true, Effects::default(), Colors::default(), &rect_scene(0.0, Color::WHITE), None).unwrap();
-        let b = compute_key(0, 100, 100, 1.0, (0.0, 50.0), 1.0, true, true, Effects::default(), Colors::default(), &rect_scene(20.0, Color::WHITE), None).unwrap();
+        let a = compute_key(
+            0,
+            100,
+            100,
+            1.0,
+            (0.0, 50.0),
+            1.0,
+            true,
+            true,
+            true,
+            Effects::default(),
+            Colors::default(),
+            &rect_scene(0.0, Color::WHITE),
+            None,
+        )
+        .unwrap();
+        let b = compute_key(
+            0,
+            100,
+            100,
+            1.0,
+            (0.0, 50.0),
+            1.0,
+            true,
+            true,
+            true,
+            Effects::default(),
+            Colors::default(),
+            &rect_scene(20.0, Color::WHITE),
+            None,
+        )
+        .unwrap();
 
         assert!(!st.matches(&a));
         st.commit(Some(a.clone()));
@@ -390,9 +652,32 @@ mod tests {
         let mut s = Scene::new();
         let stroke = Stroke::new(1.0);
         for i in 0..35_000 {
-            s.stroke(&stroke, Affine::IDENTITY, Color::WHITE, None, &Rect::new(i as f64, 0.0, i as f64 + 1.0, 1.0));
+            s.stroke(
+                &stroke,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &Rect::new(i as f64, 0.0, i as f64 + 1.0, 1.0),
+            );
         }
         assert!(estimate_encoding_bytes(&s).unwrap() > MAX_REUSABLE_ENCODING_BYTES);
-        assert!(compute_key(0, 100, 100, 1.0, (0.0, 50.0), 1.0, true, true, Effects::default(), Colors::default(), &s, None).is_none());
+        assert!(
+            compute_key(
+                0,
+                100,
+                100,
+                1.0,
+                (0.0, 50.0),
+                1.0,
+                true,
+                true,
+                true,
+                Effects::default(),
+                Colors::default(),
+                &s,
+                None
+            )
+            .is_none()
+        );
     }
 }

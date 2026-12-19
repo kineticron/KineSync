@@ -18,9 +18,9 @@ use wgpu::{
     PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
     RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
     ShaderSource, ShaderStages, StoreOp, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
-    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureView, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout,
-    VertexFormat, VertexState, VertexStepMode,
+    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat,
+    VertexState, VertexStepMode,
 };
 
 pub(crate) const ATLAS_SIZE: u32 = 2048;
@@ -257,12 +257,7 @@ impl GlyphInstance {
 
 fn instances_as_bytes(insts: &[GlyphInstance]) -> &[u8] {
     // SAFETY: `GlyphInstance` is `#[repr(C)]` POD of `f32`s with no internal padding.
-    unsafe {
-        std::slice::from_raw_parts(
-            insts.as_ptr().cast::<u8>(),
-            std::mem::size_of_val(insts),
-        )
-    }
+    unsafe { std::slice::from_raw_parts(insts.as_ptr().cast::<u8>(), std::mem::size_of_val(insts)) }
 }
 
 fn f32s_as_bytes(vals: &[f32]) -> &[u8] {
@@ -429,11 +424,10 @@ struct RasterBitmap {
 
 /// Checks if a font contains color tables that require whole-scene Vello fallback.
 fn font_has_color_glyph_tables(font: &FontRef<'_>) -> bool {
-    let tables = font.table_data(Tag::new(b"COLR")).is_some()
+    font.table_data(Tag::new(b"COLR")).is_some()
         || font.table_data(Tag::new(b"CBDT")).is_some()
         || font.table_data(Tag::new(b"sbix")).is_some()
-        || font.table_data(Tag::new(b"SVG ")).is_some();
-    tables
+        || font.table_data(Tag::new(b"SVG ")).is_some()
 }
 
 /// Rasterizes a single glyph outline using analytical non-zero winding coverage (R8Unorm).
@@ -451,7 +445,8 @@ fn rasterize_glyph(
     if glyph_id == 0 {
         return Err(FallbackReason::MissingGlyph);
     }
-    let font = FontRef::from_index(font_data, font_index).map_err(|_| FallbackReason::InvalidFont)?;
+    let font =
+        FontRef::from_index(font_data, font_index).map_err(|_| FallbackReason::InvalidFont)?;
     if font_has_color_glyph_tables(&font) {
         return Err(FallbackReason::ColorGlyph);
     }
@@ -616,6 +611,15 @@ fn create_premul_texture(device: &Device, width: u32, height: u32) -> (Texture, 
     });
     let view = tex.create_view(&TextureViewDescriptor::default());
     (tex, view)
+}
+
+pub(crate) struct PreparedAtlas {
+    pub(crate) instances: Vec<GlyphInstance>,
+    pub(crate) runs: Vec<(u32, std::ops::Range<u32>)>,
+    pub(crate) groups: Vec<AtlasGroup>,
+    pub(crate) overlaps: usize,
+    pub(crate) uploads: usize,
+    pub(crate) prep_ms: f64,
 }
 
 impl GlyphAtlas {
@@ -1024,7 +1028,7 @@ impl GlyphAtlas {
         &mut self,
         queue: &Queue,
         frame: &AtlasFrame,
-    ) -> Result<(Vec<GlyphInstance>, Vec<(u32, std::ops::Range<u32>)>, Vec<AtlasGroup>, usize, usize, f64), FallbackReason> {
+    ) -> Result<PreparedAtlas, FallbackReason> {
         let prep_start = Instant::now();
         if let Some(reason) = frame.fallback_reason {
             return Err(reason);
@@ -1090,10 +1094,20 @@ impl GlyphAtlas {
         }
         let overlaps = count_screen_overlaps(&instances);
         let prep_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
-        Ok((instances, runs, frame.groups.clone(), overlaps, uploads, prep_ms))
+        Ok(PreparedAtlas {
+            instances,
+            runs,
+            groups: frame.groups.clone(),
+            overlaps,
+            uploads,
+            prep_ms,
+        })
     }
 
-    #[allow(clippy::too_many_arguments, reason = "Explicit atlas pass encoding inputs")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit atlas pass encoding inputs"
+    )]
     pub(crate) fn encode_instances(
         &mut self,
         device: &Device,
