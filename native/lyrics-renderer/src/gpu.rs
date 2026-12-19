@@ -250,6 +250,17 @@ fn composite_source() -> &'static str {
     include_str!("composite.wgsl")
 }
 
+fn composite_hw_bilinear_source() -> &'static str {
+    include_str!("composite_hw_bilinear.wgsl")
+}
+
+fn supports_hw_bilinear(adapter: &Adapter) -> bool {
+    adapter
+        .get_texture_format_features(TextureFormat::Rgba16Float)
+        .flags
+        .contains(TextureFormatFeatureFlags::FILTERABLE)
+}
+
 fn pipeline(device: &Device, label: &str, source: &str, entry: &str) -> ComputePipeline {
     let module = device.create_shader_module(ShaderModuleDescriptor {
         label: Some(label),
@@ -284,6 +295,7 @@ fn read_buffer(device: &Device, buffer: &Buffer) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 impl Filter {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &Device,
         sharp: &Texture,
@@ -292,6 +304,7 @@ impl Filter {
         width: u32,
         height: u32,
         scale: f32,
+        use_hw_bilinear: bool,
     ) -> Self {
         let pipeline = pipeline(
             device,
@@ -301,8 +314,16 @@ impl Filter {
         );
         let composite = crate::gpu::pipeline(
             device,
-            "protected composite",
-            composite_source(),
+            if use_hw_bilinear {
+                "protected composite (hw bilinear)"
+            } else {
+                "protected composite"
+            },
+            if use_hw_bilinear {
+                composite_hw_bilinear_source()
+            } else {
+                composite_source()
+            },
             "composite",
         );
         let downsample = crate::gpu::pipeline(
@@ -385,28 +406,46 @@ impl Filter {
             contents: &[0; 32],
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         });
+        let overlay_view = overlay.create_view(&Default::default());
+        let linear_sampler = use_hw_bilinear.then(|| {
+            device.create_sampler(&SamplerDescriptor {
+                label: Some("composite linear clamp sampler"),
+                address_mode_u: AddressMode::ClampToEdge,
+                address_mode_v: AddressMode::ClampToEdge,
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                ..Default::default()
+            })
+        });
+        let mut comp_entries = vec![
+            view_entry(0, &sharp_view),
+            view_entry(1, &views[2]),
+            view_entry(2, &views[4]),
+            view_entry(3, &target_view),
+            view_entry(5, &overlay_view),
+            BindGroupEntry {
+                binding: 4,
+                resource: band.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: blur.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 7,
+                resource: tint.as_entire_binding(),
+            },
+        ];
+        if let Some(sampler) = &linear_sampler {
+            comp_entries.push(BindGroupEntry {
+                binding: 8,
+                resource: BindingResource::Sampler(sampler),
+            });
+        }
         let composite_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("composite inputs"),
             layout: &composite.get_bind_group_layout(0),
-            entries: &[
-                view_entry(0, &sharp_view),
-                view_entry(1, &views[2]),
-                view_entry(2, &views[4]),
-                view_entry(3, &target_view),
-                view_entry(5, &overlay.create_view(&Default::default())),
-                BindGroupEntry {
-                    binding: 4,
-                    resource: band.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 6,
-                    resource: blur.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 7,
-                    resource: tint.as_entire_binding(),
-                },
-            ],
+            entries: &comp_entries,
         });
         Self {
             downsample,
@@ -575,7 +614,16 @@ impl Gpu {
         let target = texture(&device, width, height, "final-composite");
         let overlay = overlay_texture(&device, width, height);
         let overlay_view = overlay.create_view(&Default::default());
-        let filter = Filter::new(&device, &sharp, &overlay, &target, width, height, scale);
+        let filter = Filter::new(
+            &device,
+            &sharp,
+            &overlay,
+            &target,
+            width,
+            height,
+            scale,
+            supports_hw_bilinear(&adapter),
+        );
         let sharp_view = sharp.create_view(&Default::default());
         let target_view = target.create_view(&Default::default());
         let timestamps = timestamp_supported.then(|| Timestamps {
@@ -659,6 +707,7 @@ impl Gpu {
             width,
             height,
             scale,
+            supports_hw_bilinear(&self.adapter_handle),
         );
         self.write_tuning_uniforms(Default::default(), Default::default());
         self.check_error()
@@ -2579,6 +2628,39 @@ mod filter_work_tests {
                 .contains("reconstructed(near,gid.xy).g+reconstructed(far,gid.xy).b")
         );
     }
+    #[test]
+    fn hw_bilinear_zero_padding_matches_manual_at_even_and_odd_borders() {
+        for full_size in [1u32, 2, 3, 4, 5, 541, 963, 1080, 1081, 1920, 1921] {
+            let t_size = full_size.div_ceil(4) as f32;
+            let tex: Vec<f32> = (0..t_size as usize).map(|i| (i as f32 + 1.0) * 0.13).collect();
+            let padded = |idx: i32| -> f32 {
+                if idx < 0 || idx >= t_size as i32 {
+                    0.0
+                } else {
+                    tex[idx as usize]
+                }
+            };
+            for p in [0u32, 1, 2, 3, full_size.saturating_sub(4), full_size.saturating_sub(3), full_size.saturating_sub(2), full_size.saturating_sub(1)] {
+                let q = (p as f32 + 0.5) * 0.25 - 0.5;
+                let lo = q.floor() as i32;
+                let f = q - q.floor();
+                let manual = padded(lo) * (1.0 - f) + padded(lo + 1) * f;
+                // Simulate hardware ClampToEdge linear sample at uv = (q + 0.5) / t_size
+                let q_clamped = q.clamp(0.0, (t_size - 1.0).max(0.0));
+                let clo = q_clamped.floor() as i32;
+                let cf = q_clamped - q_clamped.floor();
+                let hw_raw = padded(clo) * (1.0 - cf) + padded((clo + 1).min(t_size as i32 - 1)) * cf;
+                let w = (1.0 + q).clamp(0.0, 1.0) * (t_size - q).clamp(0.0, 1.0);
+                let hw_padded = hw_raw * w;
+                assert!(
+                    (manual - hw_padded).abs() < 1e-5,
+                    "mismatch full_size={full_size} p={p} q={q}: manual={manual} hw={hw_padded}"
+                );
+            }
+        }
+        assert!(super::composite_hw_bilinear_source().contains("textureSampleLevel(t, linear_sampler, uv, 0.0) * (wx * wy)"));
+    }
+
     #[test]
     fn only_skip_gaussian_bases_that_composite_cannot_sample() {
         assert_eq!(
