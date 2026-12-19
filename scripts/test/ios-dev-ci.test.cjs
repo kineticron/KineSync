@@ -769,7 +769,10 @@ test('native frame source contract uses display targets, one draw and asynchrono
   assert.match(swift, /guard foreground, tracePanelVisible, let owner, let trace = frameTrace[\s\S]*?now - trace\.lastSummaryDeliveryMs >= 500 else \{ return \}/);
   assert.match(swift, /guard self\.foreground, self\.tracePanelVisible, self\.traceSummaryRevision == summaryRevision/);
   const gpu = fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src/gpu.rs'), 'utf8');
-  assert.match(gpu, /render_frame_with_overlay\(scene, overlay, band, blur, false, appearance, glow\)/);
+  assert.match(
+    gpu,
+    /render_frame_with_overlay_reusable_atlas\(\s*scene,\s*atlas_frame,\s*overlay,\s*band,\s*blur,\s*false,\s*appearance,\s*glow,\s*allow_reuse,?\s*\)/
+  );
   assert.match(gpu, /let timestamps = self.timestamps.as_ref\(\).filter\(\|_\| profile\)/);
   assert.match(gpu, /device.poll\(PollType::Poll\)/);
   assert.match(gpu, /on_submitted_work_done/);
