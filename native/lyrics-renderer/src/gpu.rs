@@ -128,6 +128,9 @@ pub struct Gpu {
     frame_reuse_enabled: bool,
     last_frame_reused: bool,
     last_reuse_check_ms: f64,
+    atlas: Option<crate::glyph_atlas::GlyphAtlas>,
+    atlas_enabled: bool,
+    atlas_init_ms: f64,
     timestamps: Option<Timestamps>,
     width: u32,
     height: u32,
@@ -676,6 +679,9 @@ impl Gpu {
             frame_reuse_enabled: false,
             last_frame_reused: false,
             last_reuse_check_ms: 0.0,
+            atlas: None,
+            atlas_enabled: false,
+            atlas_init_ms: 0.0,
             timestamps,
             width,
             height,
@@ -1037,6 +1043,192 @@ impl Gpu {
             wait_readback_ms: wait.elapsed().as_secs_f64() * 1000.0,
             gpu_interval_ms,
         })
+    }
+
+    /// Enables or disables the opt-in full-fixture glyph atlas path.
+    /// Defaults to `false` so shipped Vello rendering, ABI, and tests remain unchanged.
+    pub fn set_atlas_enabled(&mut self, enabled: bool) {
+        self.atlas_enabled = enabled;
+        self.retained.invalidate();
+    }
+
+    /// Lazily initializes the glyph atlas pipeline/texture and returns cold setup time in ms.
+    pub fn ensure_atlas_initialized(&mut self) -> f64 {
+        if self.atlas.is_none() {
+            let t0 = Instant::now();
+            self.atlas = Some(crate::glyph_atlas::GlyphAtlas::new(
+                &self.device,
+                self.width,
+                self.height,
+            ));
+            self.atlas_init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        self.atlas_init_ms
+    }
+
+    /// Renders an appearance frame via the opt-in glyph atlas into `sharp`, then runs the
+    /// exact same downsample, original Gaussian blur, and c2 composite passes.
+    /// Safely falls back to whole-scene Vello whenever disabled, unsupported, or on overflow.
+    pub fn render_appearance_atlas(
+        &mut self,
+        scene: &Scene,
+        atlas_frame: &crate::glyph_atlas::AtlasFrame,
+        protection: (f32, f32),
+        blur: bool,
+        glow: bool,
+    ) -> Result<crate::glyph_atlas::AtlasRenderStats, Error> {
+        use crate::glyph_atlas::{AtlasRenderStats, FallbackReason};
+
+        if !self.atlas_enabled {
+            let frame = self.render_appearance(scene, protection, blur, glow)?;
+            return Ok(AtlasRenderStats {
+                frame,
+                used_atlas: false,
+                fallback_reason: Some(FallbackReason::Disabled),
+                glyph_count: atlas_frame.glyph_count(),
+                clip_count: atlas_frame.clip_count,
+                overlap_pairs: 0,
+                draw_count: 0,
+                new_glyph_uploads: 0,
+                atlas_prep_ms: 0.0,
+            });
+        }
+        if let Some(reason) = atlas_frame.fallback_reason {
+            let frame = self.render_appearance(scene, protection, blur, glow)?;
+            return Ok(AtlasRenderStats {
+                frame,
+                used_atlas: false,
+                fallback_reason: Some(reason),
+                glyph_count: atlas_frame.glyph_count(),
+                clip_count: atlas_frame.clip_count,
+                overlap_pairs: 0,
+                draw_count: 0,
+                new_glyph_uploads: 0,
+                atlas_prep_ms: 0.0,
+            });
+        }
+        if let Err(err) = self.check_error() {
+            self.retained.invalidate_and_bump();
+            self.last_frame_reused = false;
+            return Err(err);
+        }
+        self.ensure_atlas_initialized();
+        self.last_frame_reused = false;
+        self.retained.invalidate();
+
+        // Prepare glyph atlas instances and uploads strictly BEFORE the encode timer
+        // and outer GPU queue timestamp bracket so prep vs encode vs GPU stay separate.
+        let (instances, runs, groups, overlap_pairs, new_glyph_uploads, atlas_prep_ms) = {
+            let atlas = self.atlas.as_mut().expect("atlas initialized");
+            match atlas.prepare_instances(&self.queue, atlas_frame) {
+                Ok(vals) => vals,
+                Err(reason) => {
+                    let frame = self.render_appearance(scene, protection, blur, glow)?;
+                    return Ok(AtlasRenderStats {
+                        frame,
+                        used_atlas: false,
+                        fallback_reason: Some(reason),
+                        glyph_count: atlas_frame.glyph_count(),
+                        clip_count: atlas_frame.clip_count,
+                        overlap_pairs: 0,
+                        draw_count: 0,
+                        new_glyph_uploads: 0,
+                        atlas_prep_ms: 0.0,
+                    });
+                }
+            }
+        };
+
+        let start = Instant::now();
+        let timestamps = self.timestamps.as_ref();
+        // Match Vello's outer queue timestamp bracket by submitting timestamp 0 in its
+        // own command encoder immediately before encoding the frame passes.
+        if let Some(ts) = timestamps {
+            let mut ts_enc = self.device.create_command_encoder(&Default::default());
+            ts_enc.write_timestamp(&ts.queries, 0);
+            self.queue.submit([ts_enc.finish()]);
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let draw_count = self.atlas.as_mut().expect("atlas initialized").encode_instances(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &self.sharp_view,
+            self.width,
+            self.height,
+            &instances,
+            &runs,
+            &groups,
+        );
+        let blur_val = (if blur { 1.0 } else { 0.0 }) * self.tuning_effects.blur_strength;
+        let values = [
+            protection.0,
+            protection.1,
+            if blur_val > 0.0 { 1.0 } else { 0.0 } + 2.0 + if glow { 4.0 } else { 0.0 },
+            self.scale,
+        ];
+        let band: [u8; 16] = std::array::from_fn(|i| values[i / 4].to_le_bytes()[i % 4]);
+        self.queue.write_buffer(&self.filter.band, 0, &band);
+        let blur_strength = blur_val.clamp(0.0, 1.0).to_le_bytes();
+        self.queue
+            .write_buffer(&self.filter.blur, 0, &blur_strength);
+        if self.overlay_needs_clear {
+            encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("clear empty footer"),
+                color_attachments: &[Some(surface_attachment(&self.overlay_view))],
+                ..Default::default()
+            });
+            self.overlay_needs_clear = false;
+        }
+        self.filter.encode(
+            &mut encoder,
+            self.width,
+            self.height,
+            required_blur_tiers(self.height, protection, self.scale, blur_val > 0.0, glow),
+        );
+        if let Some(ts) = timestamps {
+            encoder.write_timestamp(&ts.queries, 1);
+            encoder.resolve_query_set(&ts.queries, 0..2, &ts.resolve, 0);
+            encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.readback, 0, 16);
+        }
+        self.queue.submit([encoder.finish()]);
+        let cpu_encode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let wait = Instant::now();
+        self.device.poll(PollType::wait_indefinitely())?;
+        let gpu_interval_ms = if let Some(ts) = timestamps {
+            let data = read_buffer(&self.device, &ts.readback)?;
+            let a = u64::from_le_bytes(data[..8].try_into()?);
+            let b = u64::from_le_bytes(data[8..16].try_into()?);
+            b.checked_sub(a)
+                .map(|ticks| ticks as f64 * self.queue.get_timestamp_period() as f64 / 1_000_000.0)
+        } else {
+            None
+        };
+        if let Err(err) = self.check_error() {
+            self.retained.invalidate_and_bump();
+            return Err(err);
+        }
+        Ok(AtlasRenderStats {
+            frame: FrameStats {
+                cpu_encode_ms,
+                wait_readback_ms: wait.elapsed().as_secs_f64() * 1000.0,
+                gpu_interval_ms,
+            },
+            used_atlas: true,
+            fallback_reason: None,
+            glyph_count: atlas_frame.glyph_count(),
+            clip_count: atlas_frame.clip_count,
+            overlap_pairs,
+            draw_count,
+            new_glyph_uploads,
+            atlas_prep_ms,
+        })
+    }
+
+    pub fn atlas_stats(&self) -> (usize, usize) {
+        self.atlas
+            .as_ref()
+            .map_or((0, 0), |a| (a.cached_glyph_count(), a.total_uploads()))
     }
     fn check_error(&self) -> Result<(), Error> {
         if let Some(message) = self
