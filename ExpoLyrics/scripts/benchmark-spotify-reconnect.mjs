@@ -7,13 +7,26 @@ const outDir = path.join(root, '.tmp-spotify-reconnect-bench');
 fs.mkdirSync(outDir, { recursive: true });
 const bundlePath = path.join(outDir, 'detector.cjs');
 
+const args = process.argv.slice(2);
+const argVal = (flag, fallback = undefined) => {
+  const idx = args.indexOf(flag);
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : fallback;
+};
+const positional = args.filter((a, i) => !a.startsWith('--') && (i === 0 || !args[i - 1].startsWith('--')));
+const targetClientPath = path.resolve(argVal('--client', path.join(root, 'lib/spotify-detector/client.ts')));
+const seedSetName = argVal('--seed-set', 'primary');
+const seedBase = seedSetName === 'heldout' ? 77112233 : 20261220;
+const seedStep = seedSetName === 'heldout' ? 977 : 131;
+const seedLenMult = seedSetName === 'heldout' ? 53 : 17;
+
 esbuild.buildSync({
-  entryPoints: [path.join(root, 'lib/spotify-detector/client.ts')],
+  entryPoints: [targetClientPath],
   bundle: true,
   platform: 'node',
   format: 'cjs',
   outfile: bundlePath,
   logLevel: 'silent',
+  nodePaths: [path.join(root, 'node_modules')],
 });
 
 const { SpotifyDetector } = await import(`file://${bundlePath.replace(/\\/g, '/')}`);
@@ -354,8 +367,22 @@ let invariantFailed = false;
 try {
   for (const sc of SCENARIOS) {
     const rows = [];
+    const perSeed = [];
     for (let i = 0; i < sc.trials; i++) {
-      rows.push(await runTrial(sc, 20261220 + i * 131 + sc.name.length * 17, 4));
+      const seed = seedBase + i * seedStep + sc.name.length * seedLenMult;
+      const r = await runTrial(sc, seed, 4);
+      rows.push(r);
+      perSeed.push({
+        trial: i,
+        seed,
+        recovered: r.recovered,
+        timedOut: !r.recovered,
+        recoveryMs: r.recoveryMs,
+        censoredRecoveryMs: r.recovered ? r.recoveryMs : sc.budgetMs,
+        attempts: r.attempts,
+        httpPuts: r.httpPuts,
+        logicalAcquires: r.logicalAcquires,
+      });
     }
     const recs = rows.filter(r => r.recovered).map(r => r.recoveryMs);
     const cens = rows.map(r => r.recovered ? r.recoveryMs : sc.budgetMs);
@@ -385,6 +412,7 @@ try {
       allCancelledCleanly: rows.every(r => r.cancelledCleanly),
       timersAfterClearMax: Math.max(...rows.map(r => r.timersAfterClear)),
       drainViolationsTotal: rows.reduce((a, r) => a + r.drainViolations, 0),
+      perSeed,
     };
     if (
       !entry.allCancelledCleanly ||
@@ -401,9 +429,16 @@ try {
     results.push(entry);
   }
 
-  const label = process.argv[2] || 'run';
-  const outFile = process.argv[3];
-  const payload = { label, generatedAt: new Date().toISOString(), drainTurns: 4, scenarios: results };
+  const label = positional[0] || argVal('--label', 'run');
+  const outFile = positional[1] || argVal('--out');
+  const payload = {
+    label,
+    seedSet: seedSetName,
+    clientEntry: targetClientPath,
+    generatedAt: new Date().toISOString(),
+    drainTurns: 4,
+    scenarios: results,
+  };
   if (outFile) fs.writeFileSync(outFile, JSON.stringify(payload, null, 2) + '\n');
   console.log(JSON.stringify(payload, null, 2));
   if (invariantFailed) {

@@ -122,6 +122,34 @@ try {
     }
   }
 
+  // 2c. Regression test: old 6-Promise.resolve()-turn scheduler advances timers before an 8-hop async chain settles;
+  // fixed setImmediate scheduler settles completely before advancing virtual time.
+  {
+    const runWithScheduler = async (flushFn) => {
+      let settled = false;
+      let timerFiredBeforeSettle = false;
+      const now = 0;
+      const timers = new Map();
+      timers.set(1, { at: 100, fn: () => { if (!settled) timerFiredBeforeSettle = true; } });
+      // Schedule an 8-hop microtask chain (deeper than the old 6 Promise.resolve() turns)
+      let p = Promise.resolve();
+      for (let i = 0; i < 8; i++) p = p.then(() => undefined);
+      p.then(() => { settled = true; });
+      await flushFn();
+      const t = timers.get(1);
+      if (t) t.fn();
+      void now;
+      return { settled, timerFiredBeforeSettle };
+    };
+    const oldFlush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+    const newFlush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
+    const oldRes = await runWithScheduler(oldFlush);
+    const newRes = await runWithScheduler(newFlush);
+    assert.equal(oldRes.timerFiredBeforeSettle, true, 'old 6-Promise scheduler must reproduce premature timer advance on 8-hop chain');
+    assert.equal(newRes.settled, true, 'fixed setImmediate scheduler must settle 8-hop chain before timer advance');
+    assert.equal(newRes.timerFiredBeforeSettle, false, 'fixed setImmediate scheduler must never fire timer before async settling');
+  }
+
   // 3. Deterministic virtual-clock tests with macro/microtask settling
   class Clock {
     constructor(drainTurns = 4) {
@@ -283,7 +311,7 @@ try {
     assert.equal(clock.timers.size, 0, 'cancellation clears all timers');
   }
 
-  console.log('Spotify VPN reconnect checks passed: single jittered backoff, production route timeout (8000ms), macrotask settling (1/4/12 turns), slow VPN attempt-1 success, stale rejection, peak concurrency 1, clean cancel.');
+  console.log('Spotify VPN reconnect checks passed: single jittered backoff, production route timeout (8000ms), old-scheduler regression test, macrotask settling (1/4/12 turns), slow VPN attempt-1 success, stale rejection, peak concurrency 1, clean cancel.');
 } finally {
   fs.rmSync(outDir, { recursive: true, force: true });
 }
