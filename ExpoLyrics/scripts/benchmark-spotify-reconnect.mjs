@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import esbuild from 'esbuild';
@@ -18,6 +19,12 @@ const seedSetName = argVal('--seed-set', 'primary');
 const seedBase = seedSetName === 'heldout' ? 77112233 : 20261220;
 const seedStep = seedSetName === 'heldout' ? 977 : 131;
 const seedLenMult = seedSetName === 'heldout' ? 53 : 17;
+const mode = argVal('--mode', 'all'); // 'recovery' | 'lifecycle' | 'all'
+
+let gitRevision = 'unknown';
+try {
+  gitRevision = execSync('git rev-parse HEAD', { cwd: path.dirname(targetClientPath), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+} catch {}
 
 esbuild.buildSync({
   entryPoints: [targetClientPath],
@@ -51,18 +58,26 @@ class VirtualClock {
     this.drainTurns = drainTurns;
     this.drainViolations = 0;
   }
-  setTimeout(fn, ms = 0) {
+  setTimeout(fn, ms = 0, owner = 'detector') {
     const id = this.nextId++;
-    this.timers.set(id, { at: this.now + Math.max(0, ms), fn, interval: null });
+    this.timers.set(id, { at: this.now + Math.max(0, ms), fn, interval: null, owner });
     return id;
   }
   clearTimeout(id) { this.timers.delete(id); }
-  setInterval(fn, ms) {
+  setInterval(fn, ms, owner = 'detector') {
     const id = this.nextId++;
-    this.timers.set(id, { at: this.now + Math.max(1, ms), fn, interval: Math.max(1, ms) });
+    this.timers.set(id, { at: this.now + Math.max(1, ms), fn, interval: Math.max(1, ms), owner });
     return id;
   }
   clearInterval(id) { this.timers.delete(id); }
+  clearOwner(owner) {
+    for (const [id, t] of this.timers) if (t.owner === owner) this.timers.delete(id);
+  }
+  countOwner(owner) {
+    let n = 0;
+    for (const t of this.timers.values()) if (t.owner === owner) n++;
+    return n;
+  }
   async flushSettled() {
     for (let i = 0; i < this.drainTurns; i++) {
       await new Promise(resolve => setImmediate(resolve));
@@ -112,7 +127,17 @@ const VALID_SAMPLE = (id = '1111111111111111111111', pos = 1000, ts = 1_000_000)
   active_device_id: 'dev1',
 });
 
-async function runTrial(scenario, seed, drainTurns = 4) {
+function avg(arr) { return arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100 : null; }
+function pct(arr, p) {
+  if (!arr.length) return null;
+  const s = [...arr].sort((a, b) => a - b);
+  const k = (s.length - 1) * p;
+  const f = Math.floor(k);
+  const c = Math.ceil(k);
+  return Math.round((f === c ? s[k] : s[f] + (s[c] - s[f]) * (k - f)) * 100) / 100;
+}
+
+async function runRecoveryTrial(scenario, seed, drainTurns = 4) {
   // Separate policy jitter RNG from network latency/drop RNG so policy changes never shift network draws
   const networkRng = makeRng(seed);
   const policyRng = makeRng(seed ^ 0x517cc1b7);
@@ -121,7 +146,6 @@ async function runTrial(scenario, seed, drainTurns = 4) {
     recovered: false,
     recoveryMs: null,
     attempts: 0,
-    socketAttempts: 0,
     httpPuts: 0,
     logicalAcquires: 0,
     activeSockets: 0,
@@ -135,8 +159,10 @@ async function runTrial(scenario, seed, drainTurns = 4) {
     tightLoops: 0,
     lastAttemptAt: null,
     staleEmitted: 0,
+    enteredRetryWaitBeforeCancel: false,
     cancelledCleanly: true,
-    timersAfterClear: 0,
+    detectorTimersAfterClear: 0,
+    mockTimersAfterClear: 0,
   };
   let dropCount = 0;
   let staleInjected = false;
@@ -152,14 +178,13 @@ async function runTrial(scenario, seed, drainTurns = 4) {
     wall: () => clock.now,
     mono: () => clock.now,
     random: policyRng,
-    setTimeout: (fn, ms) => clock.setTimeout(fn, ms),
+    setTimeout: (fn, ms) => clock.setTimeout(fn, ms, 'detector'),
     clearTimeout: id => clock.clearTimeout(id),
-    setInterval: (fn, ms) => clock.setInterval(fn, ms),
+    setInterval: (fn, ms) => clock.setInterval(fn, ms, 'detector'),
     clearInterval: id => clock.clearInterval(id),
     socket: () => {
       const gen = detector.health.generation;
       stats.attempts++;
-      stats.socketAttempts++;
       if (stats.lastAttemptAt !== null) {
         const gap = clock.now - stats.lastAttemptAt;
         if (gap < stats.minRetryGapMs) stats.minRetryGapMs = gap;
@@ -172,6 +197,7 @@ async function runTrial(scenario, seed, drainTurns = 4) {
       track();
 
       let closed = false;
+      const wsTimers = [];
       const ws = {
         readyState: 0,
         onopen: null, onmessage: null, onerror: null, onclose: null,
@@ -180,9 +206,9 @@ async function runTrial(scenario, seed, drainTurns = 4) {
             const msg = JSON.parse(String(raw));
             if (msg.type === 'ping') {
               const rtt = Math.max(50, Math.round(scenario.wsLatencyMs(networkRng) * 0.5));
-              clock.setTimeout(() => {
+              wsTimers.push(clock.setTimeout(() => {
                 if (!closed) ws.onmessage?.({ data: JSON.stringify({ type: 'pong' }) });
-              }, rtt);
+              }, rtt, 'mock'));
             }
           } catch {}
         },
@@ -190,6 +216,7 @@ async function runTrial(scenario, seed, drainTurns = 4) {
           if (closed) return;
           closed = true;
           ws.readyState = 3;
+          for (const id of wsTimers) clock.clearTimeout(id);
           stats.activeSockets--;
           stats.activeGenerations.delete(gen);
         },
@@ -197,7 +224,7 @@ async function runTrial(scenario, seed, drainTurns = 4) {
 
       const latency = scenario.wsLatencyMs(networkRng);
       const dropSocket = scenario.dropSocket(networkRng, ++dropCount);
-      clock.setTimeout(() => {
+      wsTimers.push(clock.setTimeout(() => {
         if (closed) return;
         if (dropSocket) {
           ws.onerror?.({});
@@ -206,11 +233,11 @@ async function runTrial(scenario, seed, drainTurns = 4) {
         }
         ws.readyState = 1;
         ws.onopen?.();
-        clock.setTimeout(() => {
+        wsTimers.push(clock.setTimeout(() => {
           if (closed) return;
-          ws.onmessage?.({ data: JSON.stringify({ type: 'message', headers: { 'Spotify-Connection-Id': `conn-${stats.socketAttempts}` } }) });
-        }, Math.round(latency * 0.4));
-      }, latency);
+          ws.onmessage?.({ data: JSON.stringify({ type: 'message', headers: { 'Spotify-Connection-Id': `conn-${stats.attempts}` } }) });
+        }, Math.round(latency * 0.4), 'mock'));
+      }, latency, 'mock'));
       return ws;
     },
     fetch: (_url, opts) => {
@@ -219,23 +246,30 @@ async function runTrial(scenario, seed, drainTurns = 4) {
       if (stats.activeFetches > stats.peakFetches) stats.peakFetches = stats.activeFetches;
       track();
       let done = false;
-      const finish = () => { if (!done) { done = true; stats.activeFetches--; } };
+      let fetchTimer = null;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          if (fetchTimer !== null) clock.clearTimeout(fetchTimer);
+          stats.activeFetches--;
+        }
+      };
       return new Promise((resolve, reject) => {
         const abort = () => { finish(); reject(Object.assign(new Error('AbortError'), { name: 'AbortError' })); };
         opts?.signal?.addEventListener('abort', abort, { once: true });
         if (opts?.signal?.aborted) { abort(); return; }
 
         const lat = scenario.httpLatencyMs(networkRng);
-        const fail = scenario.dropHttp(networkRng, stats.socketAttempts);
-        clock.setTimeout(() => {
+        const fail = scenario.dropHttp(networkRng, stats.attempts);
+        fetchTimer = clock.setTimeout(() => {
           if (done) return;
-          if (scenario.name === 'flapping-vpn-stale-completion' && !staleInjected && stats.socketAttempts === 1) {
+          if (scenario.name === 'flapping-vpn-stale-completion' && !staleInjected && stats.attempts === 1) {
             staleInjected = true;
             detector.setReachability('wifi', 'vpn-2');
-            clock.setTimeout(() => {
+            fetchTimer = clock.setTimeout(() => {
               finish();
               resolve({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(VALID_SAMPLE('aaaaaaaaaaaaaaaaaaaaaa', 500, clock.now)).buffer });
-            }, 300);
+            }, 300, 'mock');
             return;
           }
           finish();
@@ -245,7 +279,7 @@ async function runTrial(scenario, seed, drainTurns = 4) {
             status: 200,
             arrayBuffer: async () => new TextEncoder().encode(VALID_SAMPLE('1111111111111111111111', 1000, clock.now)).buffer,
           });
-        }, lat);
+        }, lat, 'mock');
       });
     },
   };
@@ -270,7 +304,7 @@ async function runTrial(scenario, seed, drainTurns = 4) {
           spclient: 'https://gew1-spclient.spotify.com',
           dealer: 'wss://gew1-dealer.g2.spotify.com/',
         });
-      }, capDelay);
+      }, capDelay, 'mock');
     },
     ready: () => {
       if (!stats.recovered) {
@@ -282,11 +316,27 @@ async function runTrial(scenario, seed, drainTurns = 4) {
 
   detector.setReachability('wifi', 'vpn-1');
   detector.setEnabled(true);
-  const ok = await clock.runUntil(scenario.budgetMs, () => stats.recovered);
-  detector.clear();
-  await clock.flushSettled();
-  stats.timersAfterClear = clock.timers.size;
-  stats.cancelledCleanly = stats.activeSockets === 0 && stats.activeFetches === 0 && stats.timersAfterClear === 0;
+  let ok;
+  if (scenario.cancelMidBackoff) {
+    stats.enteredRetryWaitBeforeCancel = await clock.runUntil(scenario.budgetMs, () => stats.attempts >= 1 && detector.health.phase === 'retryWait');
+    detector.clear();
+    clock.clearOwner('mock');
+    await clock.flushSettled();
+    ok = false;
+  } else {
+    ok = await clock.runUntil(scenario.budgetMs, () => stats.recovered);
+    detector.clear();
+    clock.clearOwner('mock');
+    await clock.flushSettled();
+  }
+  stats.detectorTimersAfterClear = clock.countOwner('detector');
+  stats.mockTimersAfterClear = clock.countOwner('mock');
+  stats.cancelledCleanly =
+    stats.activeSockets === 0 &&
+    stats.activeFetches === 0 &&
+    stats.detectorTimersAfterClear === 0 &&
+    stats.mockTimersAfterClear === 0 &&
+    (!scenario.cancelMidBackoff || stats.enteredRetryWaitBeforeCancel);
   return {
     recovered: ok,
     recoveryMs: stats.recoveryMs,
@@ -299,16 +349,186 @@ async function runTrial(scenario, seed, drainTurns = 4) {
     peakGenerations: stats.peakGenerations,
     tightLoops: stats.tightLoops,
     staleEmitted: stats.staleEmitted,
+    enteredRetryWaitBeforeCancel: stats.enteredRetryWaitBeforeCancel,
     cancelledCleanly: stats.cancelledCleanly,
-    timersAfterClear: stats.timersAfterClear,
+    detectorTimersAfterClear: stats.detectorTimersAfterClear,
     drainViolations: clock.drainViolations,
   };
+}
+
+async function runLifecycleTrial(profile, seed, drainTurns = 4) {
+  // Separate RNG streams per phase and policy so cold retries never shift foreground draws
+  const coldNetRng = makeRng(seed);
+  const fgNetRng = makeRng(seed ^ 0x9e3779b9);
+  const polRng = makeRng(seed ^ 0x517cc1b7);
+  const clock = new VirtualClock(drainTurns);
+  let phase = 'cold';
+  const netRng = () => (phase === 'cold' ? coldNetRng() : fgNetRng());
+  const s = {
+    coldStartMs: null,
+    coldOk: false,
+    fgStartMs: null,
+    fgRestoredMs: null,
+    fgOk: false,
+    attempts: 0,
+    httpPuts: 0,
+    logicalAcquires: 0,
+    activeSockets: 0,
+    peakSockets: 0,
+    activeFetches: 0,
+    peakFetches: 0,
+    peakCombined: 0,
+    activeGenerations: new Set(),
+    peakGenerations: 0,
+    tightLoops: 0,
+    lastAttemptAt: null,
+    cancelledCleanly: true,
+    detectorTimersAfterClear: 0,
+  };
+  let detector;
+  let triggersFired = false;
+
+  const track = () => {
+    const c = s.activeSockets + s.activeFetches;
+    if (c > s.peakCombined) s.peakCombined = c;
+    if (s.activeGenerations.size > s.peakGenerations) s.peakGenerations = s.activeGenerations.size;
+  };
+
+  const runtime = {
+    wall: () => clock.now,
+    mono: () => clock.now,
+    random: polRng,
+    setTimeout: (f, m) => clock.setTimeout(f, m, 'detector'),
+    clearTimeout: id => clock.clearTimeout(id),
+    setInterval: (f, m) => clock.setInterval(f, m, 'detector'),
+    clearInterval: id => clock.clearInterval(id),
+    socket: () => {
+      const gen = detector.health.generation;
+      s.attempts++;
+      if (s.lastAttemptAt !== null && clock.now - s.lastAttemptAt < 250) s.tightLoops++;
+      s.lastAttemptAt = clock.now;
+      s.activeSockets++;
+      if (s.activeSockets > s.peakSockets) s.peakSockets = s.activeSockets;
+      s.activeGenerations.add(gen);
+      track();
+      let closed = false;
+      const wsTimers = [];
+      const ws = {
+        readyState: 0, onopen: null, onmessage: null, onerror: null, onclose: null,
+        send() {},
+        close() {
+          if (!closed) {
+            closed = true;
+            ws.readyState = 3;
+            for (const id of wsTimers) clock.clearTimeout(id);
+            s.activeSockets--;
+            s.activeGenerations.delete(gen);
+          }
+        },
+      };
+      const lat = profile.wsMs(netRng);
+      const drop = profile.dropWs(netRng);
+      wsTimers.push(clock.setTimeout(() => {
+        if (closed) return;
+        if (drop) { ws.onerror?.({}); ws.onclose?.({}); return; }
+        ws.readyState = 1; ws.onopen?.();
+        if (profile.simultaneous && !triggersFired && phase === 'cold') {
+          triggersFired = true;
+          detector.setActivity('active');
+          detector.setReachability('wifi', 'vpn-2');
+          detector.refresh(true);
+          return;
+        }
+        wsTimers.push(clock.setTimeout(() => {
+          if (closed) return;
+          ws.onmessage?.({ data: JSON.stringify({ type: 'message', headers: { 'Spotify-Connection-Id': `c-${s.attempts}` } }) });
+        }, Math.round(lat * 0.4), 'mock'));
+      }, lat, 'mock'));
+      return ws;
+    },
+    fetch: (_u, opts) => {
+      if (opts?.method === 'PUT') s.httpPuts++;
+      s.activeFetches++;
+      if (s.activeFetches > s.peakFetches) s.peakFetches = s.activeFetches;
+      track();
+      let done = false;
+      let fetchTimer = null;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          if (fetchTimer !== null) clock.clearTimeout(fetchTimer);
+          s.activeFetches--;
+        }
+      };
+      return new Promise((resolve, reject) => {
+        const abort = () => { finish(); reject(Object.assign(new Error('AbortError'), { name: 'AbortError' })); };
+        opts?.signal?.addEventListener('abort', abort, { once: true });
+        if (opts?.signal?.aborted) { abort(); return; }
+        const lat = profile.httpMs(netRng);
+        const fail = profile.dropHttp(netRng, s.attempts);
+        fetchTimer = clock.setTimeout(() => {
+          if (done) return;
+          finish();
+          if (fail) { reject(new Error('network drop')); return; }
+          const trackUri = phase === 'cold' ? '1111111111111111111111' : '2222222222222222222222';
+          resolve({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(VALID_SAMPLE(trackUri, phase === 'cold' ? 1000 : 5000, clock.now)).buffer });
+        }, lat, 'mock');
+      });
+    },
+  };
+
+  detector = new SpotifyDetector({
+    httpSession: true,
+    sample: sample => {
+      if (phase === 'cold' && !s.coldOk && sample.uri.includes('1111111111111111111111')) {
+        s.coldOk = true;
+        s.coldStartMs = clock.now - startWall;
+      } else if (phase === 'fg' && !s.fgOk && sample.uri.includes('2222222222222222222222')) {
+        s.fgOk = true;
+        s.fgRestoredMs = clock.now - s.fgStartMs;
+      }
+    },
+    status: () => {},
+    authenticated: () => {},
+    sessionNeeded: id => {
+      s.logicalAcquires++;
+      clock.setTimeout(() => {
+        detector.completeHttpSession(id, {
+          token: 'valid-token-xyz', expiresAt: clock.now + 3600_000,
+          spclient: 'https://gew1-spclient.spotify.com', dealer: 'wss://gew1-dealer.g2.spotify.com/',
+        });
+      }, profile.sessionMs(netRng), 'mock');
+    },
+    ready: () => {},
+  }, runtime);
+
+  const startWall = clock.now;
+  detector.setReachability('wifi', 'vpn-1');
+  detector.setEnabled(true);
+  await clock.runUntil(profile.budgetMs, () => s.coldOk);
+
+  detector.setActivity('background');
+  clock.clearOwner('mock');
+  await clock.runUntil(5_000, () => false);
+  phase = 'fg';
+  s.lastAttemptAt = null;
+  s.fgStartMs = clock.now;
+  detector.setActivity('active');
+  detector.setEnabled(true);
+  await clock.runUntil(profile.budgetMs, () => s.fgOk);
+
+  detector.clear();
+  clock.clearOwner('mock');
+  await clock.flushSettled();
+  s.detectorTimersAfterClear = clock.countOwner('detector');
+  s.cancelledCleanly = s.activeSockets === 0 && s.activeFetches === 0 && s.detectorTimersAfterClear === 0;
+  return { ...s, drainViolations: clock.drainViolations };
 }
 
 const SCENARIOS = [
   {
     name: 'vpn-high-latency',
-    description: 'Slow VPN RTT 3.5s-6.5s HTTP PUT, 1.5s-2.5s WS open, 0% packet loss, 45s budget',
+    description: 'Slow VPN RTT: 3.5s-6.5s HTTP PUT delay, 1.5s-2.5s WS open, 0% drop, 45s budget',
     trials: 30,
     budgetMs: 45_000,
     sessionLatencyMs: rng => Math.round(400 + rng() * 600),
@@ -319,7 +539,7 @@ const SCENARIOS = [
   },
   {
     name: 'packet-loss-35pct',
-    description: 'RTT 150ms-400ms, 35% random socket/HTTP drops, 30s budget',
+    description: 'Simulated op-drop loss: 150ms-400ms RTT, 35% WS/HTTP drop, 30s budget',
     trials: 30,
     budgetMs: 30_000,
     sessionLatencyMs: rng => Math.round(100 + rng() * 200),
@@ -350,97 +570,234 @@ const SCENARIOS = [
     dropSocket: () => false,
     dropHttp: () => false,
   },
+  {
+    name: 'cancellation-mid-backoff',
+    description: 'Wait until detector enters retryWait, then clear() and verify 0 leaked sockets/fetches/timers',
+    trials: 30,
+    budgetMs: 10_000,
+    sessionLatencyMs: rng => Math.round(100 + rng() * 100),
+    wsLatencyMs: rng => Math.round(150 + rng() * 150),
+    httpLatencyMs: rng => Math.round(200 + rng() * 200),
+    dropSocket: () => true,
+    dropHttp: () => false,
+    cancelMidBackoff: true,
+  },
 ];
 
-function avg(arr) { return arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100 : null; }
-function pct(arr, p) {
-  if (!arr.length) return null;
-  const s = [...arr].sort((a, b) => a - b);
-  const k = (s.length - 1) * p;
-  const f = Math.floor(k);
-  const c = Math.ceil(k);
-  return Math.round((f === c ? s[k] : s[f] + (s[c] - s[f]) * (k - f)) * 100) / 100;
-}
+const LIFECYCLE_PROFILES = [
+  {
+    name: 'normal',
+    params: 'session 60-120ms, ws 20-60ms, HTTP PUT completion delay 40-100ms, 0% drop',
+    budgetMs: 15_000,
+    sessionMs: r => Math.round(60 + r() * 60),
+    wsMs: r => Math.round(20 + r() * 40),
+    httpMs: r => Math.round(40 + r() * 60),
+    dropWs: () => false, dropHttp: () => false,
+  },
+  {
+    name: 'throttled-3g-latency',
+    params: 'latency-delayed HTTP completion (NOT packet-level bandwidth/throughput shaping): session 400-800ms, ws 250-450ms, HTTP PUT 1200-2400ms, 0% drop',
+    budgetMs: 30_000,
+    sessionMs: r => Math.round(400 + r() * 400),
+    wsMs: r => Math.round(250 + r() * 200),
+    httpMs: r => Math.round(1200 + r() * 1200),
+    dropWs: () => false, dropHttp: () => false,
+  },
+  {
+    name: 'vpn-high-rtt',
+    params: 'session 400-1000ms, ws 1500-2500ms, HTTP PUT completion delay 3500-6500ms, 0% drop',
+    budgetMs: 45_000,
+    sessionMs: r => Math.round(400 + r() * 600),
+    wsMs: r => Math.round(1500 + r() * 1000),
+    httpMs: r => Math.round(3500 + r() * 3000),
+    dropWs: () => false, dropHttp: () => false,
+  },
+  {
+    name: 'throttled-3g-loss-15pct',
+    params: 'latency-delayed HTTP completion (NOT packet-level throughput shaping) + 15% WS/HTTP op drops: session 400-800ms, ws 250-450ms, HTTP PUT 1200-2400ms',
+    budgetMs: 35_000,
+    sessionMs: r => Math.round(400 + r() * 400),
+    wsMs: r => Math.round(250 + r() * 200),
+    httpMs: r => Math.round(1200 + r() * 1200),
+    dropWs: r => r() < 0.15, dropHttp: r => r() < 0.15,
+  },
+  {
+    name: 'mid-handshake-drop',
+    params: 'session 150-300ms, ws 250-500ms, HTTP PUT 300-600ms, PUT drops attempts 1-2',
+    budgetMs: 30_000,
+    sessionMs: r => Math.round(150 + r() * 150),
+    wsMs: r => Math.round(250 + r() * 250),
+    httpMs: r => Math.round(300 + r() * 300),
+    dropWs: () => false, dropHttp: (_r, att) => att <= 2,
+  },
+  {
+    name: 'simultaneous-triggers',
+    params: 'concurrent setActivity(active)+setReachability(wifi,vpn-2)+refresh(true) during handshake',
+    budgetMs: 30_000,
+    sessionMs: r => Math.round(250 + r() * 250),
+    wsMs: r => Math.round(250 + r() * 200),
+    httpMs: r => Math.round(600 + r() * 400),
+    dropWs: () => false, dropHttp: () => false,
+    simultaneous: true,
+  },
+];
 
-const results = [];
+const scenarios = [];
+const lifecycle = [];
 let invariantFailed = false;
+
 try {
-  for (const sc of SCENARIOS) {
-    const rows = [];
-    const perSeed = [];
-    for (let i = 0; i < sc.trials; i++) {
-      const seed = seedBase + i * seedStep + sc.name.length * seedLenMult;
-      const r = await runTrial(sc, seed, 4);
-      rows.push(r);
-      perSeed.push({
-        trial: i,
-        seed,
-        recovered: r.recovered,
-        timedOut: !r.recovered,
-        recoveryMs: r.recoveryMs,
-        censoredRecoveryMs: r.recovered ? r.recoveryMs : sc.budgetMs,
-        attempts: r.attempts,
-        httpPuts: r.httpPuts,
-        logicalAcquires: r.logicalAcquires,
-      });
+  if (mode === 'recovery' || mode === 'all') {
+    for (const sc of SCENARIOS) {
+      const rows = [];
+      const perSeed = [];
+      for (let i = 0; i < sc.trials; i++) {
+        const seed = seedBase + i * seedStep + sc.name.length * seedLenMult;
+        const r = await runRecoveryTrial(sc, seed, 4);
+        rows.push(r);
+        perSeed.push({
+          trial: i,
+          seed,
+          recovered: r.recovered,
+          timedOut: !sc.cancelMidBackoff && !r.recovered,
+          recoveryMs: r.recoveryMs,
+          censoredRecoveryMs: sc.cancelMidBackoff ? null : (r.recovered ? r.recoveryMs : sc.budgetMs),
+          attempts: r.attempts,
+          httpPuts: r.httpPuts,
+          logicalAcquires: r.logicalAcquires,
+          enteredRetryWaitBeforeCancel: r.enteredRetryWaitBeforeCancel,
+          cancelledCleanly: r.cancelledCleanly,
+        });
+      }
+      const recs = rows.filter(r => r.recovered).map(r => r.recoveryMs);
+      const cens = sc.cancelMidBackoff ? [] : rows.map(r => r.recovered ? r.recoveryMs : sc.budgetMs);
+      const entry = {
+        scenario: sc.name,
+        description: sc.description,
+        samples: sc.trials,
+        budgetMs: sc.budgetMs,
+        successCount: recs.length,
+        timeoutCount: sc.cancelMidBackoff ? 0 : sc.trials - recs.length,
+        successRatePct: sc.cancelMidBackoff ? null : Math.round((recs.length / sc.trials) * 1000) / 10,
+        recoveryP50Ms: pct(recs, 0.5),
+        recoveryP95Ms: pct(recs, 0.95),
+        recoveryMaxMs: recs.length ? Math.max(...recs) : null,
+        censoredP50Ms: pct(cens, 0.5),
+        censoredP95Ms: pct(cens, 0.95),
+        censoredMaxMs: cens.length ? Math.max(...cens) : null,
+        attemptsMean: avg(rows.map(r => r.attempts)),
+        httpPutsMean: avg(rows.map(r => r.httpPuts)),
+        logicalAcquiresMean: avg(rows.map(r => r.logicalAcquires)),
+        peakSocketsMax: Math.max(...rows.map(r => r.peakSockets)),
+        peakFetchesMax: Math.max(...rows.map(r => r.peakFetches)),
+        peakCombinedMax: Math.max(...rows.map(r => r.peakCombined)),
+        peakGenerationsMax: Math.max(...rows.map(r => r.peakGenerations)),
+        tightLoopsTotal: rows.reduce((a, r) => a + r.tightLoops, 0),
+        staleEmittedTotal: rows.reduce((a, r) => a + r.staleEmitted, 0),
+        allCancelledCleanly: rows.every(r => r.cancelledCleanly),
+        detectorTimersAfterClearMax: Math.max(...rows.map(r => r.detectorTimersAfterClear)),
+        drainViolationsTotal: rows.reduce((a, r) => a + r.drainViolations, 0),
+        perSeed,
+      };
+      if (
+        !entry.allCancelledCleanly ||
+        entry.peakSocketsMax > 1 ||
+        entry.peakFetchesMax > 1 ||
+        entry.peakGenerationsMax > 1 ||
+        entry.tightLoopsTotal > 0 ||
+        entry.staleEmittedTotal > 0 ||
+        entry.detectorTimersAfterClearMax > 0 ||
+        entry.drainViolationsTotal > 0
+      ) {
+        invariantFailed = true;
+      }
+      scenarios.push(entry);
     }
-    const recs = rows.filter(r => r.recovered).map(r => r.recoveryMs);
-    const cens = rows.map(r => r.recovered ? r.recoveryMs : sc.budgetMs);
-    const entry = {
-      scenario: sc.name,
-      description: sc.description,
-      samples: sc.trials,
-      budgetMs: sc.budgetMs,
-      successCount: recs.length,
-      timeoutCount: sc.trials - recs.length,
-      successRatePct: Math.round((recs.length / sc.trials) * 1000) / 10,
-      recoveryP50Ms: pct(recs, 0.5),
-      recoveryP95Ms: pct(recs, 0.95),
-      recoveryMaxMs: recs.length ? Math.max(...recs) : null,
-      censoredP50Ms: pct(cens, 0.5),
-      censoredP95Ms: pct(cens, 0.95),
-      censoredMaxMs: Math.max(...cens),
-      attemptsMean: avg(rows.map(r => r.attempts)),
-      httpPutsMean: avg(rows.map(r => r.httpPuts)),
-      logicalAcquiresMean: avg(rows.map(r => r.logicalAcquires)),
-      peakSocketsMax: Math.max(...rows.map(r => r.peakSockets)),
-      peakFetchesMax: Math.max(...rows.map(r => r.peakFetches)),
-      peakCombinedMax: Math.max(...rows.map(r => r.peakCombined)),
-      peakGenerationsMax: Math.max(...rows.map(r => r.peakGenerations)),
-      tightLoopsTotal: rows.reduce((a, r) => a + r.tightLoops, 0),
-      staleEmittedTotal: rows.reduce((a, r) => a + r.staleEmitted, 0),
-      allCancelledCleanly: rows.every(r => r.cancelledCleanly),
-      timersAfterClearMax: Math.max(...rows.map(r => r.timersAfterClear)),
-      drainViolationsTotal: rows.reduce((a, r) => a + r.drainViolations, 0),
-      perSeed,
-    };
-    if (
-      !entry.allCancelledCleanly ||
-      entry.peakSocketsMax > 1 ||
-      entry.peakFetchesMax > 1 ||
-      entry.peakGenerationsMax > 1 ||
-      entry.tightLoopsTotal > 0 ||
-      entry.staleEmittedTotal > 0 ||
-      entry.timersAfterClearMax > 0 ||
-      entry.drainViolationsTotal > 0
-    ) {
-      invariantFailed = true;
+  }
+
+  if (mode === 'lifecycle' || mode === 'all') {
+    for (const p of LIFECYCLE_PROFILES) {
+      const rows = [];
+      const perSeed = [];
+      for (let i = 0; i < 30; i++) {
+        const seed = seedBase + i * seedStep + p.name.length * seedLenMult;
+        const r = await runLifecycleTrial(p, seed, 4);
+        rows.push(r);
+        perSeed.push({
+          trial: i,
+          seed,
+          coldOk: r.coldOk,
+          coldStartMs: r.coldStartMs,
+          censoredColdMs: r.coldOk ? r.coldStartMs : p.budgetMs,
+          fgOk: r.fgOk,
+          fgRestoredMs: r.fgRestoredMs,
+          censoredFgMs: r.fgOk ? r.fgRestoredMs : p.budgetMs,
+          attempts: r.attempts,
+          httpPuts: r.httpPuts,
+          logicalAcquires: r.logicalAcquires,
+        });
+      }
+      const stat = (okKey, msKey) => {
+        const ok = rows.filter(r => r[okKey]).map(r => r[msKey]);
+        const cens = rows.map(r => r[okKey] ? r[msKey] : p.budgetMs);
+        return {
+          okCount: ok.length,
+          timeoutCount: rows.length - ok.length,
+          p50Ms: pct(ok, 0.5),
+          p95Ms: pct(ok, 0.95),
+          maxMs: ok.length ? Math.max(...ok) : null,
+          censoredP95Ms: pct(cens, 0.95),
+        };
+      };
+      const entry = {
+        profile: p.name,
+        params: p.params,
+        budgetMs: p.budgetMs,
+        cold: stat('coldOk', 'coldStartMs'),
+        fg: stat('fgOk', 'fgRestoredMs'),
+        attemptsMean: avg(rows.map(r => r.attempts)),
+        httpPutsMean: avg(rows.map(r => r.httpPuts)),
+        logicalAcquiresMean: avg(rows.map(r => r.logicalAcquires)),
+        peakSocketsMax: Math.max(...rows.map(r => r.peakSockets)),
+        peakFetchesMax: Math.max(...rows.map(r => r.peakFetches)),
+        peakCombinedMax: Math.max(...rows.map(r => r.peakCombined)),
+        peakGenerationsMax: Math.max(...rows.map(r => r.peakGenerations)),
+        tightLoopsTotal: rows.reduce((a, r) => a + r.tightLoops, 0),
+        allCancelledCleanly: rows.every(r => r.cancelledCleanly),
+        detectorTimersAfterClearMax: Math.max(...rows.map(r => r.detectorTimersAfterClear)),
+        drainViolationsTotal: rows.reduce((a, r) => a + r.drainViolations, 0),
+        perSeed,
+      };
+      if (
+        !entry.allCancelledCleanly ||
+        entry.peakSocketsMax > 1 ||
+        entry.peakFetchesMax > 1 ||
+        entry.peakGenerationsMax > 1 ||
+        entry.tightLoopsTotal > 0 ||
+        entry.detectorTimersAfterClearMax > 0 ||
+        entry.drainViolationsTotal > 0
+      ) {
+        invariantFailed = true;
+      }
+      lifecycle.push(entry);
     }
-    results.push(entry);
   }
 
   const label = positional[0] || argVal('--label', 'run');
   const outFile = positional[1] || argVal('--out');
   const payload = {
     label,
+    gitRevision,
     seedSet: seedSetName,
     clientEntry: targetClientPath,
+    measurementScope: 'SIMULATED production SpotifyDetector lifecycle (latency-delayed HTTP completion, NOT packet-level bandwidth/throughput shaping, NOT physical/emulator app launch)',
     generatedAt: new Date().toISOString(),
     drainTurns: 4,
-    scenarios: results,
+    scenarios,
+    lifecycle,
   };
   if (outFile) fs.writeFileSync(outFile, JSON.stringify(payload, null, 2) + '\n');
-  console.log(JSON.stringify(payload, null, 2));
+  console.log(JSON.stringify({ label, gitRevision, seedSet: seedSetName, scenariosCount: scenarios.length, lifecycleCount: lifecycle.length, invariantFailed }));
   if (invariantFailed) {
     console.error('Spotify reconnect benchmark invariant check failed.');
     process.exitCode = 1;
