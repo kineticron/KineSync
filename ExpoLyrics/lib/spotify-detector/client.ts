@@ -9,6 +9,12 @@ import { logDevelopmentTiming } from './development-timing-log';
 import { DealerDeliveryBaseline, type DeliveryIdentity } from './dealer-delivery-baseline';
 import { logDealerDeliveryDecision } from './dealer-delivery-experiment-log';
 import { emitNativeClockDiagnostic, getNativeClockCapture, nativeClockCaptureActive } from '../native-clock-diagnostics';
+import {
+  reconnectBackoffMs,
+  reconnectTimeoutMs,
+  VPN_SESSION_DEADLINE_MS,
+  VPN_TRANSPORT_DEADLINE_MS,
+} from './reconnect';
 const nativeDiagnosticsEnabled = typeof __DEV__ !== 'undefined' && __DEV__;
 let nextSourceClockScope = 0;
 const CACHED_CONNECT_DEADLINE_MS = 1500;
@@ -155,7 +161,10 @@ export class SpotifyDetector {
   private generation = 0;
   private reconnects = 0;
   private deadline(base: number) {
-    return this.callbacks.httpSession ? base * 2 ** Math.min(this.reconnects, 3) : base;
+    if (!this.callbacks.httpSession) return base;
+    const vpnBase = base === TRANSPORT_DEADLINE_MS ? VPN_TRANSPORT_DEADLINE_MS
+      : base === SESSION_DEADLINE_MS ? VPN_SESSION_DEADLINE_MS : base;
+    return reconnectTimeoutMs(vpnBase, this.reconnects);
   }
   private controller: AbortController | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -1200,8 +1209,10 @@ export class SpotifyDetector {
     if (this.enabled && !this.blocked && !this.signInReason && this.reachability !== 'offline') {
       // Reserve backoff before sessionFinished can request another connection.
       const attempt = this.reconnects++;
-      const delay = attempt === 0 ? 0 : attempt <= 5
-        ? Math.min(30000, 2000 * 2 ** (attempt - 1) * (0.8 + this.runtime.random() * 0.4)) : 60000;
+      const delay = this.callbacks.httpSession
+        ? reconnectBackoffMs(attempt, this.runtime.random)
+        : attempt === 0 ? 0 : attempt <= 5
+          ? Math.min(30000, 2000 * 2 ** (attempt - 1) * (0.8 + this.runtime.random() * 0.4)) : 60000;
       this.observationRetryAt = this.runtime.mono() + delay;
     }
     const run = this.generation + 1;
