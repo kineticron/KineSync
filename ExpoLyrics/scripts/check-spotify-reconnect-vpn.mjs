@@ -8,6 +8,7 @@ const outDir = path.join(root, '.tmp-spotify-reconnect-test');
 fs.mkdirSync(outDir, { recursive: true });
 const policyOut = path.join(outDir, 'reconnect.cjs');
 const clientOut = path.join(outDir, 'client.cjs');
+const sessionOut = path.join(outDir, 'session.cjs');
 
 try {
   esbuild.buildSync({
@@ -26,6 +27,28 @@ try {
     outfile: clientOut,
     logLevel: 'silent',
   });
+  esbuild.buildSync({
+    entryPoints: [path.join(root, 'lib/spotify-detector/session.ts')],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: sessionOut,
+    logLevel: 'silent',
+    external: ['react-native', 'expo/fetch', 'expo-secure-store', 'expo-modules-core'],
+    banner: {
+      js: `
+        const Module = require('node:module');
+        const origLoad = Module._load;
+        Module._load = function(request, parent, isMain) {
+          if (request === 'react-native') return { Platform: { OS: 'ios' } };
+          if (request === 'expo/fetch') return { fetch: (...a) => globalThis.fetch(...a) };
+          if (request === 'expo-secure-store') return { getItemAsync: async () => null, setItemAsync: async () => {}, deleteItemAsync: async () => {} };
+          if (request === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+          return origLoad.apply(this, arguments);
+        };
+      `,
+    },
+  });
 
   const {
     RECONNECT_CAP_MS,
@@ -36,6 +59,7 @@ try {
     reconnectTimeoutMs,
   } = await import(`file://${policyOut.replace(/\\/g, '/')}`);
   const { SpotifyDetector } = await import(`file://${clientOut.replace(/\\/g, '/')}`);
+  const { resolveSpotifyRoutes, SpotifyRouteTransportError } = await import(`file://${sessionOut.replace(/\\/g, '/')}`);
 
   // 1. Backoff policy: single immediate recovery, then jittered exponential with bounded cap
   assert.equal(reconnectBackoffMs(0, () => 0.5), 0);
@@ -48,7 +72,6 @@ try {
   assert.equal(reconnectBackoffMs(10, () => 1), RECONNECT_CAP_MS);
   assert.equal(reconnectBackoffMs(1, () => Number.NaN), 1000);
 
-  // Repeated failures must never collapse into a tight loop
   for (let a = 1; a <= 12; a++) {
     const low = reconnectBackoffMs(a, () => 0);
     const high = reconnectBackoffMs(a, () => 1);
@@ -66,18 +89,65 @@ try {
   assert.equal(reconnectTimeoutMs(VPN_TRANSPORT_DEADLINE_MS, 2), 32000);
   assert.equal(reconnectTimeoutMs(VPN_TRANSPORT_DEADLINE_MS, 5), 32000);
 
-  // 3. Deterministic virtual-clock tests
+  // 2b. Verify actual production resolveSpotifyRoutes timeout matches VPN_ROUTE_DEADLINE_MS
+  {
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const realFetch = globalThis.fetch;
+    const scheduledDelays = [];
+    let aborted = false;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      scheduledDelays.push(ms);
+      return realSetTimeout(fn, 10, ...args);
+    };
+    globalThis.clearTimeout = id => realClearTimeout(id);
+    globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+      opts?.signal?.addEventListener('abort', () => {
+        aborted = true;
+        rej(Object.assign(new Error('AbortError'), { name: 'AbortError' }));
+      }, { once: true });
+    });
+    try {
+      const ac = new AbortController();
+      await assert.rejects(
+        () => resolveSpotifyRoutes(ac.signal),
+        err => err instanceof SpotifyRouteTransportError && err.reason === 'timeout' && err.stage === 'headers',
+      );
+      assert.deepEqual(scheduledDelays, [VPN_ROUTE_DEADLINE_MS], 'resolveSpotifyRoutes must arm VPN_ROUTE_DEADLINE_MS');
+      assert.equal(aborted, true, 'resolveSpotifyRoutes timeout must abort underlying fetch');
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      globalThis.fetch = realFetch;
+    }
+  }
+
+  // 3. Deterministic virtual-clock tests with macro/microtask settling
   class Clock {
-    constructor() { this.now = 1_000_000; this.nextId = 1; this.timers = new Map(); }
+    constructor(drainTurns = 4) {
+      this.now = 1_000_000;
+      this.nextId = 1;
+      this.timers = new Map();
+      this.drainTurns = drainTurns;
+      this.drainViolations = 0;
+    }
     setTimeout(fn, ms = 0) { const id = this.nextId++; this.timers.set(id, { at: this.now + Math.max(0, ms), fn, interval: null }); return id; }
     clearTimeout(id) { this.timers.delete(id); }
     setInterval(fn, ms) { const id = this.nextId++; this.timers.set(id, { at: this.now + Math.max(1, ms), fn, interval: Math.max(1, ms) }); return id; }
     clearInterval(id) { this.timers.delete(id); }
-    async flush() { for (let i = 0; i < 6; i++) await Promise.resolve(); }
+    async flush() {
+      for (let i = 0; i < this.drainTurns; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
     async advance(ms) {
       const target = this.now + ms;
       while (true) {
+        const beforeNow = this.now;
         await this.flush();
+        const beforeTimers = this.timers.size;
+        await new Promise(resolve => setImmediate(resolve));
+        if (this.now !== beforeNow || this.timers.size !== beforeTimers) this.drainViolations++;
         let bestId = null; let bestAt = Infinity;
         for (const [id, t] of this.timers) if (t.at < bestAt) { bestAt = t.at; bestId = id; }
         if (bestId === null || bestAt > target) { this.now = target; await this.flush(); return; }
@@ -103,9 +173,9 @@ try {
     active_device_id: 'dev1',
   });
 
-  // 3a. Slow VPN 6.2s PUT succeeds on attempt 1 (no premature 5s abort)
-  {
-    const clock = new Clock();
+  // 3a. Slow VPN 6.2s PUT succeeds on attempt 1 (no premature 5s abort) across 1, 4, 12 drain turns
+  for (const turns of [1, 4, 12]) {
+    const clock = new Clock(turns);
     let sockets = 0;
     let readyCount = 0;
     const d = new SpotifyDetector({
@@ -138,14 +208,17 @@ try {
     });
     d.setEnabled(true);
     await clock.advance(7000);
-    assert.equal(readyCount, 1, 'slow 6.2s VPN PUT must succeed on attempt 1');
-    assert.equal(sockets, 1, 'no spurious reconnect on 6.2s VPN PUT');
+    assert.equal(readyCount, 1, `slow 6.2s VPN PUT must succeed on attempt 1 (turns=${turns})`);
+    assert.equal(sockets, 1, `no spurious reconnect on 6.2s VPN PUT (turns=${turns})`);
+    assert.equal(clock.drainViolations, 0, `no late microtask settling violations (turns=${turns})`);
     d.clear();
+    await clock.flush();
+    assert.equal(clock.timers.size, 0, `no leaked timers after clear (turns=${turns})`);
   }
 
   // 3b. Drop mid-handshake + stale completion + cancellation leaves 0 active sockets & ignores stale track
   {
-    const clock = new Clock();
+    const clock = new Clock(4);
     let activeSockets = 0;
     let peakSockets = 0;
     let attempt = 0;
@@ -197,21 +270,20 @@ try {
     d.setEnabled(true);
     await clock.advance(250);
     assert.ok(staleResolve, 'attempt 1 PUT should be in flight');
-    // Drop mid-handshake via VPN path flap
     d.setReachability('wifi', 'vpn-2');
     await clock.advance(400);
-    // Late stale completion from attempt 1 must be completely ignored
     staleResolve();
     await clock.flush();
     assert.equal(peakSockets, 1, 'never open overlapping reconnect sockets');
     assert.deepEqual(seenTracks, ['spotify:track:bbbbbbbbbbbbbbbbbbbbbb'], 'stale response must never emit');
-    // Cancel cleans up everything
+    assert.equal(clock.drainViolations, 0, 'no late microtask settling violations');
     d.clear();
     await clock.flush();
     assert.equal(activeSockets, 0, 'cancellation closes active socket');
+    assert.equal(clock.timers.size, 0, 'cancellation clears all timers');
   }
 
-  console.log('Spotify VPN reconnect checks passed: single jittered backoff, bounded latency-aware timeouts, slow VPN attempt-1 success, stale rejection, peak concurrency 1, clean cancel.');
+  console.log('Spotify VPN reconnect checks passed: single jittered backoff, production route timeout (8000ms), macrotask settling (1/4/12 turns), slow VPN attempt-1 success, stale rejection, peak concurrency 1, clean cancel.');
 } finally {
   fs.rmSync(outDir, { recursive: true, force: true });
 }

@@ -7,12 +7,13 @@ import {
   readSpotifyCredentialBarrier, saveMobileLyricsSettings,
   SPOTIFY_LOGOUT_TOMBSTONE, SPOTIFY_VERIFIED_BEARER_KEY,
 } from '../mobile-lyrics-settings';
+import { VPN_ROUTE_DEADLINE_MS } from './reconnect';
 
 const TOKEN_URL = 'https://open.spotify.com/api/token';
 export const SPOTIFY_COOKIE_CHECK_URL = 'https://open.spotify.com/api/server-time';
 const RENEWAL_MARGIN_MS = 60_000;
 const COOKIE_DEADLINE_MS = 5_000;
-const ROUTE_DEADLINE_MS = 8_000;
+const ROUTE_DEADLINE_MS = VPN_ROUTE_DEADLINE_MS;
 
 // Versioned material from Spotify's mobile web-player bundle. A rejected version
 // is a protocol failure and must not be reported as an expired user login.

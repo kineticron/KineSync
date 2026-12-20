@@ -29,12 +29,14 @@ function makeRng(seed) {
   };
 }
 
-// Virtual monotonic clock with deterministic timer queue
+// Virtual monotonic clock with macro/microtask settling before timer advance
 class VirtualClock {
-  constructor() {
+  constructor(drainTurns = 4) {
     this.now = 1_000_000;
     this.nextId = 1;
     this.timers = new Map();
+    this.drainTurns = drainTurns;
+    this.drainViolations = 0;
   }
   setTimeout(fn, ms = 0) {
     const id = this.nextId++;
@@ -48,14 +50,20 @@ class VirtualClock {
     return id;
   }
   clearInterval(id) { this.timers.delete(id); }
-  async flushMicrotasks() {
-    for (let i = 0; i < 6; i++) await Promise.resolve();
+  async flushSettled() {
+    for (let i = 0; i < this.drainTurns; i++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
   }
   async runUntil(limitMs, stopWhen) {
     const end = this.now + limitMs;
     let steps = 0;
-    while (steps++ < 20000) {
-      await this.flushMicrotasks();
+    while (steps++ < 30000) {
+      const beforeNow = this.now;
+      await this.flushSettled();
+      if (stopWhen()) return true;
+      await new Promise(resolve => setImmediate(resolve));
+      if (stopWhen() || this.now !== beforeNow) this.drainViolations++;
       if (stopWhen()) return true;
       let nextId = null;
       let nextAt = Infinity;
@@ -64,6 +72,7 @@ class VirtualClock {
       }
       if (nextId === null || nextAt > end) {
         this.now = end;
+        await this.flushSettled();
         return stopWhen();
       }
       this.now = nextAt;
@@ -73,15 +82,16 @@ class VirtualClock {
       else this.timers.delete(nextId);
       t.fn();
     }
+    await this.flushSettled();
     return stopWhen();
   }
 }
 
-const VALID_SAMPLE = JSON.stringify({
+const VALID_SAMPLE = (id = '1111111111111111111111', pos = 1000, ts = 1_000_000) => JSON.stringify({
   player_state: {
-    track: { uri: 'spotify:track:1111111111111111111111', metadata: { title: 'Test', artist_name: 'Artist' } },
-    position_as_of_timestamp: 1000,
-    timestamp: 1_000_000,
+    track: { uri: `spotify:track:${id}`, metadata: { title: 'Test', artist_name: 'Artist' } },
+    position_as_of_timestamp: pos,
+    timestamp: ts,
     is_paused: false,
     is_playing: true,
     duration: 180000,
@@ -89,36 +99,52 @@ const VALID_SAMPLE = JSON.stringify({
   active_device_id: 'dev1',
 });
 
-function runTrial(scenario, seed) {
-  const rng = makeRng(seed);
-  const clock = new VirtualClock();
+async function runTrial(scenario, seed, drainTurns = 4) {
+  // Separate policy jitter RNG from network latency/drop RNG so policy changes never shift network draws
+  const networkRng = makeRng(seed);
+  const policyRng = makeRng(seed ^ 0x517cc1b7);
+  const clock = new VirtualClock(drainTurns);
   const stats = {
     recovered: false,
     recoveryMs: null,
     attempts: 0,
     socketAttempts: 0,
+    httpPuts: 0,
+    logicalAcquires: 0,
     activeSockets: 0,
     peakSockets: 0,
     activeFetches: 0,
     peakFetches: 0,
+    peakCombined: 0,
+    activeGenerations: new Set(),
+    peakGenerations: 0,
     minRetryGapMs: Infinity,
     tightLoops: 0,
     lastAttemptAt: null,
-    staleApplied: 0,
+    staleEmitted: 0,
     cancelledCleanly: true,
+    timersAfterClear: 0,
   };
   let dropCount = 0;
   let staleInjected = false;
+  let detector;
+
+  const track = () => {
+    const combined = stats.activeSockets + stats.activeFetches;
+    if (combined > stats.peakCombined) stats.peakCombined = combined;
+    if (stats.activeGenerations.size > stats.peakGenerations) stats.peakGenerations = stats.activeGenerations.size;
+  };
 
   const runtime = {
     wall: () => clock.now,
     mono: () => clock.now,
-    random: rng,
+    random: policyRng,
     setTimeout: (fn, ms) => clock.setTimeout(fn, ms),
     clearTimeout: id => clock.clearTimeout(id),
     setInterval: (fn, ms) => clock.setInterval(fn, ms),
     clearInterval: id => clock.clearInterval(id),
     socket: () => {
+      const gen = detector.health.generation;
       stats.attempts++;
       stats.socketAttempts++;
       if (stats.lastAttemptAt !== null) {
@@ -129,6 +155,8 @@ function runTrial(scenario, seed) {
       stats.lastAttemptAt = clock.now;
       stats.activeSockets++;
       if (stats.activeSockets > stats.peakSockets) stats.peakSockets = stats.activeSockets;
+      stats.activeGenerations.add(gen);
+      track();
 
       let closed = false;
       const ws = {
@@ -138,7 +166,7 @@ function runTrial(scenario, seed) {
           try {
             const msg = JSON.parse(String(raw));
             if (msg.type === 'ping') {
-              const rtt = Math.max(50, Math.round(scenario.wsLatencyMs(rng) * 0.5));
+              const rtt = Math.max(50, Math.round(scenario.wsLatencyMs(networkRng) * 0.5));
               clock.setTimeout(() => {
                 if (!closed) ws.onmessage?.({ data: JSON.stringify({ type: 'pong' }) });
               }, rtt);
@@ -150,11 +178,12 @@ function runTrial(scenario, seed) {
           closed = true;
           ws.readyState = 3;
           stats.activeSockets--;
+          stats.activeGenerations.delete(gen);
         },
       };
 
-      const latency = scenario.wsLatencyMs(rng);
-      const dropSocket = scenario.dropSocket(rng, ++dropCount);
+      const latency = scenario.wsLatencyMs(networkRng);
+      const dropSocket = scenario.dropSocket(networkRng, ++dropCount);
       clock.setTimeout(() => {
         if (closed) return;
         if (dropSocket) {
@@ -172,8 +201,10 @@ function runTrial(scenario, seed) {
       return ws;
     },
     fetch: (_url, opts) => {
+      if (opts?.method === 'PUT') stats.httpPuts++;
       stats.activeFetches++;
       if (stats.activeFetches > stats.peakFetches) stats.peakFetches = stats.activeFetches;
+      track();
       let done = false;
       const finish = () => { if (!done) { done = true; stats.activeFetches--; } };
       return new Promise((resolve, reject) => {
@@ -181,18 +212,16 @@ function runTrial(scenario, seed) {
         opts?.signal?.addEventListener('abort', abort, { once: true });
         if (opts?.signal?.aborted) { abort(); return; }
 
-        const lat = scenario.httpLatencyMs(rng);
-        const fail = scenario.dropHttp(rng, stats.socketAttempts);
+        const lat = scenario.httpLatencyMs(networkRng);
+        const fail = scenario.dropHttp(networkRng, stats.socketAttempts);
         clock.setTimeout(() => {
           if (done) return;
           if (scenario.name === 'flapping-vpn-stale-completion' && !staleInjected && stats.socketAttempts === 1) {
             staleInjected = true;
-            // Force a path flap while the first registration PUT is in flight
             detector.setReachability('wifi', 'vpn-2');
-            // Complete the stale response slightly later; detector must ignore it
             clock.setTimeout(() => {
               finish();
-              resolve({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(VALID_SAMPLE).buffer });
+              resolve({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(VALID_SAMPLE('aaaaaaaaaaaaaaaaaaaaaa', 500, clock.now)).buffer });
             }, 300);
             return;
           }
@@ -201,22 +230,26 @@ function runTrial(scenario, seed) {
           resolve({
             ok: true,
             status: 200,
-            arrayBuffer: async () => new TextEncoder().encode(VALID_SAMPLE).buffer,
+            arrayBuffer: async () => new TextEncoder().encode(VALID_SAMPLE('1111111111111111111111', 1000, clock.now)).buffer,
           });
         }, lat);
       });
     },
   };
 
-  let detector;
   const startWall = clock.now;
   detector = new SpotifyDetector({
     httpSession: true,
-    sample: () => {},
+    sample: sample => {
+      if (scenario.name === 'flapping-vpn-stale-completion' && sample.uri.includes('aaaaaaaaaaaaaaaaaaaaaa')) {
+        stats.staleEmitted++;
+      }
+    },
     status: () => {},
     authenticated: () => {},
     sessionNeeded: id => {
-      const capDelay = scenario.sessionLatencyMs(rng);
+      stats.logicalAcquires++;
+      const capDelay = scenario.sessionLatencyMs(networkRng);
       clock.setTimeout(() => {
         detector.completeHttpSession(id, {
           token: 'valid-token-abc',
@@ -234,36 +267,36 @@ function runTrial(scenario, seed) {
     },
   }, runtime);
 
-  return (async () => {
-    detector.setReachability('wifi', 'vpn-1');
-    detector.setEnabled(true);
-    const ok = await clock.runUntil(scenario.budgetMs, () => stats.recovered);
-    if (scenario.name === 'flapping-vpn-stale-completion') {
-      detector.clear();
-      await clock.flushMicrotasks();
-      stats.cancelledCleanly = stats.activeSockets === 0 && clock.timers.size === 0;
-    } else {
-      detector.clear();
-    }
-    return {
-      recovered: ok,
-      recoveryMs: stats.recoveryMs,
-      attempts: stats.attempts,
-      peakConcurrency: Math.max(stats.peakSockets, stats.peakFetches),
-      peakSockets: stats.peakSockets,
-      peakFetches: stats.peakFetches,
-      tightLoops: stats.tightLoops,
-      minRetryGapMs: Number.isFinite(stats.minRetryGapMs) ? stats.minRetryGapMs : null,
-      cancelledCleanly: stats.cancelledCleanly,
-    };
-  })();
+  detector.setReachability('wifi', 'vpn-1');
+  detector.setEnabled(true);
+  const ok = await clock.runUntil(scenario.budgetMs, () => stats.recovered);
+  detector.clear();
+  await clock.flushSettled();
+  stats.timersAfterClear = clock.timers.size;
+  stats.cancelledCleanly = stats.activeSockets === 0 && stats.activeFetches === 0 && stats.timersAfterClear === 0;
+  return {
+    recovered: ok,
+    recoveryMs: stats.recoveryMs,
+    attempts: stats.attempts,
+    httpPuts: stats.httpPuts,
+    logicalAcquires: stats.logicalAcquires,
+    peakCombined: stats.peakCombined,
+    peakSockets: stats.peakSockets,
+    peakFetches: stats.peakFetches,
+    peakGenerations: stats.peakGenerations,
+    tightLoops: stats.tightLoops,
+    staleEmitted: stats.staleEmitted,
+    cancelledCleanly: stats.cancelledCleanly,
+    timersAfterClear: stats.timersAfterClear,
+    drainViolations: clock.drainViolations,
+  };
 }
 
 const SCENARIOS = [
   {
     name: 'vpn-high-latency',
     description: 'Slow VPN RTT 3.5s-6.5s HTTP PUT, 1.5s-2.5s WS open, 0% packet loss, 45s budget',
-    trials: 20,
+    trials: 30,
     budgetMs: 45_000,
     sessionLatencyMs: rng => Math.round(400 + rng() * 600),
     wsLatencyMs: rng => Math.round(1500 + rng() * 1000),
@@ -274,7 +307,7 @@ const SCENARIOS = [
   {
     name: 'packet-loss-35pct',
     description: 'RTT 150ms-400ms, 35% random socket/HTTP drops, 30s budget',
-    trials: 20,
+    trials: 30,
     budgetMs: 30_000,
     sessionLatencyMs: rng => Math.round(100 + rng() * 200),
     wsLatencyMs: rng => Math.round(150 + rng() * 250),
@@ -285,7 +318,7 @@ const SCENARIOS = [
   {
     name: 'drop-mid-handshake',
     description: 'WS opens & identifies, registration PUT drops on attempts 1-2, succeeds on 3, 30s budget',
-    trials: 20,
+    trials: 30,
     budgetMs: 30_000,
     sessionLatencyMs: rng => Math.round(150 + rng() * 150),
     wsLatencyMs: rng => Math.round(250 + rng() * 250),
@@ -296,7 +329,7 @@ const SCENARIOS = [
   {
     name: 'flapping-vpn-stale-completion',
     description: 'Path flap during attempt-1 PUT + stale late response + cancel/clear verification, 30s budget',
-    trials: 20,
+    trials: 30,
     budgetMs: 30_000,
     sessionLatencyMs: rng => Math.round(150 + rng() * 150),
     wsLatencyMs: rng => Math.round(200 + rng() * 200),
@@ -307,41 +340,76 @@ const SCENARIOS = [
 ];
 
 function avg(arr) { return arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100 : null; }
-function med(arr) {
+function pct(arr, p) {
   if (!arr.length) return null;
   const s = [...arr].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : Math.round(((s[m - 1] + s[m]) / 2) * 100) / 100;
+  const k = (s.length - 1) * p;
+  const f = Math.floor(k);
+  const c = Math.ceil(k);
+  return Math.round((f === c ? s[k] : s[f] + (s[c] - s[f]) * (k - f)) * 100) / 100;
 }
 
 const results = [];
-for (const sc of SCENARIOS) {
-  const rows = [];
-  for (let i = 0; i < sc.trials; i++) {
-    rows.push(await runTrial(sc, 20261220 + i * 97 + sc.name.length * 13));
+let invariantFailed = false;
+try {
+  for (const sc of SCENARIOS) {
+    const rows = [];
+    for (let i = 0; i < sc.trials; i++) {
+      rows.push(await runTrial(sc, 20261220 + i * 131 + sc.name.length * 17, 4));
+    }
+    const recs = rows.filter(r => r.recovered).map(r => r.recoveryMs);
+    const cens = rows.map(r => r.recovered ? r.recoveryMs : sc.budgetMs);
+    const entry = {
+      scenario: sc.name,
+      description: sc.description,
+      samples: sc.trials,
+      budgetMs: sc.budgetMs,
+      successCount: recs.length,
+      timeoutCount: sc.trials - recs.length,
+      successRatePct: Math.round((recs.length / sc.trials) * 1000) / 10,
+      recoveryP50Ms: pct(recs, 0.5),
+      recoveryP95Ms: pct(recs, 0.95),
+      recoveryMaxMs: recs.length ? Math.max(...recs) : null,
+      censoredP50Ms: pct(cens, 0.5),
+      censoredP95Ms: pct(cens, 0.95),
+      censoredMaxMs: Math.max(...cens),
+      attemptsMean: avg(rows.map(r => r.attempts)),
+      httpPutsMean: avg(rows.map(r => r.httpPuts)),
+      logicalAcquiresMean: avg(rows.map(r => r.logicalAcquires)),
+      peakSocketsMax: Math.max(...rows.map(r => r.peakSockets)),
+      peakFetchesMax: Math.max(...rows.map(r => r.peakFetches)),
+      peakCombinedMax: Math.max(...rows.map(r => r.peakCombined)),
+      peakGenerationsMax: Math.max(...rows.map(r => r.peakGenerations)),
+      tightLoopsTotal: rows.reduce((a, r) => a + r.tightLoops, 0),
+      staleEmittedTotal: rows.reduce((a, r) => a + r.staleEmitted, 0),
+      allCancelledCleanly: rows.every(r => r.cancelledCleanly),
+      timersAfterClearMax: Math.max(...rows.map(r => r.timersAfterClear)),
+      drainViolationsTotal: rows.reduce((a, r) => a + r.drainViolations, 0),
+    };
+    if (
+      !entry.allCancelledCleanly ||
+      entry.peakSocketsMax > 1 ||
+      entry.peakFetchesMax > 1 ||
+      entry.peakGenerationsMax > 1 ||
+      entry.tightLoopsTotal > 0 ||
+      entry.staleEmittedTotal > 0 ||
+      entry.timersAfterClearMax > 0 ||
+      entry.drainViolationsTotal > 0
+    ) {
+      invariantFailed = true;
+    }
+    results.push(entry);
   }
-  const recs = rows.filter(r => r.recovered).map(r => r.recoveryMs);
-  results.push({
-    scenario: sc.name,
-    description: sc.description,
-    samples: sc.trials,
-    successCount: recs.length,
-    successRatePct: Math.round((recs.length / sc.trials) * 1000) / 10,
-    recoveryMedianMs: med(recs),
-    recoveryMeanMs: avg(recs),
-    attemptsMean: avg(rows.map(r => r.attempts)),
-    attemptsMax: Math.max(...rows.map(r => r.attempts)),
-    peakConcurrencyMax: Math.max(...rows.map(r => r.peakConcurrency)),
-    peakSocketsMax: Math.max(...rows.map(r => r.peakSockets)),
-    peakFetchesMax: Math.max(...rows.map(r => r.peakFetches)),
-    tightLoopsTotal: rows.reduce((a, r) => a + r.tightLoops, 0),
-    allCancelledCleanly: rows.every(r => r.cancelledCleanly),
-  });
-}
 
-const label = process.argv[2] || 'run';
-const outFile = process.argv[3];
-const payload = { label, generatedAt: new Date().toISOString(), scenarios: results };
-if (outFile) fs.writeFileSync(outFile, JSON.stringify(payload, null, 2) + '\n');
-console.log(JSON.stringify(payload, null, 2));
-fs.rmSync(outDir, { recursive: true, force: true });
+  const label = process.argv[2] || 'run';
+  const outFile = process.argv[3];
+  const payload = { label, generatedAt: new Date().toISOString(), drainTurns: 4, scenarios: results };
+  if (outFile) fs.writeFileSync(outFile, JSON.stringify(payload, null, 2) + '\n');
+  console.log(JSON.stringify(payload, null, 2));
+  if (invariantFailed) {
+    console.error('Spotify reconnect benchmark invariant check failed.');
+    process.exitCode = 1;
+  }
+} finally {
+  fs.rmSync(outDir, { recursive: true, force: true });
+}
