@@ -8,6 +8,7 @@ const compile = file => ts.transpileModule(fs.readFileSync(path.join(__dirname, 
   compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true },
 }).outputText;
 const sessionScript = compile('lib/spotify-detector/session.ts');
+const reconnectScript = compile('lib/spotify-detector/reconnect.ts');
 const storeScript = compile('store/spotify-session-store.ts');
 const settingsScript = compile('lib/mobile-lyrics-settings.ts');
 const lyricsScript = compile('lib/mobile-lyrics-client.ts');
@@ -112,6 +113,9 @@ function harness({
   const settings = {};
   vm.runInNewContext(settingsScript, { ...context, exports: settings });
   h.settings = modules['../mobile-lyrics-settings'] = modules['@/lib/mobile-lyrics-settings'] = settings;
+  const reconnect = {};
+  vm.runInNewContext(reconnectScript, { ...context, exports: reconnect });
+  modules['./reconnect'] = reconnect;
   vm.runInNewContext(sessionScript, context);
   h.api = modules['@/lib/spotify-detector/session'] = context.exports;
   h.loadStore = () => {
