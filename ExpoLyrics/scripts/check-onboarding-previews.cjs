@@ -67,7 +67,7 @@ function load(available, live) {
   const module = { exports: {} };
   vm.runInNewContext(code, {
     module, exports: module.exports, require: name => mocks[name] ?? require(name),
-    __DEV__: false, performance: { now: () => 3000 }, Intl, setTimeout, clearTimeout,
+    process: { env: {} }, __DEV__: false, performance: { now: () => 3000 }, Intl, setTimeout, clearTimeout,
   });
   return {
     ...module.exports,

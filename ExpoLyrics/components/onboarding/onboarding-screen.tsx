@@ -13,13 +13,15 @@ import {
   Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
+  // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- Loom needs the native pager and nested page responders directly for scrollTo and animated scroll events.
+  ScrollView,
   Platform,
   StyleSheet,
   Text,
   View,
   useWindowDimensions,
 } from "react-native";
-import { GestureHandlerRootView, ScrollView as GestureScrollView } from "react-native-gesture-handler";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Reanimated, {
   Extrapolation,
   interpolate,
@@ -55,7 +57,7 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { MotionPressable as Pressable } from "@/components/ui/motion-pressable";
 import { Design } from "@/constants/design";
 
-const AnimatedGestureScrollView = Reanimated.createAnimatedComponent(GestureScrollView);
+const AnimatedScrollView = Reanimated.createAnimatedComponent(ScrollView);
 
 function inferDefaultBridgeUrl() {
   const configuredBridgeUrl =
@@ -191,7 +193,7 @@ function StepPage({
   }, [index, itemWidth]);
 
   return (
-    <GestureScrollView
+    <ScrollView
       style={{ width: itemWidth }}
       aria-hidden={!active}
       accessibilityElementsHidden={!active}
@@ -211,7 +213,7 @@ function StepPage({
       <Reanimated.View style={[styles.pageInner, landscape && styles.pageInnerLandscape, animatedStyle]}>
         {children}
       </Reanimated.View>
-    </GestureScrollView>
+    </ScrollView>
   );
 }
 
@@ -487,7 +489,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
       <View style={styles.container}>
         <SetupBackground />
 
-        <AnimatedGestureScrollView
+        <AnimatedScrollView
           ref={scrollRef}
           horizontal
           pagingEnabled
@@ -696,7 +698,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
               </View>
             </StepPage>
           ))}
-        </AnimatedGestureScrollView>
+        </AnimatedScrollView>
 
         <View style={[styles.footer, { paddingBottom: insets.bottom + (landscape ? 10 : 16), paddingLeft: insets.left + 22, paddingRight: insets.right + 22 }]}>
           <LinearGradient

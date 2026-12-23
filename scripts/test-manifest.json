@@ -1,5 +1,6 @@
 {
   "ExpoLyrics": [
+    {"args":["scripts/loom-compiler-check.cjs"]},
     {"args":["--test","scripts/check-optimistic-playback.cjs"]},
     {"args":["scripts/check-bridge-lifetime.cjs"]},
     {"args":["scripts/check-scanner-session.cjs"]},

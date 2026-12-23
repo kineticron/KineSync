@@ -15,6 +15,15 @@ import { NativeTouchable } from '@/components/ui/native-touchable';
 const native = Platform.OS === 'ios' || Platform.OS === 'android';
 const LOGIN_URL = `https://accounts.spotify.com/login?continue=${encodeURIComponent(native ? SPOTIFY_COOKIE_CHECK_URL : 'https://open.spotify.com/')}`;
 
+function isLoomIos(): boolean {
+  if (Platform.OS !== 'ios') return false;
+  // Read the same native setting as the pinned Loom renderer selector.
+  const { nativeFabricUIManager } = globalThis as typeof globalThis & {
+    nativeFabricUIManager?: { loomSettings?: { jsRenderer?: string } };
+  };
+  return nativeFabricUIManager?.loomSettings?.jsRenderer === 'loom';
+}
+
 export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage'>) {
   const committing = useSpotifySessionStore(state => state.loginCommitting);
   const [generation, setGeneration] = useState(0);
@@ -51,11 +60,12 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
   // Android reports history changes through onLoadStart. Spotify can append
   // flow_ctx and ubi to the clock URL or land on the player homepage instead.
   // These routes only trigger verification. Never use query values as credentials.
+  const renderedAttempt = attempt.current;
   const verifyReturn: NonNullable<WebViewProps['onLoad']> = event => {
-    if (!native || loginRevision === null || completed.current || verification.current) return;
+    if (renderedAttempt !== attempt.current || !native || loginRevision === null || completed.current || verification.current) return;
     if (event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) {
       const { url } = event.nativeEvent;
-      if (Platform.OS !== 'android' || !isAllowedSpotifyLoginNavigation(url, true)) return;
+      if ((Platform.OS !== 'android' && !isLoomIos()) || !isAllowedSpotifyLoginNavigation(url, true)) return;
       const destination = new URL(url);
       if (destination.origin !== 'https://open.spotify.com') return;
       const clockReturn = destination.origin + destination.pathname === SPOTIFY_COOKIE_CHECK_URL &&

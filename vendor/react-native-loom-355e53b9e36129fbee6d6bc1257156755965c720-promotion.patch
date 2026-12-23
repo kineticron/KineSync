@@ -1,0 +1,33 @@
+--- a/src/React/Fabric/RCTScheduler.mm
++++ b/src/React/Fabric/RCTScheduler.mm
+@@ -10,0 +11 @@
++#import <UIKit/UIKit.h>
+@@ -203,0 +205,28 @@
++#if LOOM_RENDERER
++    // Match Reanimated's high-refresh policy on the foreground window's screen.
++    // This is a preference: iOS retains Low Power Mode and thermal rate control.
++    UIScreen *screen = nil;
++    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
++      if (scene.activationState != UISceneActivationStateForegroundActive ||
++          ![scene isKindOfClass:[UIWindowScene class]]) {
++        continue;
++      }
++      for (UIWindow *window in ((UIWindowScene *)scene).windows) {
++        if (window.isKeyWindow) {
++          screen = window.screen;
++          break;
++        }
++      }
++      if (screen != nil) break;
++    }
++    // A clock may start before a key window exists. Do not assume a 120 Hz screen.
++    if (screen == nil) screen = UIScreen.mainScreen;
++    const NSInteger screenMaximum = screen.maximumFramesPerSecond;
++    const NSInteger maximum = MIN(120, screenMaximum > 0 ? screenMaximum : 60);
++    if (@available(iOS 15.0, *)) {
++      const float target = static_cast<float>(maximum);
++      _animationDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(MIN(80.0f, target), target, target);
++    } else {
++      _animationDisplayLink.preferredFramesPerSecond = maximum;
++    }
++#endif

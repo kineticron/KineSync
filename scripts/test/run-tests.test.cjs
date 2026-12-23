@@ -85,6 +85,7 @@ test('times out and kills a subprocess and its descendant before continuing', as
 // The pre-runner npm test entrypoints define the default scope. Expand the
 // current named scripts so edits to any of their leaves also require parity.
 const legacyMobileDefault = [
+  'node scripts/loom-compiler-check.cjs',
   'npm run test:optimistic-playback',
   'npm run test:lifetime',
   'npm run test:lyrics',

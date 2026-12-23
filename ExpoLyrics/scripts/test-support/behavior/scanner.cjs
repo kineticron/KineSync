@@ -20,13 +20,13 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
   const load = createLoader({
     react: host.react, 'react/jsx-runtime': jsxRuntime,
     'react-native': {
-      Modal: 'Modal', Text: 'Text', View: 'View', StyleSheet: { create: styles => styles },
+      ScrollView: 'ScrollView', Modal: 'Modal', Text: 'Text', View: 'View', StyleSheet: { create: styles => styles },
       useWindowDimensions: () => ({ width: 390, height: 844 }),
       Alert: { alert: (...args) => alerts.push(args) }, Platform: { OS: 'ios' },
     },
     'react-native-gesture-handler': { GestureHandlerRootView: 'GestureRoot', ScrollView: 'GestureScroll' },
     'react-native-reanimated': {
-      View: 'AnimatedView', createAnimatedComponent: type => { assert.equal(type, 'GestureScroll'); return 'AnimatedGestureScroll'; },
+      View: 'AnimatedView', createAnimatedComponent: type => { assert.equal(type, 'ScrollView'); return 'AnimatedScroll'; },
       FadeInUp: fade, FadeInDown: fade, ReduceMotion: { System: 'system' }, Extrapolation: { CLAMP: 'clamp' },
       useReducedMotion: () => true, useAnimatedScrollHandler: handlers => handlers.onScroll,
       useAnimatedStyle: () => ({}), useSharedValue: initial => host.react.useRef({ value: initial }).current,
@@ -81,7 +81,7 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
     host, load, props, permissions, saves, coverage, activation, alerts, timers, modal, open, tick, draw, pressText, pressLabel,
     scan: (data = JSON.stringify({ u: 'ws://localhost:3001', k: '0123456789abcdef0123456789abcdef' })) =>
       find(node => node.type === 'Camera').props.onBarcodeScanned({ data }),
-    page: page => find(node => node.type === 'AnimatedGestureScroll').props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: page * 390 } } }),
+    page: page => find(node => node.type === 'AnimatedScroll').props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: page * 390 } } }),
   };
 }
 

@@ -2000,12 +2000,14 @@ fn render(
     })
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn kr_dev_tuning_available() -> bool {
     true
 }
 
 /// # Safety
 /// Bytes must reference length readable bytes for this call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kr_apply_dev_tuning(
     handle: u64,
     sequence: u64,

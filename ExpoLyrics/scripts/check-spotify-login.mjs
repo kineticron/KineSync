@@ -56,7 +56,7 @@ const jsxRuntime = { jsx, jsxs: jsx };
 const loadComponent = (file, modules) => {
   const source = fs.readFileSync(file, 'utf8');
   const context = {
-    exports: {}, AbortController, URL,
+    exports: {}, AbortController, URL, nativeFabricUIManager: modules.nativeFabricUIManager,
     require: name => { assert(name in modules, name); return modules[name]; },
   };
   vm.runInNewContext(ts.transpileModule(source, {
@@ -140,7 +140,11 @@ function mountLogin(Component) {
   render.unmount = () => cleanup?.();
   return render;
 }
-for (const [platform, returnUrl] of [['ios', cookieCheckUrl], ['android', homeReturn], ['android', clockReturn]]) {
+for (const [platform, returnUrl, loom] of [
+  ['ios', cookieCheckUrl], ['android', homeReturn], ['android', clockReturn],
+  ['ios', homeReturn, true], ['ios', clockReturn, true],
+]) {
+  modules.nativeFabricUIManager = loom ? { loomSettings: { jsRenderer: 'loom' } } : undefined;
   expectedReturn = returnUrl;
   modules['react-native'].Platform.OS = platform;
   index = 0;
@@ -211,6 +215,10 @@ for (const [platform, returnUrl] of [['ios', cookieCheckUrl], ['android', homeRe
     fresh.onLoadStart?.({ nativeEvent: { url: returnUrl } });
     assert.equal(verifications.length, count + 1, 'Android history update must start verification before page finish');
     fresh.onLoad({ nativeEvent: { url: returnUrl } });
+  } else if (loom) {
+    webview.props.onLoad({ nativeEvent: { url: returnUrl } });
+    assert.equal(verifications.length, count, 'retired Loom WebView must not start a login');
+    fresh.onLoad({ nativeEvent: { url: returnUrl } });
   } else {
     fresh.onLoad({ nativeEvent: { url: clockReturn } });
     fresh.onLoad({ nativeEvent: { url: homeReturn } });
@@ -227,6 +235,7 @@ for (const [platform, returnUrl] of [['ios', cookieCheckUrl], ['android', homeRe
   webview.props.onContentProcessDidTerminate();
 }
 
+delete modules.nativeFabricUIManager;
 modules['react-native'].Platform.OS = 'web';
 index = 0;
 const { SpotifyLoginWebView } = loadComponent(componentPath, modules);

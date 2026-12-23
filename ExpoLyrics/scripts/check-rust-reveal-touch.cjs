@@ -39,7 +39,7 @@ function mountView(os) {
     '@/store/playback-store': {},
     './static-lyrics-view': {},
     './rust-fps-overlay': {},
-  })('components/lyrics/rust/rust-lyrics-view.tsx').exports;
+  }, { process: { env: {} } })('components/lyrics/rust/rust-lyrics-view.tsx').exports;
   const props = {
     active: true, demoInteractive: true, demoLyrics: [line], tapToSeekEnabled: true,
     shouldRevealTap: pageY => pageY >= 600,

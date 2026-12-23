@@ -37,7 +37,10 @@ test('iOS Release registers Rust lyrics and verifies the packaged app linkage', 
   assert.match(proof, /Swift or Objective-C identity/);
   assert.match(proof, /for \(const symbol of releaseSymbols\)/);
   const { symbols, releaseSymbols } = require('../ios-dev-ci/rust-device.cjs');
-  const debugOnlySymbols = ['kr_copy_layout_json', 'kr_copy_error'];
+  const debugOnlySymbols = ['kr_copy_layout_json'];
+  for (const symbol of ['kr_copy_error', 'kr_dev_tuning_available', 'kr_apply_dev_tuning']) {
+    assert.ok(releaseSymbols.includes(symbol), symbol);
+  }
   assert.ok(debugOnlySymbols.every(symbol => symbols.includes(symbol)));
   assert.deepEqual(releaseSymbols, symbols.filter(symbol => !debugOnlySymbols.includes(symbol)));
   assert.match(proof, /\['otool', [^\n]*'-l', loader\]/);
@@ -360,7 +363,7 @@ test('native lifecycle source harness flushes inactive updates and paces surface
   assert.match(swift, /#if DEBUG\s+Prop\("traceSession"\)[^\n]+\s+Prop\("tracePanelVisible"\)/);
   assert.match(swift, /#if DEBUG\s+enteredRender = true\s+self\.workerPhase\("render", job, sampled: true\)\s+if let trace, let capture = self\.traceCapture, capture\.token == trace\.token,\s+capture\.generation == self\.currentGeneration \{\s+result = kr_frame_trace_render/);
   assert.match(body('syncTraceTimer'), /if tracePanelVisible, frameTrace != nil[\s\S]*?traceTimer\?\.invalidate\(\)/);
-  assert.match(swift, /#if DEBUG\s+Events\("onStatus", "onFrameTrace", "onFrameTraceReset"\)\s+#else\s+Events\("onStatus"\)/);
+  assert.match(swift, /#if DEBUG\s+Events\("onStatus", "onFrameTrace", "onFrameTraceReset", "onDevTuningOwner"\)\s+#else\s+Events\("onStatus", "onDevTuningOwner"\)/);
   const attach = swift.slice(swift.indexOf('  override func didMoveToWindow()'), swift.indexOf('  override func layoutSubviews()'));
   assert.match(attach, /if window == nil \{[\s\S]*?owner\?\.dispose\(\); owner = nil[\s\S]*?syncFrameTrace\(\)/);
   const syncTrace = body('syncFrameTrace');

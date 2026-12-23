@@ -4,6 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { buildSync } = require('esbuild');
+// This isolated worklet VM supplies stock JSX hosts. The production Loom
+// transforms for the same row are checked in loom-compiler-check.cjs.
+process.env.KINESYNC_RENDERER = 'fabric';
 const { transformSync } = require('@babel/core');
 
 const nativeDir = path.join(__dirname, '../components/lyrics/native');
