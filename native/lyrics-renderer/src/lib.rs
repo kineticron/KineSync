@@ -6,6 +6,7 @@ mod android_fonts;
 pub mod appearance;
 mod auxiliary;
 mod credits;
+mod dev_tuning;
 pub mod ffi;
 #[cfg(test)]
 mod fps_budget;
