@@ -2,7 +2,7 @@
   "expo": {
     "name": "KineSync",
     "slug": "KineSync",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "orientation": "default",
     "icon": "./assets/images/R.png",
     "scheme": "expolyrics",
@@ -22,7 +22,8 @@
         "UIBackgroundModes": [
           "audio"
         ]
-      }
+      },
+      "buildNumber": "2"
     },
     "android": {
       "blockedPermissions": [
@@ -37,7 +38,8 @@
         "monochromeImage": "./assets/images/R.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "dev.kineticron.KineSync"
+      "package": "dev.kineticron.KineSync",
+      "versionCode": 2
     },
     "web": {
       "output": "static",
