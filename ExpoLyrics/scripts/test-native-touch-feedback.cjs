@@ -230,3 +230,38 @@ test('the regression check is part of the default test command', () => {
     /test-native-touch-feedback\.cjs/,
   );
 });
+
+test('Android Loom delivers native button events under their codegen names exactly once', () => {
+  const { eventFile, normalizeButtonEvents } = require('../plugins/with-android-loom-button-events');
+  const root = path.dirname(require.resolve('react-native-gesture-handler/package.json'));
+  const kotlin = fs.readFileSync(path.join(root, eventFile), 'utf8');
+  const spec = fs.readFileSync(path.join(root, 'src/specs/RNGestureHandlerButtonNativeComponent.ts'), 'utf8');
+  const props = [...spec.matchAll(/\b(onButton\w+)\?:/g)].map(match => match[1]);
+  assert.equal(props.length, 7);
+  const original = kotlin.replaceAll('"topButton', '"onButton');
+  const normalized = normalizeButtonEvents(original);
+  assert.equal(normalizeButtonEvents(normalized), normalized);
+  assert.equal(normalized.replaceAll('"topButton', '"onButton'), original);
+  for (const prop of props) {
+    const key = 'top' + prop.slice(2);
+    assert.equal(normalized.split('"' + key + '"').length, 2, key);
+    assert.ok(!normalized.includes('"' + prop + '"'), prop);
+  }
+  assert.throws(() => normalizeButtonEvents(original.replace('"onButtonPress"', '"changed"')), /Review Loom/);
+  const appConfig = require('../app.config');
+  const previous = process.env.KINESYNC_RENDERER;
+  try {
+    for (const renderer of ['loom', 'fabric']) {
+      process.env.KINESYNC_RENDERER = renderer;
+      const { plugins } = appConfig({ config: { plugins: [] } });
+      assert.equal(plugins.includes('./plugins/with-android-loom-button-events'), renderer === 'loom');
+    }
+  } finally {
+    if (previous === undefined) delete process.env.KINESYNC_RENDERER;
+    else process.env.KINESYNC_RENDERER = previous;
+  }
+  const plugin = require('../plugins/with-android-loom-button-events');
+  const config = plugin({ name: 'test', slug: 'test' });
+  assert.equal(typeof config.mods.android.dangerous, 'function');
+  assert.equal(config.mods.ios, undefined);
+});

@@ -20,6 +20,10 @@ module.exports = ({ config }) => {
 
   return {
     ...config,
-    plugins: [...config.plugins, ['react-native-loom', { compileFromSource: true }]],
+    plugins: [
+      ...config.plugins,
+      ['react-native-loom', { compileFromSource: true }],
+      './plugins/with-android-loom-button-events',
+    ],
   };
 };
