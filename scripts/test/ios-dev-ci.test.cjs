@@ -692,13 +692,25 @@ test('native frame source contract uses display targets, one draw and asynchrono
   const gpu = fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src/gpu.rs'), 'utf8');
   assert.match(
     gpu,
-    /render_frame_with_overlay_reusable\(\s*scene,\s*overlay,\s*band,\s*blur,\s*false,\s*appearance,\s*glow,\s*allow_reuse,?\s*\)/
+    /render_frame_with_overlay_reusable_atlas\(\s*scene,\s*atlas_frame,\s*overlay,\s*band,\s*blur,\s*false,\s*appearance,\s*glow,\s*allow_reuse,?\s*\)/
   );
   assert.match(gpu, /let timestamps = self.timestamps.as_ref\(\).filter\(\|_\| profile\)/);
   assert.match(gpu, /device.poll\(PollType::Poll\)/);
   assert.match(gpu, /on_submitted_work_done/);
   assert.match(swift, /frameTarget = max\(targetMs, sampled\)/);
   assert.match(swift, /if result == 3 \{ self.dirty = true/);
+});
+
+test('live glyph atlas defaults, opt-out and whole-scene fallback stay wired', () => {
+  const source = name => fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src', name), 'utf8');
+  const gpu = source('gpu.rs');
+  const scene = source('scene.rs');
+  assert.match(scene, /atlas_capture: true,/);
+  assert.match(scene, /fn set_atlas_capture\([^)]*\) \{\s*self\.atlas_capture = enabled;/);
+  assert.match(gpu, /Gpu::create\([^;]+Some\(&surface\)[^;]+;\s*gpu\.set_frame_reuse_enabled\(true\);\s*gpu\.set_atlas_enabled\(true\);/);
+  assert.match(gpu, /fn set_atlas_enabled\([^)]*\) \{\s*self\.atlas_enabled = enabled;\s*self\.retained\.invalidate\(\);/);
+  assert.match(gpu, /if let Some\(atlas_data\) = prepared_atlas \{[^}]+\.encode_instances\([^}]+\} else \{\s*self\.renderer\.render_to_texture\(\s*&self\.device,\s*&self\.queue,\s*scene,/);
+  assert.match(gpu, /used_atlas == atlas_requested \{\s*self\.retained\.commit\(candidate_key\)/);
 });
 
 test('visual anchor clock preserves rate/pause/resume and snaps scrub/track/discontinuities', () => {

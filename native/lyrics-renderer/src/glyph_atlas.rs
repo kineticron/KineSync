@@ -1,6 +1,5 @@
-//! Opt-in full-fixture glyph atlas using `skrifa` analytical non-zero winding rasterization.
-//! Default native rendering stays on Vello; unsupported glyphs, clips, paints, or atlas
-//! overflow always fall back safely to whole-scene Vello.
+//! Live glyph atlas using `skrifa` analytical non-zero winding rasterization.
+//! Unsupported glyphs, clips, paints, or atlas overflow fall back to whole-scene Vello.
 
 use std::collections::HashMap;
 use std::time::Instant;

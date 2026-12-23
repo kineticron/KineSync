@@ -747,7 +747,7 @@ impl TrackScene {
             #[cfg(test)]
             return_timing_misses: 0,
             manual_anchor: None,
-            atlas_capture: false,
+            atlas_capture: true,
         })
     }
 
@@ -965,8 +965,8 @@ impl TrackScene {
     pub fn lines(&self) -> &[Line] {
         &self.lines
     }
-    /// Opt-in flag enabling retention of `plain_runs` and `idle_slices` during lazy row
-    /// preparation for the glyph atlas path. Defaults to `false` (zero clone/memory overhead).
+    /// New tracks retain glyph runs for the live atlas by default.
+    /// Disable capture before lazy row preparation to skip retaining those runs.
     pub fn set_atlas_capture(&mut self, enabled: bool) {
         self.atlas_capture = enabled;
     }

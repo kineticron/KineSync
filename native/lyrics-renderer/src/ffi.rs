@@ -65,6 +65,7 @@ struct Engine {
     empty: Option<crate::live::EmptyState>,
     empty_scene: Option<vello::Scene>,
     overlay: vello::Scene,
+    atlas_frame: crate::glyph_atlas::AtlasFrame,
     layout: Option<TrackScene>,
     layout_key: String,
     track_id: String,
@@ -342,6 +343,7 @@ pub unsafe extern "C" fn kr_create(layer: *mut c_void, width: u32, height: u32, 
                     empty: None,
                     empty_scene: None,
                     overlay: vello::Scene::new(),
+                    atlas_frame: crate::glyph_atlas::AtlasFrame::default(),
                     layout: None,
                     layout_key: String::new(),
                     track_id: String::new(),
@@ -1433,9 +1435,36 @@ pub(crate) fn frame_reuse_permitted(
 
 pub(crate) fn compose_live_pose(
     layout: &TrackScene,
+    pose: (f64, &[f64], bool),
+    appearance: &mut crate::appearance::AppearanceState,
+    scenes: (&mut vello::Scene, &mut vello::Scene),
+    time: f64,
+    native_ms: f64,
+    clock: (bool, f64),
+) -> ((f32, f32), crate::scheduling::FrameSchedule) {
+    let mut atlas_frame = crate::glyph_atlas::AtlasFrame::default();
+    compose_live_pose_atlas(
+        layout,
+        pose,
+        appearance,
+        scenes,
+        &mut atlas_frame,
+        time,
+        native_ms,
+        clock,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared live scheduling, scene, overlay, and atlas pose emission"
+)]
+pub(crate) fn compose_live_pose_atlas(
+    layout: &TrackScene,
     (offset, adjust, scroll_animating): (f64, &[f64], bool),
     appearance: &mut crate::appearance::AppearanceState,
     (scene, overlay): (&mut vello::Scene, &mut vello::Scene),
+    atlas_frame: &mut crate::glyph_atlas::AtlasFrame,
     time: f64,
     native_ms: f64,
     (playing, rate): (bool, f64),
@@ -1443,7 +1472,9 @@ pub(crate) fn compose_live_pose(
     let effect = crate::appearance::LIVE_EFFECT;
     appearance.prepare(layout, time, native_ms);
     appearance.advance(layout, time, native_ms, playing, effect);
-    let band = layout.frame_appearance(time, offset, adjust, appearance, scene, effect);
+    let (band, atlas) =
+        layout.frame_appearance_atlas(time, offset, adjust, appearance, scene, effect);
+    *atlas_frame = atlas;
     layout.frame_overlay(time, offset, overlay);
     let schedule = layout.frame_schedule(
         time,
@@ -1742,11 +1773,12 @@ impl Engine {
             )
         };
         let blur_animating = self.blur.advance(native_ms);
-        let (band, schedule) = compose_live_pose(
+        let (band, schedule) = compose_live_pose_atlas(
             layout,
             pose,
             &mut self.appearance,
             (&mut self.scene, &mut self.overlay),
+            &mut self.atlas_frame,
             position,
             native_ms,
             (self.timeline.playing, self.timeline.rate),
@@ -1924,8 +1956,9 @@ fn render(
             |engine, frame, band, blur| {
                 engine
                     .surface
-                    .render_overlay_scaled(
+                    .render_overlay_scaled_atlas(
                         &engine.scene,
+                        &engine.atlas_frame,
                         &engine.overlay,
                         band,
                         frame,
@@ -2203,6 +2236,7 @@ mod tests {
             empty: None,
             empty_scene: None,
             overlay: vello::Scene::new(),
+            atlas_frame: crate::glyph_atlas::AtlasFrame::default(),
             layout: Some(layout),
             layout_key: String::new(),
             track_id: "fx-track-credits".into(),
@@ -2373,6 +2407,7 @@ mod tests {
                 empty: None,
                 empty_scene: None,
                 overlay: vello::Scene::new(),
+                atlas_frame: crate::glyph_atlas::AtlasFrame::default(),
                 layout: Some(layout),
                 layout_key: String::new(),
                 track_id: "far-amll-return".into(),
