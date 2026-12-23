@@ -48,6 +48,48 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
     setGeneration(value => value + 1);
   };
 
+  // Android reports history changes through onLoadStart. Spotify can append
+  // flow_ctx and ubi to the clock URL or land on the player homepage instead.
+  // These routes only trigger verification. Never use query values as credentials.
+  const verifyReturn: NonNullable<WebViewProps['onLoad']> = event => {
+    if (!native || loginRevision === null || completed.current || verification.current) return;
+    if (event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) {
+      const { url } = event.nativeEvent;
+      if (Platform.OS !== 'android' || !isAllowedSpotifyLoginNavigation(url, true)) return;
+      const destination = new URL(url);
+      if (destination.origin !== 'https://open.spotify.com') return;
+      const clockReturn = destination.origin + destination.pathname === SPOTIFY_COOKIE_CHECK_URL &&
+        /[?&]flow_ctx=[^&]+/.test(destination.search);
+      if (destination.pathname !== '/' && !clockReturn) return;
+    }
+    const current = attempt.current;
+    // Retain the native event before the asynchronous cookie lookup.
+    const message = {
+      ...event,
+      nativeEvent: { ...event.nativeEvent, data: '{"type":"signedIn","signedIn":true}' },
+    };
+    const controller = new AbortController();
+    verification.current = controller;
+    const { signal } = controller;
+    void (async () => {
+      try {
+        const bearer = await fetchSpotifyBearer(signal, true, true);
+        if (attempt.current !== current || signal.aborted) return;
+        if (!bearer) { setError(true); return; }
+        completed.current = true;
+        if (await finishSpotifyLogin(loginRevision, bearer, signal)) onMessage?.(message);
+        else completed.current = false;
+      } catch {
+        if (attempt.current === current && !signal.aborted) {
+          completed.current = false;
+          setError(true);
+        }
+      } finally {
+        if (verification.current === controller) verification.current = null;
+      }
+    })();
+  };
+
   return (
     <View style={styles.container}>
       {error && (
@@ -66,35 +108,8 @@ export function SpotifyLoginWebView({ onMessage }: Pick<WebViewProps, 'onMessage
           return allowed;
         }}
         onNavigationStateChange={({ url }) => { documentUrl.current = url; }}
-        onLoad={event => {
-          if (!native || completed.current || verification.current || event.nativeEvent.url !== SPOTIFY_COOKIE_CHECK_URL) return;
-          const current = attempt.current;
-          // Retain the native event before the asynchronous cookie lookup.
-          const message = {
-            ...event,
-            nativeEvent: { ...event.nativeEvent, data: '{"type":"signedIn","signedIn":true}' },
-          };
-          const controller = new AbortController();
-          verification.current = controller;
-          const { signal } = controller;
-          void (async () => {
-            try {
-              const bearer = await fetchSpotifyBearer(signal, true, true);
-              if (attempt.current !== current || signal.aborted) return;
-              if (!bearer) { setError(true); return; }
-              completed.current = true;
-              if (await finishSpotifyLogin(loginRevision, bearer, signal)) onMessage?.(message);
-              else completed.current = false;
-            } catch {
-              if (attempt.current === current && !signal.aborted) {
-                completed.current = false;
-                setError(true);
-              }
-            } finally {
-              if (verification.current === controller) verification.current = null;
-            }
-          })();
-        }}
+        onLoadStart={Platform.OS === 'android' ? verifyReturn : undefined}
+        onLoad={verifyReturn}
         sharedCookiesEnabled
         thirdPartyCookiesEnabled
         domStorageEnabled

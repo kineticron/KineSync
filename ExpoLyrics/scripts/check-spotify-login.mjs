@@ -56,7 +56,7 @@ const jsxRuntime = { jsx, jsxs: jsx };
 const loadComponent = (file, modules) => {
   const source = fs.readFileSync(file, 'utf8');
   const context = {
-    exports: {}, AbortController,
+    exports: {}, AbortController, URL,
     require: name => { assert(name in modules, name); return modules[name]; },
   };
   vm.runInNewContext(ts.transpileModule(source, {
@@ -73,6 +73,8 @@ const modules = {
   '@/lib/spotify-browser': { isAllowedSpotifyLoginNavigation: loginAllowed, isTrustedSpotifyWebViewMessageUrl: trusted, spotifyAuthProbeScript, SPOTIFY_WEBVIEW_ORIGIN_WHITELIST: ['https://*'] },
 };
 const cookieCheckUrl = 'https://open.spotify.com/api/server-time';
+const clockReturn = cookieCheckUrl + '?flow_ctx=fixture&ubi=fixture';
+const homeReturn = 'https://open.spotify.com/?flow_ctx=fixture';
 const verifications = [];
 const persistedBearers = [];
 let preparation;
@@ -104,9 +106,10 @@ const componentPath = 'components/spotify-login-webview.tsx';
 const flatten = node => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat().flatMap(flatten)];
 const flush = () => new Promise(resolve => setImmediate(resolve));
 let delivered = 0;
+let expectedReturn;
 const handler = event => {
   if (modules['react-native'].Platform.OS !== 'web') {
-    assert.equal(event.nativeEvent.url, cookieCheckUrl);
+    assert.equal(event.nativeEvent.url, expectedReturn);
     assert.deepEqual(JSON.parse(event.nativeEvent.data), { type: 'signedIn', signedIn: true });
   }
   delivered++;
@@ -137,7 +140,8 @@ function mountLogin(Component) {
   render.unmount = () => cleanup?.();
   return render;
 }
-for (const platform of ['ios', 'android']) {
+for (const [platform, returnUrl] of [['ios', cookieCheckUrl], ['android', homeReturn], ['android', clockReturn]]) {
+  expectedReturn = returnUrl;
   modules['react-native'].Platform.OS = platform;
   index = 0;
   const { SpotifyLoginWebView } = loadComponent(componentPath, modules);
@@ -190,7 +194,31 @@ for (const platform of ['ios', 'android']) {
   render();
   preparation.resolve(42);
   await flush();
-  render().find(node => node.type === 'WebView').props.onLoad({ nativeEvent: { url: cookieCheckUrl } });
+  const fresh = render().find(node => node.type === 'WebView').props;
+  const count = verifications.length;
+  for (const url of [challenge, 'https://accounts.spotify.com/', 'https://open.spotify.com.evil.test/',
+    'https://user@open.spotify.com/', 'http://open.spotify.com/', 'https://open.spotify.com/track/123',
+    'https://open.spotify.com.evil.test/api/server-time?flow_ctx=x&ubi=y',
+    'https://user@open.spotify.com/api/server-time?flow_ctx=x&ubi=y',
+    'https://open.spotify.com/api/server-time/extra?flow_ctx=x&ubi=y']) {
+    fresh.onLoadStart?.({ nativeEvent: { url } });
+    fresh.onLoad({ nativeEvent: { url } });
+  }
+  assert.equal(verifications.length, count);
+  if (platform === 'android') {
+    assert(fresh.onShouldStartLoadWithRequest({ url: returnUrl, isTopFrame: true }));
+    assert.equal(verifications.length, count, 'a navigation request alone is insufficient');
+    fresh.onLoadStart?.({ nativeEvent: { url: returnUrl } });
+    assert.equal(verifications.length, count + 1, 'Android history update must start verification before page finish');
+    fresh.onLoad({ nativeEvent: { url: returnUrl } });
+  } else {
+    fresh.onLoad({ nativeEvent: { url: clockReturn } });
+    fresh.onLoad({ nativeEvent: { url: homeReturn } });
+    assert.equal(verifications.length, count);
+    fresh.onLoad({ nativeEvent: { url: cookieCheckUrl } });
+  }
+  assert.equal(verifications.length, count + 1);
+  assert.equal(delivered, before);
   assert.equal(verifications.at(-1).interactive, true);
   resolveVerification({ token: 'validated-fixture', expiresAt: 123 });
   await flush();
@@ -279,6 +307,7 @@ assert.equal(modalWebView.props.onMessage, handler);
 // Hold a native verification across programmatic teardown. Once the store
 // reports a commit lock, the WebView cleanup must leave its signal alone.
 modules['react-native'].Platform.OS = 'ios';
+expectedReturn = cookieCheckUrl;
 const lockedNative = mountLogin(loadComponent(componentPath, modules).SpotifyLoginWebView);
 lockedNative();
 preparation.resolve(42);
