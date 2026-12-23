@@ -3816,7 +3816,11 @@ mod tests {
                 scroll.sample(&cmd, native_ms, true);
                 let _ = compose_live_pose(
                     &layout,
-                    (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                    (
+                        scroll.position(),
+                        scroll.row_adjustments(),
+                        scroll.animating(),
+                    ),
                     &mut appearance,
                     (&mut scene, &mut overlay),
                     pos_ms,
@@ -3830,14 +3834,21 @@ mod tests {
             // Active playback MUST deny reuse.
             let (_, active_sched) = compose_live_pose(
                 &layout,
-                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                (
+                    scroll.position(),
+                    scroll.row_adjustments(),
+                    scroll.animating(),
+                ),
                 &mut appearance,
                 (&mut scene, &mut overlay),
                 pos_ms,
                 native_ms,
                 (true, 1.0),
             );
-            assert!(active_sched.continuous, "{style:?}: active frame must be continuous");
+            assert!(
+                active_sched.continuous,
+                "{style:?}: active frame must be continuous"
+            );
             assert!(!frame_reuse_permitted(
                 active_sched.continuous,
                 false,
@@ -3856,7 +3867,11 @@ mod tests {
                 scroll.sample(&cmd, native_ms, true);
                 let (_, sched) = compose_live_pose(
                     &layout,
-                    (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                    (
+                        scroll.position(),
+                        scroll.row_adjustments(),
+                        scroll.animating(),
+                    ),
                     &mut appearance,
                     (&mut scene, &mut overlay),
                     pos_ms,
@@ -3889,11 +3904,41 @@ mod tests {
             );
 
             // While settled, any invalidation flag must deny reuse.
-            assert!(!frame_reuse_permitted(false, true, false, false, ContentUpdate::Keep));
-            assert!(!frame_reuse_permitted(false, false, true, false, ContentUpdate::Keep));
-            assert!(!frame_reuse_permitted(false, false, false, true, ContentUpdate::Keep));
-            assert!(!frame_reuse_permitted(false, false, false, false, ContentUpdate::Fade));
-            assert!(!frame_reuse_permitted(false, false, false, false, ContentUpdate::Clear));
+            assert!(!frame_reuse_permitted(
+                false,
+                true,
+                false,
+                false,
+                ContentUpdate::Keep
+            ));
+            assert!(!frame_reuse_permitted(
+                false,
+                false,
+                true,
+                false,
+                ContentUpdate::Keep
+            ));
+            assert!(!frame_reuse_permitted(
+                false,
+                false,
+                false,
+                true,
+                ContentUpdate::Keep
+            ));
+            assert!(!frame_reuse_permitted(
+                false,
+                false,
+                false,
+                false,
+                ContentUpdate::Fade
+            ));
+            assert!(!frame_reuse_permitted(
+                false,
+                false,
+                false,
+                false,
+                ContentUpdate::Clear
+            ));
 
             // Second settled tick stays permitted.
             native_ms += dt_ms;
@@ -3902,7 +3947,11 @@ mod tests {
             scroll.sample(&cmd, native_ms, true);
             let (_, settled2_sched) = compose_live_pose(
                 &layout,
-                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                (
+                    scroll.position(),
+                    scroll.row_adjustments(),
+                    scroll.animating(),
+                ),
                 &mut appearance,
                 (&mut scene, &mut overlay),
                 pos_ms,
@@ -3946,7 +3995,11 @@ mod tests {
             scroll.sample(&cmd, native_ms, false);
             let (_, seek_sched) = compose_live_pose(
                 &layout,
-                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                (
+                    scroll.position(),
+                    scroll.row_adjustments(),
+                    scroll.animating(),
+                ),
                 &mut appearance,
                 (&mut scene, &mut overlay),
                 pos_ms,
@@ -3978,7 +4031,11 @@ mod tests {
             scroll.sample(&cmd, native_ms, true);
             let (_, resume_sched) = compose_live_pose(
                 &layout,
-                (scroll.position(), scroll.row_adjustments(), scroll.animating()),
+                (
+                    scroll.position(),
+                    scroll.row_adjustments(),
+                    scroll.animating(),
+                ),
                 &mut appearance,
                 (&mut scene, &mut overlay),
                 pos_ms,

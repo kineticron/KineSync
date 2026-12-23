@@ -10,9 +10,9 @@ mod dev_tuning;
 pub mod ffi;
 #[cfg(test)]
 mod fps_budget;
+mod frame_reuse;
 #[cfg(feature = "dev-frame-trace")]
 mod frame_trace;
-mod frame_reuse;
 pub mod glyph_atlas;
 pub mod gpu;
 mod interlude;

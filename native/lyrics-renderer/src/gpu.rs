@@ -849,14 +849,7 @@ impl Gpu {
         glow: bool,
     ) -> Result<FrameStats, Error> {
         self.render_frame_with_overlay_reusable(
-            scene,
-            overlay,
-            protection,
-            blur,
-            profile,
-            appearance,
-            glow,
-            true,
+            scene, overlay, protection, blur, profile, appearance, glow, true,
         )
     }
     /// Opt-in per-attempt reuse entry point for host verification and benchmarks.
@@ -1118,7 +1111,7 @@ impl Gpu {
 
         // Prepare glyph atlas instances and uploads strictly BEFORE the encode timer
         // and outer GPU queue timestamp bracket so prep vs encode vs GPU stay separate.
-        let (instances, runs, groups, overlap_pairs, new_glyph_uploads, atlas_prep_ms) = {
+        let atlas_data = {
             let atlas = self.atlas.as_mut().expect("atlas initialized");
             match atlas.prepare_instances(&self.queue, atlas_frame) {
                 Ok(vals) => vals,
@@ -1149,17 +1142,21 @@ impl Gpu {
             self.queue.submit([ts_enc.finish()]);
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let draw_count = self.atlas.as_mut().expect("atlas initialized").encode_instances(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &self.sharp_view,
-            self.width,
-            self.height,
-            &instances,
-            &runs,
-            &groups,
-        );
+        let draw_count = self
+            .atlas
+            .as_mut()
+            .expect("atlas initialized")
+            .encode_instances(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.sharp_view,
+                self.width,
+                self.height,
+                &atlas_data.instances,
+                &atlas_data.runs,
+                &atlas_data.groups,
+            );
         let blur_val = (if blur { 1.0 } else { 0.0 }) * self.tuning_effects.blur_strength;
         let values = [
             protection.0,
@@ -1218,10 +1215,10 @@ impl Gpu {
             fallback_reason: None,
             glyph_count: atlas_frame.glyph_count(),
             clip_count: atlas_frame.clip_count,
-            overlap_pairs,
+            overlap_pairs: atlas_data.overlaps,
             draw_count,
-            new_glyph_uploads,
-            atlas_prep_ms,
+            new_glyph_uploads: atlas_data.uploads,
+            atlas_prep_ms: atlas_data.prep_ms,
         })
     }
 
@@ -2983,7 +2980,9 @@ mod filter_work_tests {
     fn hw_bilinear_zero_padding_matches_manual_at_even_and_odd_borders() {
         for full_size in [1u32, 2, 3, 4, 5, 541, 963, 1080, 1081, 1920, 1921] {
             let t_size = full_size.div_ceil(4) as f32;
-            let tex: Vec<f32> = (0..t_size as usize).map(|i| (i as f32 + 1.0) * 0.13).collect();
+            let tex: Vec<f32> = (0..t_size as usize)
+                .map(|i| (i as f32 + 1.0) * 0.13)
+                .collect();
             let padded = |idx: i32| -> f32 {
                 if idx < 0 || idx >= t_size as i32 {
                     0.0
@@ -2991,7 +2990,16 @@ mod filter_work_tests {
                     tex[idx as usize]
                 }
             };
-            for p in [0u32, 1, 2, 3, full_size.saturating_sub(4), full_size.saturating_sub(3), full_size.saturating_sub(2), full_size.saturating_sub(1)] {
+            for p in [
+                0u32,
+                1,
+                2,
+                3,
+                full_size.saturating_sub(4),
+                full_size.saturating_sub(3),
+                full_size.saturating_sub(2),
+                full_size.saturating_sub(1),
+            ] {
                 let q = (p as f32 + 0.5) * 0.25 - 0.5;
                 let lo = q.floor() as i32;
                 let f = q - q.floor();
@@ -3000,7 +3008,8 @@ mod filter_work_tests {
                 let q_clamped = q.clamp(0.0, (t_size - 1.0).max(0.0));
                 let clo = q_clamped.floor() as i32;
                 let cf = q_clamped - q_clamped.floor();
-                let hw_raw = padded(clo) * (1.0 - cf) + padded((clo + 1).min(t_size as i32 - 1)) * cf;
+                let hw_raw =
+                    padded(clo) * (1.0 - cf) + padded((clo + 1).min(t_size as i32 - 1)) * cf;
                 let w = (1.0 + q).clamp(0.0, 1.0) * (t_size - q).clamp(0.0, 1.0);
                 let hw_padded = hw_raw * w;
                 assert!(
@@ -3009,7 +3018,10 @@ mod filter_work_tests {
                 );
             }
         }
-        assert!(super::composite_hw_bilinear_source().contains("textureSampleLevel(t, linear_sampler, uv, 0.0) * (wx * wy)"));
+        assert!(
+            super::composite_hw_bilinear_source()
+                .contains("textureSampleLevel(t, linear_sampler, uv, 0.0) * (wx * wy)")
+        );
     }
 
     #[test]
@@ -3070,8 +3082,12 @@ mod filter_work_tests {
         );
 
         // 1. Standalone Gpu defaults to frame_reuse_enabled == false.
-        let _ = gpu.render_appearance(&sc, (30.0, 130.0), true, true).unwrap();
-        let _ = gpu.render_appearance(&sc, (30.0, 130.0), true, true).unwrap();
+        let _ = gpu
+            .render_appearance(&sc, (30.0, 130.0), true, true)
+            .unwrap();
+        let _ = gpu
+            .render_appearance(&sc, (30.0, 130.0), true, true)
+            .unwrap();
         assert!(
             !gpu.last_frame_reused(),
             "standalone Gpu must not reuse by default"
@@ -3080,14 +3096,32 @@ mod filter_work_tests {
         // 2. Opt in: identical last active (allow_reuse=false) -> first settled -> second settled.
         gpu.set_frame_reuse_enabled(true);
         let st_act = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, false)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                false,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused());
         if has_ts {
             assert!(st_act.gpu_interval_ms.is_some());
         }
         let st_s1 = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(
             !gpu.last_frame_reused(),
@@ -3097,7 +3131,16 @@ mod filter_work_tests {
             assert!(st_s1.gpu_interval_ms.is_some());
         }
         let st_s2 = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(
             gpu.last_frame_reused(),
@@ -3109,26 +3152,62 @@ mod filter_work_tests {
 
         // 3. Real nonempty overlay add -> repeat -> change -> remove.
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, Some(&ov1), (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                Some(&ov1),
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "overlay add must draw");
         let h_ov1 = gpu.read_pixels().unwrap();
         assert_ne!(h_ov1, h_no_ov);
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, Some(&ov1), (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                Some(&ov1),
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(
             gpu.last_frame_reused(),
             "identical overlay repeat must reuse"
         );
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, Some(&ov2), (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                Some(&ov2),
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "overlay change must draw");
         let h_ov2 = gpu.read_pixels().unwrap();
         assert_ne!(h_ov2, h_ov1);
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (30.0, 130.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (30.0, 130.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "overlay removal must draw");
         let h_removed = gpu.read_pixels().unwrap();
@@ -3136,7 +3215,16 @@ mod filter_work_tests {
 
         // 4. Tuning change invalidates retained key and changes pixels (rect extends outside band).
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (70.0, 90.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (70.0, 90.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         let h_band = gpu.read_pixels().unwrap();
         let ef = crate::dev_tuning::Effects {
@@ -3145,7 +3233,16 @@ mod filter_work_tests {
         };
         gpu.set_tuning(ef, crate::dev_tuning::Colors::default());
         let _ = gpu
-            .render_frame_with_overlay_reusable(&sc, None, (70.0, 90.0), 1.0, true, true, true, true)
+            .render_frame_with_overlay_reusable(
+                &sc,
+                None,
+                (70.0, 90.0),
+                1.0,
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert!(!gpu.last_frame_reused(), "tuning change must draw");
         let h_tuned = gpu.read_pixels().unwrap();
