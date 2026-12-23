@@ -123,12 +123,17 @@ fn swift_keeps_gpu_work_and_retirement_asynchronous() {
     assert!(draw.contains("queue.async {"));
     assert!(draw.contains("dispatchPrecondition(condition: .onQueue(self.queue))"));
     assert!(draw.contains("assert(!Thread.isMainThread"));
-    let dispose = owner.split_once("func dispose(").unwrap().1;
+    let dispose_tail = owner.split_once("func dispose(").unwrap().1;
+    let (dispose, destroy) = dispose_tail
+        .split_once("private func destroyHandle(")
+        .unwrap();
     assert!(dispose.find("gate.unlock()").unwrap() < dispose.find("queue.async {").unwrap());
-    assert!(dispose.contains("kr_destroy(self.handle)"));
+    assert!(dispose.contains("self.destroyHandle(batch: 0)"));
+    assert!(destroy.contains("kr_destroy(handle)"));
+    assert!(destroy.contains("handle = 0"));
     let drain = between(
         owner,
-        "private func drainInput()",
+        "private func drainInput(",
         "private func applyUpdate(",
     );
     assert!(drain.find("gate.unlock()").unwrap() < drain.find("applyUpdate(").unwrap());
