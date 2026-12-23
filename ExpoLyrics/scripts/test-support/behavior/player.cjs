@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { createLoader } = require('./module.cjs');
 const { createComponentHost, jsxRuntime, nodes } = require('./component.cjs');
 
-function mountPlayer({ playback, commands, tour, bridge, browser, translate, alert = () => {}, os = 'ios', now = () => 1000, timers = {} }) {
+function mountPlayer({ playback, commands, tour, bridge, browser, translate, alert = () => {}, os = 'ios', safeTop = () => 0, now = () => 1000, timers = {} }) {
   const host = createComponentHost();
   const fade = { duration: () => fade, easing: () => fade, reduceMotion: () => fade };
   const noop = () => {};
@@ -36,7 +36,7 @@ function mountPlayer({ playback, commands, tour, bridge, browser, translate, ale
       cancelAnimation: noop, useAnimatedStyle: () => ({}), useDerivedValue: fn => ({ get value() { return fn(); } }),
       useSharedValue: value => host.react.useRef({ value, get() { return this.value; }, set(next) { this.value = next; } }).current,
     },
-    'react-native-safe-area-context': { SafeAreaView: 'SafeArea', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+    'react-native-safe-area-context': { SafeAreaView: 'SafeArea', useSafeAreaInsets: () => ({ top: safeTop(), bottom: 0, left: 0, right: 0 }) },
     '@react-native-masked-view/masked-view': 'MaskedView', '@react-native-vector-icons/ionicons': 'Ionicons',
     'expo-asset': { Asset: { fromModule: () => ({ uri: 'fixture' }) } },
     'expo-blur': { BlurView: 'BlurView' }, 'expo-linear-gradient': { LinearGradient: 'LinearGradient' },

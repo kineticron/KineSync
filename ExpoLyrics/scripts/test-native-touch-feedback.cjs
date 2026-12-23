@@ -265,3 +265,22 @@ test('Android Loom delivers native button events under their codegen names exact
   assert.equal(typeof config.mods.android.dangerous, 'function');
   assert.equal(config.mods.ios, undefined);
 });
+
+test('portrait player buttons regain the live Android inset without double padding on iOS', () => {
+  for (const os of ['android', 'ios']) {
+    let top = 0;
+    const player = mountPlayer({
+      os, safeTop: () => top,
+      playback: { playbackMode: 'desktop', connectionStatus: 'connected', currentTrack: { id: 'track' }, lyrics: [] },
+      commands: { playbackCommands: { getSnapshot: () => ({}) } },
+    });
+    for (top of [0, 48, 32]) {
+      const header = player.draw().find(node => node.type === 'SafeArea' &&
+        nodes(node).some(child => child.type === 'TopBar'));
+      assert.ok(header);
+      assert.deepEqual([...header.props.edges], os === 'android' ? ['left', 'right'] : ['top', 'left', 'right']);
+      const style = Object.assign({}, ...[header.props.style].flat());
+      assert.equal(style.paddingTop, os === 'android' ? top : undefined);
+    }
+  }
+});

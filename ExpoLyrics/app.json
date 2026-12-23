@@ -23,7 +23,7 @@
           "audio"
         ]
       },
-      "buildNumber": "106"
+      "buildNumber": "107"
     },
     "android": {
       "blockedPermissions": [
@@ -39,7 +39,7 @@
       },
       "predictiveBackGestureEnabled": false,
       "package": "dev.kineticron.KineSync",
-      "versionCode": 106
+      "versionCode": 107
     },
     "web": {
       "output": "static",

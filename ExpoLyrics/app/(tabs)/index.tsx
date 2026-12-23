@@ -1781,8 +1781,12 @@ export default function HomeScreen() {
             exiting={FadeOutUp.duration(260).easing(PLAYER_MODE_EASE)}
           >
             <SafeAreaView
-              edges={_stableEdges6}
-              style={styles.topSafeArea}
+              // On Android the native top inset can stay at its landscape value
+              // after remount. Use the same live inset as the artwork and lyrics.
+              edges={Platform.OS === 'android' ? androidHeaderEdges : _stableEdges6}
+              style={Platform.OS === 'android'
+                ? [styles.topSafeArea, { paddingTop: insets.top }]
+                : styles.topSafeArea}
             >
               <Reanimated.View style={lyricsChromeOpacityStyle}>
                   <TopBar
@@ -2304,6 +2308,7 @@ const _stableStyle4 = [
                 { paddingLeft: LANDSCAPE_LYRICS_PADDING },
               ];
 const _stableEdges5 = ["top", "left", "right"] as const;
+const androidHeaderEdges = ["left", "right"] as const;
 const _stableEdges6 = ["top", "left", "right"] as const;
 const _stableEdges8 = ["bottom", "left", "right"] as const;
 const _stableMaskColors9 = ["rgba(0,0,0,1)", "rgba(0,0,0,0)"] as const;
