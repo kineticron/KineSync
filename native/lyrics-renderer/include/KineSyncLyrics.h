@@ -53,6 +53,14 @@ int32_t kr_hit_test(uint64_t handle, double x_logical_points, double y_logical_p
 /* ABI9: resume_step_ms is one display interval on waking, zero otherwise. */
 int32_t kr_render(uint64_t handle, double target_native_ms, double sampled_native_ms, double resume_step_ms);
 int32_t kr_metrics(uint64_t handle, KRMetrics *out);
+/* Owner-worker API available in all builds.
+   Apply takes up to 8192 UTF-8 bytes, retains no pointers, and uses a monotonic
+   sequence independent of playback. now_native_ms uses the display clock.
+   0 applied, 1 stale, 2 retry after a present, 3 unavailable, -1 rejected.
+   Read kr_copy_error on the calling worker immediately after rejection. */
+bool kr_dev_tuning_available(void);
+int32_t kr_apply_dev_tuning(uint64_t handle, uint64_t sequence, double now_native_ms,
+                            const uint8_t *bytes, size_t length);
 /* Additive developer API. Available is false without dev-frame-trace.
    Set 0 succeeds, 1 means unavailable. Render returns the kr_render status
    when available and is a no-op returning 1 without the feature.

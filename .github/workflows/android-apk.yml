@@ -60,7 +60,7 @@ jobs:
       RUST_ANDROID_TOOLCHAIN: "1.97.0"
       RUST_ANDROID_PROFILE: release
       KINESYNC_BUILD_KIND: ${{ inputs.build_variant == 'development' && 'development' || 'release' }}
-      RELEASE_MARKETING_VERSION: '1.3.0'
+      RELEASE_MARKETING_VERSION: '1.3.1'
       RUST_ANDROID_PLATFORM: "24"
       RUST_ANDROID_CARGO_NDK: "4.1.2"
       RUST_CACHE_WITHIN_BUDGET: 'false'
@@ -435,12 +435,12 @@ jobs:
               kib=$(( kib + size ))
             fi
           done
-          echo "Android Rust files before Rust Cache pruning: $kib KiB (save limit: 2621440 KiB)"
+          echo "Android Rust files before Rust Cache pruning: $kib KiB (save limit: 3407872 KiB)"
           rust_kib=$kib
           kib=$(du -sk "$CARGO_HOME"/bin/cargo-ndk* | awk '{sum += $1} END {print sum+0}')
           echo "cargo-ndk binaries: $kib KiB (save limit: 65536 KiB)"
           if (( kib <= 65536 )); then echo 'ndk=true' >> "$GITHUB_OUTPUT"; fi
-          if [[ "$RUST_CACHE_RESTORED" == success ]] && (( rust_kib <= 2621440 )); then echo 'RUST_CACHE_WITHIN_BUDGET=true' >> "$GITHUB_ENV"; fi
+          if [[ "$RUST_CACHE_RESTORED" == success ]] && (( rust_kib <= 3407872 )); then echo 'RUST_CACHE_WITHIN_BUDGET=true' >> "$GITHUB_ENV"; fi
 
       - name: Save cargo-ndk binaries
         id: save_ndk
@@ -466,8 +466,8 @@ jobs:
           done
           if (( ${#paths[@]} == 0 )); then exit 0; fi
           kib=$(du -sk "${paths[@]}" | awk '{sum += $1} END {print sum+0}')
-          echo "Gradle downloads: $kib KiB (save limit: 1048576 KiB)"
-          if (( kib <= 1048576 )); then echo 'within-budget=true' >> "$GITHUB_OUTPUT"; fi
+          echo "Gradle downloads: $kib KiB (save limit: 1677722 KiB)"
+          if (( kib <= 1677722 )); then echo 'within-budget=true' >> "$GITHUB_OUTPUT"; fi
 
       - name: Save Gradle downloads
         id: save_gradle

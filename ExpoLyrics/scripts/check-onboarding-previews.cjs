@@ -21,34 +21,63 @@ const code = buildSync({
 
 function load(available, live) {
   const effects = [];
+  const hooks = [];
+  const layoutEffects = [];
+  let hookIndex = 0;
   const jsx = (type, props) => ({ type, props });
-  const rejectLiveInput = () => assert.fail('A demo must use its own inputs');
-  const liveState = live ?? new Proxy({}, { get: rejectLiveInput });
+  const rejectLiveInput = () => assert.fail('A demo must neither read nor subscribe to the live player');
   const mocks = {
     react: {
-      memo: fn => fn, useMemo: fn => fn(), useCallback: fn => fn, useRef: current => ({ current }),
-      useState: initial => [initial, () => {}], useEffect: fn => effects.push(fn), useLayoutEffect: () => {},
+      memo: fn => fn, useMemo: fn => fn(), useCallback: fn => fn,
+      useRef: current => hooks[hookIndex++] ??= { current },
+      useState(initial) {
+        const slot = hooks[hookIndex++] ??= { value: typeof initial === 'function' ? initial() : initial };
+        return [slot.value, next => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+      },
+      useSyncExternalStore(subscribe, getSnapshot) {
+        const index = hookIndex++;
+        const previous = hooks[index];
+        if (previous?.subscribe !== subscribe) {
+          const slot = { subscribe, snapshot: getSnapshot() };
+          hooks[index] = slot;
+          effects.push(() => {
+            previous?.unsubscribe?.();
+            slot.unsubscribe = subscribe(() => { slot.snapshot = getSnapshot(); });
+          });
+        }
+        return hooks[index].snapshot = getSnapshot();
+      },
+      useEffect: fn => effects.push(fn), useLayoutEffect: fn => layoutEffects.push(fn),
     },
     'react/jsx-runtime': { jsx, jsxs: jsx },
     'react-native': {
       View: 'View', Text: 'Text', ScrollView: 'ScrollView', Platform: { OS: 'ios' },
+      AccessibilityInfo: { isReduceMotionEnabled: async () => true, addEventListener: () => ({ remove() {} }) },
       AppState: { addEventListener: live ? () => ({ remove() {} }) : rejectLiveInput }, StyleSheet: { create: styles => styles },
       PanResponder: { create: () => ({ panHandlers: {} }) }, useWindowDimensions: () => ({ width: 390, height: 844 }),
     },
     'expo-modules-core': {
-      requireOptionalNativeModule: () => available ? { abiVersion: () => 11, monotonicMs: () => 9000 } : null,
+      requireOptionalNativeModule: () => available ? { abiVersion: () => 11, monotonicMs: () => 9000, contentTransitionAvailable: () => true } : null,
       requireNativeViewManager: () => 'NativeView',
     },
-    '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(liveState), {
+    '@/store/playback-store': { usePlaybackStore: Object.assign(live ? select => select(live) : rejectLiveInput, {
       getState: live ? () => live : rejectLiveInput, subscribe: live ? () => () => {} : rejectLiveInput,
     }) },
   };
   const module = { exports: {} };
   vm.runInNewContext(code, {
     module, exports: module.exports, require: name => mocks[name] ?? require(name),
-    __DEV__: false, performance: { now: () => 3000 }, Intl, setTimeout, clearTimeout,
+    process: { env: {} }, __DEV__: false, performance: { now: () => 3000 }, Intl, setTimeout, clearTimeout,
   });
-  return { ...module.exports, effects };
+  return {
+    ...module.exports,
+    RustLyricsView: props => {
+      hookIndex = 0;
+      return module.exports.RustLyricsView(props);
+    },
+    effects,
+    commitLayout: () => layoutEffects.splice(0).forEach(effect => effect()),
+  };
 }
 
 function nodes(node, type) {
@@ -59,7 +88,7 @@ function nodes(node, type) {
 
 const options = { active: true, tapToSeekEnabled: false, demoDurationMs: 25000, showTranslatedText: true, fontScale: 0.82 };
 for (const demoStyle of ['spicy', 'amll']) {
-  const { RustLyricsView, DEMO_LYRICS, effects } = load(true);
+  const { RustLyricsView, DEMO_LYRICS, effects, commitLayout } = load(true);
   const tree = RustLyricsView({ ...options, demoStyle, demoLyrics: DEMO_LYRICS,
     demoPlayback: { anchorPositionMs: 0, anchorMonotonicMs: 2000, isPlaying: true } });
   const [native] = nodes(tree, 'NativeView');
@@ -78,6 +107,7 @@ for (const demoStyle of ['spicy', 'amll']) {
     setAnchor: async value => { anchors.push(JSON.parse(value)); },
     setFollowing: async () => {},
   };
+  commitLayout();
   effects.forEach(effect => effect());
   native.props.onStatus({ nativeEvent: { state: 'ready', generation: packet.generation } });
   assert.equal(anchors.length, 2);
@@ -91,6 +121,7 @@ for (const demoStyle of ['spicy', 'amll']) {
   const [scrub] = nodes(scrubTree, 'NativeView');
   const scrubGeneration = JSON.parse(scrub.props.trackJson).generation;
   scrub.props.ref.current = native.props.ref.current;
+  commitLayout();
   scrub.props.onStatus({ nativeEvent: { state: 'ready', generation: scrubGeneration } });
   assert.equal(anchors.at(-1).positionMs, 7000);
   assert.equal(anchors.at(-1).playing, false);

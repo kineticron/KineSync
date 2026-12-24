@@ -1,3 +1,4 @@
+// Host view and packet behavior plus a Rust first-frame source contract. Native first-frame presentation requires a device.
 /* Execute the production Rust view, preparation and gesture callbacks with store
  * snapshots. Native scheduling and GPU pixels are checked separately. */
 const assert = require('node:assert/strict');
@@ -71,7 +72,15 @@ assert.match(releaseRules, /-checkdiscard class dev\.kineticron\.rustlyrics\.Fra
 assert.match(releaseRules, /-checkdiscard class dev\.kineticron\.rustlyrics\.FrameSample[\s\S]*?void emit\(\.\.\.\);/);
 assert.match(fs.readFileSync(path.join(androidModule, 'build.gradle'), 'utf8'), /release \{\s+consumerProguardFiles "release-rules.pro"/);
 configEnvironment.env.KINESYNC_BUILD_KIND = 'development';
-assert.equal(configModule.exports({ config: baseConfig }), baseConfig, 'Development prebuild keeps Expo Dev Client support');
+const developmentPlugins = configModule.exports({ config: baseConfig }).plugins;
+const loomPlugins = [['react-native-loom', { compileFromSource: true }], './plugins/with-android-loom-button-events'];
+assert.deepEqual(JSON.parse(JSON.stringify(developmentPlugins)), [...baseConfig.plugins, ...loomPlugins],
+  'Development keeps Expo Dev Client support and the Loom button fix');
+assert.deepEqual(JSON.parse(JSON.stringify(releasePlugins.slice(-2))), loomPlugins);
+configEnvironment.env.KINESYNC_RENDERER = 'fabric';
+assert.equal(configModule.exports({ config: baseConfig }), baseConfig);
+configEnvironment.env.KINESYNC_BUILD_KIND = 'release';
+assert.ok(configModule.exports({ config: baseConfig }).plugins.includes(excludePlugin));
 assert.ok(!baseConfig.plugins.includes(excludePlugin));
 const iosRelease = fs.readFileSync(path.join(app, '../.github/workflows/ios-unsigned-ipa.yml'), 'utf8');
 const androidRelease = fs.readFileSync(path.join(app, '../.github/workflows/android-apk.yml'), 'utf8');
@@ -89,6 +98,11 @@ const gestureModule = require('../lib/rust-lyrics-gesture.js');
 const { createRustLyricsGesture } = gestureModule;
 let hooks = [];
 let hookIndex = 0;
+const storeListeners = new Set();
+function subscribeStore(listener) {
+  storeListeners.add(listener);
+  return () => { storeListeners.delete(listener); };
+}
 const react = {
   memo: fn => fn,
   useMemo(fn, deps) {
@@ -103,8 +117,18 @@ const react = {
   useCallback: fn => fn,
   useRef(current) { return hooks[hookIndex++] ??= { current }; },
   useState(initial) {
-    const slot = hooks[hookIndex++] ??= { value: initial };
+    const slot = hooks[hookIndex++] ??= { value: typeof initial === 'function' ? initial() : initial };
     return [slot.value, next => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+  },
+  useSyncExternalStore(subscribe, getSnapshot) {
+    const index = hookIndex++;
+    if (hooks[index]?.subscribe !== subscribe) {
+      hooks[index]?.unsubscribe();
+      const slot = { subscribe, snapshot: getSnapshot() };
+      slot.unsubscribe = subscribe(() => { slot.snapshot = getSnapshot(); });
+      hooks[index] = slot;
+    }
+    return hooks[index].snapshot = getSnapshot();
   },
   useEffect: () => {},
   useLayoutEffect: () => {},
@@ -116,7 +140,7 @@ const imports = {
     StyleSheet: { create: x => x }, useWindowDimensions: () => ({ width: 390, height: 640 }),
     Linking: { openURL: url => { opened.push(url); return Promise.resolve(); } }, PanResponder: { create: handlers => ({ panHandlers: handlers }) } },
   'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 1000 }), requireNativeViewManager: () => 'NativeView' },
-  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), { getState: () => state }) },
+  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), { getState: () => state, subscribe: subscribeStore }) },
   '@/lib/rust-lyrics-protocol': require('../lib/rust-lyrics-protocol.js'),
   '@/lib/rust-lyrics-preparation': prepared.exports,
   '@/lib/rust-lyrics-follow': require('../lib/rust-lyrics-follow.js'),
@@ -134,7 +158,7 @@ const staticView = { exports: {} };
 const requireStub = id => { assert.ok(imports[id], id); return imports[id]; };
 vm.runInNewContext(staticSource, { module: staticView, exports: staticView.exports, require: requireStub, Intl, performance });
 imports['./static-lyrics-view'] = staticView.exports;
-vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: requireStub, __DEV__: true, performance, console });
+vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: requireStub, process: { env: {} }, __DEV__: true, performance, console });
 function nodes(node) {
   if (node == null || typeof node !== 'object') return [];
   if (Array.isArray(node)) return node.flatMap(nodes);
@@ -145,17 +169,26 @@ const initial = { currentTrack: { id: 'fixture' }, lyrics: [], lyricsMetadata: {
 const staticLine = { lineStartTime: 0, lineEndTime: 0, syllables: [{ text: 'Plain text', startTime: 0, endTime: 0 }] };
 const partialLine = { lineStartTime: 0, lineEndTime: 4000, syllables: [{ text: 'First', startTime: 0, endTime: 4000 }] };
 let renderedState;
-const render = () => {
-  if (renderedState !== state) hooks = [];
+const render = (props = {}) => {
+  if (renderedState !== state) {
+    for (const hook of hooks) hook?.unsubscribe?.();
+    hooks = [];
+  }
   renderedState = state;
   hookIndex = 0;
-  return nodes(mod.exports.RustLyricsView({ active: true, tapToSeekEnabled: false, onCreditsTimestampPress: position => seek.push(position) }));
+  return nodes(mod.exports.RustLyricsView({ active: true, tapToSeekEnabled: false,
+    onCreditsTimestampPress: position => seek.push(position), ...props }));
 };
+const renderPortrait = (props = {}) => render({
+  renderContainer: (content, hasTimedNativeSurface) => jsx('PortraitContainer', { hasTimedNativeSurface, children: content }),
+  ...props,
+});
 assert.equal(timing.exports.shouldHideTimedRenderer([staticLine], 'spicy-lyrics-static', undefined), true, 'zero timing hides without an untimed flag');
 assert.equal(timing.exports.shouldHideTimedRenderer([partialLine, staticLine], 'spicy-lyrics-syllable', undefined), false, 'one valid line keeps partial timing usable');
 assert.equal(timing.exports.selectTimedLyricLines([partialLine, staticLine]).length, 1, 'invalid rows are filtered from partial timing');
 state = { ...initial, lyrics: [staticLine], lyricsSource: 'spicy-lyrics-static' };
-const staticRender = render();
+const staticRender = renderPortrait();
+assert.equal(staticRender[0].props.hasTimedNativeSurface, false, 'plain lyrics keep their exit');
 const plainView = staticRender.find(n => n.type === staticView.exports.StaticLyricsView);
 assert.ok(plainView, 'static Spicy lyrics use the React Native view');
 assert.equal(plainView.props.lines, state.lyrics);
@@ -177,18 +210,35 @@ for (const debug of [false, true]) {
     { lyricsMetadata: { instrumental: true } },
   ]) {
     state = { ...initial, ...snapshot, showRustDebugOverlay: debug };
-    const view = render().find(n => n.type === 'NativeView');
+    const portrait = renderPortrait();
+    const view = portrait.find(n => n.type === 'NativeView');
     assert.ok(view, 'native content must mount with FPS overlay on or off, including zero rows');
     const packet = JSON.parse(view.props.trackJson);
     assert.ok(packet.generation > previousGeneration, 'status-only changes replace native state');
     previousGeneration = packet.generation;
     if (!state.lyrics.length) {
+      assert.equal(portrait[0].props.hasTimedNativeSurface, false, 'the empty native scene keeps its exit');
       assert.equal(packet.lines.length, 0);
       assert.equal(packet.empty.title, state.lyricsMetadata.instrumental ? 'This song is an instrumental' : 'No synced lyrics yet');
       assert.equal(packet.empty.subtitle, state.lyricsStatusMessage || `Source: ${state.lyricsSource || 'unavailable'}`);
-    } else assert.equal(packet.empty, undefined);
+    } else {
+      assert.equal(portrait[0].props.hasTimedNativeSurface, true, 'a mounted timed surface opts out before native readiness');
+      assert.equal(packet.empty, undefined);
+    }
   }
 }
+state = { ...initial, lyrics: [line] };
+const playerFallback = jsx('ListeningEmptyState', {});
+const fallback = renderPortrait({ fallbackContent: playerFallback });
+assert.equal(fallback[0].props.children, playerFallback, 'player fallback renders through the same container');
+assert.equal(fallback[0].props.hasTimedNativeSurface, false);
+assert.ok(!fallback.some(n => n.type === 'NativeView'), 'player fallback ignores retained timed packets');
+const failingSurface = renderPortrait().find(n => n.type === 'NativeView');
+failingSurface.props.onStatus({ nativeEvent: { state: 'error', generation: JSON.parse(failingSurface.props.trackJson).generation } });
+const failure = renderPortrait();
+assert.equal(failure[0].props.hasTimedNativeSurface, false, 'the error fallback keeps its exit');
+assert.ok(!failure.some(n => n.type === 'NativeView'), 'a native error removes the timed surface');
+
 async function tap(target, url) {
   state = { ...initial, lyrics: [line], lyricsMetadata: { attribution: { maker: { username: 'maker', url }, uploader: { username: 'uploader', url } } } };
   const rendered = render();
@@ -210,7 +260,7 @@ async function tap(target, url) {
   assert.ok(wrap, 'the ready surface accepts gestures');
   wrap.props.onPanResponderGrant({ nativeEvent: { locationX: 45, locationY: 120 } });
   wrap.props.onPanResponderRelease();
-  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(point, [45, 120]);
   gesture.terminate();
 }

@@ -137,3 +137,7 @@ SpotifyConnectProbe/
 # Static project website
 website/.next/
 website/*.tsbuildinfo
+
+# Task-local renderer verification artifacts
+/.verify-target/
+/scripts/verification/__pycache__/

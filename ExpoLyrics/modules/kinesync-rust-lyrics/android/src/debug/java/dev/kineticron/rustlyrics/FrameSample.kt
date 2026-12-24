@@ -20,6 +20,7 @@ internal class FrameSample {
   private external fun fillMetrics(owner: Long, out: DoubleArray): Boolean
 
   fun read(owner: Long) = fillMetrics(owner, m)
+  val generation get() = m[M_GENERATION].toLong()
   val animating get() = m[M_ANIMATING] != 0.0
   val nextCue get() = m[M_NEXT_CUE]
 

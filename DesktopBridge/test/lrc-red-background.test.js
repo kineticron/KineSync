@@ -59,15 +59,23 @@ test("captured model TTML moves each ad-lib atom with its original timing", () =
   assert.equal(newLine.lineEndTime, oldLine.lineEndTime);
   assert.equal(after.metadata.ttml.content, content);
   assert.equal(after.lyrics.length, before.lyrics.length);
-  const standaloneIndex = after.lyrics.findIndex(line => line.lineStartTime === 136147);
-  const standalone = after.lyrics[standaloneIndex];
-  assert.deepEqual(standalone.syllables, []);
-  assert.deepEqual(times(standalone.backgroundSyllables), times(before.lyrics[standaloneIndex].syllables));
+  assert.ok(!after.lyrics.some(line => line.lineStartTime === 136147));
+  const attachedIndex = after.lyrics.findIndex(line => line.lineStartTime === 134704);
+  const attached = after.lyrics[attachedIndex];
+  assert.equal(joined(attached.syllables), "Need you closer, hear my note");
+  assert.equal(joined(attached.backgroundSyllables), "I've been really looking forward to this like oh");
+  assert.equal(attached.lineEndTime, 138354);
+  assert.deepEqual(times(attached.backgroundSyllables), [
+    [136147, 136276], [136276, 136416], [136416, 136425], [136425, 136436],
+    [136436, 136675], [136675, 136716], [136716, 136976], [136976, 137016],
+    [137016, 137256], [137256, 137346], [137346, 137550], [137550, 137736],
+    [137736, 138354],
+  ]);
 
   const lineIndex = after.lyrics.findIndex(line => line.lineStartTime === 62495);
   const enriched = after.lyrics.map((line, index) => {
     if (index === lineIndex) return { ...line, translatedText: "That's our chemistry (Yeah, yeah)" };
-    if (index === standaloneIndex) return { ...line, backgroundTranslatedText: "I've been waiting for this" };
+    if (index === attachedIndex) return { ...line, backgroundTranslatedText: "I've been waiting for this" };
     return line;
   });
   enriched.translationMeta = { provider: "Gemini", translatedLineCount: 2 };
@@ -76,16 +84,16 @@ test("captured model TTML moves each ad-lib atom with its original timing", () =
   assert.equal(merged.translatedText, "That's our chemistry");
   assert.equal(merged.backgroundTranslatedText, "Yeah, yeah");
   assert.deepEqual(times(merged.backgroundSyllables), [[63516, 63965], [63965, 63985]]);
-  assert.deepEqual(translated.lyrics[standaloneIndex].syllables, []);
-  assert.equal(translated.lyrics[standaloneIndex].translatedText, undefined);
-  assert.equal(translated.lyrics[standaloneIndex].backgroundTranslatedText, "I've been waiting for this");
+  assert.deepEqual(translated.lyrics[attachedIndex].syllables, attached.syllables);
+  assert.equal(translated.lyrics[attachedIndex].translatedText, undefined);
+  assert.equal(translated.lyrics[attachedIndex].backgroundTranslatedText, "I've been waiting for this");
   assert.doesNotMatch(JSON.stringify(translated.lyrics), /\u200c/u);
   assert.equal(translated.metadata.translation.targetLanguage, "English");
   const cached = JSON.parse(JSON.stringify(translated));
   const spanish = selectTtmlTranslationTracks(cached, "Spanish");
   assert.equal(spanish.lyrics[lineIndex].translatedText, undefined);
   assert.equal(spanish.lyrics[lineIndex].backgroundTranslatedText, undefined);
-  assert.equal(spanish.lyrics[standaloneIndex].backgroundTranslatedText, undefined);
+  assert.equal(spanish.lyrics[attachedIndex].backgroundTranslatedText, undefined);
   assert.equal(spanish.metadata.translation, undefined);
   assert.equal(spanish.lyrics.translationMeta, undefined);
   assert.deepEqual(selectTtmlTranslationTracks(cached, "English").lyrics[lineIndex], merged);
@@ -625,7 +633,8 @@ function loadFinalizer(platform) {
     ${source.slice(source.indexOf("function mergeBackgroundSyllablesIntoLine("), source.indexOf("function getLyricsTimingTier("))}
     ${source.slice(source.indexOf("function isSpicyKaraokeSource("), source.indexOf("function isSpicyLyricsSource("))}
     return finalizeFetchedLyricsResult;
-  })()`, { require: createRequire(file) });
+  })()`, { require: createRequire(platform === "desktop"
+    ? path.resolve(__dirname, "../src/lyricsService.js") : file) });
 }
 
 test("desktop and mobile provider finalization preserve lrc.red atoms and other provider behavior", async () => {

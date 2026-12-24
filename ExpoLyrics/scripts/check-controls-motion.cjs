@@ -1,4 +1,3 @@
-require('./check-controls-reveal-routing.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -104,6 +103,8 @@ function motionHarness(initial) {
     ...common, controlsOpacity: geometry, controlsStageProgress: stage,
     liveReducedMotion: false, fullscreenAlbumModeRef: { current: false },
     setControlsInteractive: next => { interactive = next; }, setControlsVisible: next => { visible = next; },
+    setDockClockParked: () => {},
+    dockClockParkedRef: { current: false }, dockRevealPending: { current: false },
     cancelAnimation: progress => { progress.current = progress.get(); progress.animation = null; },
     controlsShowEdge, CONTROLS_EASE: controlsEase, ReanimatedEasing: { linear: 'linear' },
     withDelay: (delay, animation) => ({ ...animation, delay }),
@@ -204,12 +205,16 @@ for (const phase of ['hidden', 'shown', 'showing', 'hiding', 'backdrop']) {
   }
   const mode = {
     fullscreenAlbumModeRef: album.context.fullscreenAlbumModeRef,
+    fullscreenAlbumProgress: { get: () => 0 },
+    FULLSCREEN_LYRICS_HIDE_PROGRESS: 0.32,
     albumArtworkMorphingRef: { current: false },
     usePlayerTourStore: { getState: () => ({ advance() {} }) },
-    setAlbumArtworkMorphing() {}, setScrubPreviewPositionMs() {}, setTopBarMounted() {},
+    setAlbumArtworkMorphing() {}, setAlbumLyricsParked() {}, setScrubPreviewPositionMs() {}, setTopBarMounted() {},
+    cancelAlbumWake() {}, pendingAlbumWake: { current: null }, wakeDrawSupported: false,
     setFullscreenAlbumMode: value => { album.context.fullscreenAlbumModeRef.current = value; },
     showControls: () => album.animate(true),
   };
+  if (declarations.revealLyrics) mode.revealLyrics = evaluate(callback('revealLyrics'), mode);
   const enter = evaluate(callback('handleShowFullscreenAlbum'), mode);
   const leave = evaluate(callback('handleShowLyrics'), mode);
   const before = [album.geometry.get(), album.stage.get()];
@@ -338,7 +343,9 @@ assert.match(source, /collapsable=\{false\}\s+style=\{\[styles.lyricsWrap, lyric
 assert.match(source, /position: 'absolute', left: 0, right: 0, top: 0, height: Math.max\(0, screenHeight - lyricTop\)/);
 const portraitMask = source.match(/<MaskedView\b[^<>]*\bandroidRenderingMode="hardware"\s+maskElement=[\s\S]*?<\/MaskedView>/)?.[0];
 assert.ok(portraitMask, 'the portrait lyrics mask uses hardware composition');
-assert.match(portraitMask, /style=\{\[styles\.lyricsContentInner, lyricsChromeOpacityStyle\]\}\s*>[\s\S]*?: lyricsRenderer\}/, 'the hardware mask contains the selected lyrics view');
+assert.match(portraitMask, /\{portraitLyrics\}/, 'the hardware mask owns one stable portrait content slot');
+assert.match(source, /const renderPortraitLyrics = useCallback\([\s\S]*?style=\{\[styles\.lyricsContentInner, lyricsChromeOpacityStyle\]\}\s*>\s*\{content\}/,
+  'the portrait wrapper applies chrome opacity to the selected content');
 assert.doesNotMatch(source, /\bandroidRenderingMode\s*=\s*\{?\s*["']software["']/, 'the player never requests software mask composition');
 assert.ok(!source.includes('foregroundClipStyle'));
 assert.doesNotMatch(callback('lyricsEdgeMaskSolidStyle'), /translate|scale/);
@@ -596,6 +603,60 @@ assert.equal(evaluate(termination.initializer.expression.getText(ast), {})(), fa
   'a reveal press cannot transfer to an underlying renderer');
 assert.equal(revealPressExpression, 'handleControlsInteraction', 'reveal has no seek or selection callback');
 
+const findRenderedNode = (node, type) => {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === type) return node;
+  for (const child of [node.props?.children].flat()) { const result = findRenderedNode(child, type); if (result) return result; }
+  return null;
+};
+// Keep the actual Rust gesture and Skia row callbacks from the routing check.
+(async function checkRendererRevealRouting() {
+  const { createRustLyricsGesture } = require('../lib/rust-lyrics-gesture');
+  const { harness } = require('./check-native-translation-scroll.cjs');
+  for (const backend of ['rust', 'amll-skia', 'spicy-skia']) for (const empty of [false, true]) {
+    let reveals = 0, seeks = 0, selections = 0, hits = 0, hold;
+    const interaction = () => { reveals++; };
+    const reveal = evaluate(revealPressExpression, { handleControlsInteraction: interaction });
+    let tap, longPress;
+    if (backend === 'rust') {
+      let stamp = 0;
+      const gesture = createRustLyricsGesture({
+        now: () => stamp,
+        shouldRevealTap: evaluate(callback('shouldRevealRustTap'), {
+          screenHeight: 1000, screenOriginY: { current: 0 }, controlsTarget: { get: () => 0 },
+          isLandscapeRef: { current: false }, fullscreenAlbumModeRef: { current: false },
+        }),
+        hitTest: () => { hits++; return empty ? -1 : 0; }, scrollBy() {},
+        setFollowing() {}, tapEnabled: () => true, onAutoFollowChange() {}, onUserInteraction: interaction,
+        onLinePress: () => seeks++, onLineLongPress: () => selections++,
+        setTimer: fn => { hold = fn; return 1; }, clearTimer() {},
+      });
+      tap = async fraction => { gesture.grant(0, 0, fraction * 1000); await Promise.resolve(); await Promise.resolve(); gesture.release(); await Promise.resolve(); };
+      longPress = async fraction => { gesture.grant(0, 0, fraction * 1000); stamp += 540; await Promise.resolve(); await Promise.resolve(); hold?.(); gesture.release(); };
+    } else {
+      const h = harness(backend.split('-')[0], 'flash');
+      h.render({ tapToSeekEnabled: true, onUserInteraction: interaction, onLinePress: () => seeks++, onLineLongPress: () => selections++ });
+      const list = findRenderedNode(h.treeSnapshot(), 'FlashList');
+      const row = h.row();
+      const handlers = list.props.renderItem({ item: row }).props;
+      tap = () => { hits++; if (!empty) handlers.onPress(row); };
+      longPress = () => { hits++; if (!empty) handlers.onLongPress(row); };
+    }
+    const route = async (fraction, handler) => {
+      if (backend === 'rust') await handler(fraction);
+      else if (fraction >= parseFloat(style('controlsRevealZone').top) / 100) reveal();
+      else await handler();
+    };
+    for (const fraction of [.6, .6001, .9]) { await route(fraction, tap); await route(fraction, longPress); }
+    assert.deepEqual([reveals, seeks, selections, hits], [backend === 'rust' ? 3 : 6, 0, 0, 0], `${backend}/${empty}: bottom touches cannot reach lyric handlers`);
+    await route(.5999, tap); await route(.5999, longPress);
+    assert.equal(hits, 2, 'coordinates above the boundary still reach the renderer handlers');
+    assert.equal(seeks, empty ? 0 : 1);
+    assert.equal(selections, empty ? 0 : 1);
+  }
+  console.log('Controls reveal routing passed for Rust, AMLL Skia, and Spicy Skia with populated and empty lyrics.');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
 assert.match(source, /controlsProgress=\{controlsStageProgress\}\s+controlsCoverage=\{controlsCoverage\}/);
 assert.match(source, /controlsProgress=\{controlsProgress\}\s+controlsCoverage=\{controlsCoverage\}/);
 assert.ok(ts.isJsxFragment(dockComponent.attributes.properties.find(p => p.name?.text === 'fullscreenActions').initializer.expression), 'portrait always supplies fullscreen actions');
@@ -798,7 +859,7 @@ const guardContext = {
   interactionAllowed: timelineInput, interactionCoverage: inputCoverageShared, controlsTouchIsCovered, Math, trackWidth: 200,
   isScrubbingShared: scrubActive, scrubProgress: { value: 0 }, trackScaleY: { value: 1 },
   lastScrubJsCallAt: { value: 0 }, pendingSeekPositionMsShared: { value: null }, maxDuration: 100000,
-  scrubEpoch: { value: null }, seekEpoch: 1,
+  scrubEpoch: { value: null }, scrubSequence: { value: 0 }, seekEpoch: 1,
   onUserInteraction: () => {}, setIsScrubbing: () => {}, flushScrubPreview: () => previews++,
   finishScrub: () => seeks++, cancelScrub: () => cancellations++,
   runOnJS: fn => fn, withTiming: value => value,
@@ -870,13 +931,16 @@ for (const scenario of ['normal', 'restoring', 'empty']) for (const bottomInset 
     controlsOpacity: h.geometry, dockTop: { value: 844 },
     dockLayout: { current: { y: 844, childY: 0 } },
     fullscreenAlbumModeRef: { current: false }, albumArtworkMorphingRef: { current: false },
+    fullscreenAlbumProgress: { get: () => 0 }, FULLSCREEN_LYRICS_HIDE_PROGRESS: 0.32,
     setControlsDockHeight: value => { context.controlsDockHeight = value; },
     setFullscreenAlbumMode: value => { context.fullscreenAlbumModeRef.current = value; },
     setAlbumArtworkMorphing: value => { context.albumArtworkMorphingRef.current = value; },
-    setScrubPreviewPositionMs: () => {}, setTopBarMounted: () => {},
+    setAlbumLyricsParked: () => {}, setScrubPreviewPositionMs: () => {}, setTopBarMounted: () => {},
+    cancelAlbumWake() {}, pendingAlbumWake: { current: null }, wakeDrawSupported: false,
     usePlayerTourStore: { getState: () => ({ advance() {} }) },
     showControls: () => { h.context.fullscreenAlbumModeRef.current = true; h.animate(true); },
   };
+  if (declarations.revealLyrics) context.revealLyrics = evaluate(callback('revealLyrics'), context);
   const measure = evaluate(callback('handleControlsDockLayout'), context);
   const enter = evaluate(callback('handleShowFullscreenAlbum'), context);
   const leave = evaluate(callback('handleShowLyrics'), context);

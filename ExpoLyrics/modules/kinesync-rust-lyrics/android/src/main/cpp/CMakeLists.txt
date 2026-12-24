@@ -36,4 +36,5 @@ add_custom_command(TARGET kinesync_rust_lyrics PRE_LINK
   VERBATIM)
 
 # 16 KB page alignment for Android 15+.
-target_link_options(kinesync_rust_lyrics PRIVATE -Wl,-z,max-page-size=16384)
+target_link_options(kinesync_rust_lyrics PRIVATE -Wl,-z,max-page-size=16384
+  -Wl,-u,kr_dev_tuning_available -Wl,-u,kr_apply_dev_tuning)

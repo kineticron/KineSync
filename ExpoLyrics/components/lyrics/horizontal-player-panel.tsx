@@ -2,7 +2,12 @@ import Ionicons from "@react-native-vector-icons/ionicons";
 import { BlurView } from "expo-blur";
 import { Image } from 'expo-image';
 import { memo, useState, type ReactNode } from "react";
-import { StyleSheet, View } from "react-native";
+import {
+  // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- the artwork reveal uses the React Native responder
+  Pressable,
+  StyleSheet,
+  View,
+} from "react-native";
 import Reanimated, {
   FadeIn,
   FadeOut,
@@ -70,25 +75,24 @@ export const HorizontalPlayerPanel = memo(function HorizontalPlayerPanel({
 
   return (
     <View style={[styles.box, { width: artworkSize }]} onLayout={event => setPanelHeight(event.nativeEvent.layout.height)}>
-      <NativeTouchable
-        style={[
-          styles.artworkPressable,
-          { width: coverSize, height: coverSize },
-        ]}
-        onPress={onArtworkPress}
-        accessibilityRole="button"
-        accessibilityLabel="Show playback controls"
-      >
-        {artworkUrl ? (
-          <AnimatedBridgedArtwork
-            staticUri={artworkUrl}
-            animatedUri={animatedArtworkUrl}
-            active={artworkActive}
-            style={styles.artwork}
-          />
-        ) : (
-          <Image source={require('@/assets/images/R.png')} style={styles.artwork} contentFit="cover" />
-        )}
+      <View style={[styles.artworkFrame, { width: coverSize, height: coverSize }]}>
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onArtworkPress}
+          accessibilityRole="button"
+          accessibilityLabel={controlsOverlayVisible ? "Hide playback controls" : "Show playback controls"}
+        >
+          {artworkUrl ? (
+            <AnimatedBridgedArtwork
+              staticUri={artworkUrl}
+              animatedUri={animatedArtworkUrl}
+              active={artworkActive}
+              style={styles.artwork}
+            />
+          ) : (
+            <Image source={require('@/assets/images/R.png')} style={styles.artwork} contentFit="cover" />
+          )}
+        </Pressable>
 
         {controlsOverlayVisible ? (
           <Reanimated.View
@@ -109,7 +113,7 @@ export const HorizontalPlayerPanel = memo(function HorizontalPlayerPanel({
             </View>
           </Reanimated.View>
         ) : null}
-      </NativeTouchable>
+      </View>
 
       <View style={styles.metaSection} onLayout={event => setMetadataHeight(event.nativeEvent.layout.height)}>
         <MarqueeText style={styles.title}>{title}</MarqueeText>
@@ -171,7 +175,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     gap: 8,
   },
-  artworkPressable: {
+  artworkFrame: {
     alignSelf: "center",
     flexShrink: 0,
     borderRadius: 18,

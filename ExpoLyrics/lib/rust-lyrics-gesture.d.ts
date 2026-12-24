@@ -8,15 +8,18 @@ export type RustLyricsGesture = {
   grant(y: number, x?: number, pageY?: number): void;
   move(dy: number, dx?: number): void;
   release(): void;
-  terminate(): void;
+  terminate(restoreInterruptedFollow?: () => void): void;
   isActive(): boolean;
   readonly token: number;
 };
 export function createRustLyricsGesture(options: {
-  hitTest: (y: number, x: number) => number | Promise<number>;
+  hitTest: (y: number, x: number) => number | { unavailable: true } | Promise<number | { unavailable: true }>;
   scrollBy: (dy: number) => void;
   fling: (velocity: number) => void;
   setFollowing: (following: boolean) => void;
+  followIntent?: () => boolean;
+  followOwnership?: () => number;
+  restoreUnavailableFollow?: () => void;
   tapEnabled: () => boolean;
   shouldRevealTap?: (pageY: number) => boolean;
   reserveTouchEpoch?: () => void;

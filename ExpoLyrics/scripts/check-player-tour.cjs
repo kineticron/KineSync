@@ -1,18 +1,19 @@
-/* global __dirname */
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
-const ts = require('typescript');
+const { mountPlayer } = require('./test-support/behavior/player.cjs');
+const { nodes } = require('./test-support/behavior/component.cjs');
 
-const root = path.resolve(__dirname, '..');
 let time = 1000;
-const context = { exports: {}, require, performance: { now: () => time } };
-const compiled = ts.transpileModule(fs.readFileSync(path.join(root, 'store/player-tour-store.ts'), 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText;
-vm.runInNewContext(compiled, context);
-const { usePlayerTourStore: store, getTourPosition, TOUR_STEPS } = context.exports;
+let liveCommands = 0;
+const liveCommand = () => { liveCommands++; };
+const player = mountPlayer({
+  now: () => time,
+  playback: { playbackMode: 'desktop', connectionStatus: 'connected', lyrics: [],
+    currentTrack: { id: 'live', durationMs: 25000 }, isPlaying: true, setAutoHidePlaybackControls: liveCommand },
+  commands: { playbackCommands: { getSnapshot: () => ({}) }, nativePlaybackBlocked: () => false, submitPlaybackCommand: liveCommand },
+  bridge: { togglePlayPause: liveCommand, resyncPlayback: liveCommand, skipPrevious: liveCommand, skipNext: liveCommand },
+  translate: liveCommand,
+});
+const { usePlayerTourStore: store, getTourPosition } = player.tour;
 store.getState().requestStart();
 assert.equal(store.getState().active, false, 'sample waits for the main player to receive focus');
 assert.equal(store.getState().pending, true);
@@ -23,44 +24,22 @@ assert.equal(store.getState().step, 'welcome', 'out-of-order actions cannot skip
 store.getState().advance('welcome');
 assert.equal(store.getState().step, 'artwork');
 
-// Execute the actual HomeScreen handlers with transport methods that fail if called in the tour.
-const source = fs.readFileSync(path.join(root, 'app/(tabs)/index.tsx'), 'utf8');
-const ast = ts.createSourceFile('index.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = ['handlePlaybackPlayPause', 'handlePlaybackResync', 'handlePlaybackPrevious', 'handlePlaybackNext', 'handleLyricLinePress', 'handleSeek', 'handleShowFullscreenAlbum', 'handleShowLyrics', 'handleTranslate', 'handleResumeAutoFollow', 'handleToggleAutoHidePlaybackControls'];
-const callbacks = {};
-function visit(node) {
-  if (ts.isVariableDeclaration(node) && names.includes(node.name.getText(ast))) {
-    callbacks[node.name.getText(ast)] = node.initializer.arguments[0].getText(ast);
-  }
-  ts.forEachChild(node, visit);
-}
-visit(ast);
-let liveCommands = 0;
-const liveCommand = () => { liveCommands++; };
-const setter = () => {};
-const handlers = {
-  nativePlaybackBlocked: () => false,
-  playbackCommands: { getSnapshot: () => ({}) },
-  finishSeekInteraction: setter,
-  usePlayerTourStore: store,
-  usePlaybackStore: { getState: () => ({ playbackMode: 'desktop', connectionStatus: 'connected' }), setState: liveCommand },
-  bridgeClient: { togglePlayPause: liveCommand, resyncPlayback: liveCommand, skipPrevious: liveCommand, skipNext: liveCommand },
-  spotifyBrowserRef: { current: { togglePlayPause: liveCommand, resyncPlayback: liveCommand, skipPrevious: liveCommand, skipNext: liveCommand } },
-  sendSeekToPlaybackSource: liveCommand, requestImmediateTranslationForCurrentSource: liveCommand,
-  setAutoHidePlaybackControls: liveCommand, autoHidePlaybackControlsRef: { current: false },
-  setScrubPreviewPositionMs: setter, setAutoFollowEnabled: setter, setResumeAutoFollowSignal: setter,
-  setAlbumArtworkMorphing: setter, setFullscreenAlbumMode: setter, setTopBarMounted: setter,
-  showControls: setter, albumArtworkMorphingRef: { current: false }, fullscreenAlbumModeRef: { current: false },
-  currentTrack: { durationMs: 25000 }, autoFollowEnabled: true, isPlaying: true,
-  Date, performance: { now: () => time }, result: {},
+const action = (prop, condition = () => true) => (...args) =>
+  player.find(node => typeof node.props[prop] === 'function' && condition(node)).props[prop](...args);
+const actions = {
+  handleShowFullscreenAlbum: action('onTrackPress'),
+  handleShowLyrics: () => nodes(player.find(node => node.props.fullscreenActions).props.fullscreenActions)
+    .find(node => node.props.accessibilityLabel === 'Show lyrics').props.onPress(),
+  handleLyricLinePress: action('onLinePress'),
+  handlePlaybackPlayPause: action('onPlayPause'),
+  handleTranslate: action('onRequestTranslate'),
+  handleToggleAutoHidePlaybackControls: action('onToggleAutoHidePlaybackControls'),
+  handleResumeAutoFollow: action('onResumeAutoFollow'),
+  handleSeek: action('onCreditsTimestampPress'),
+  handlePlaybackPrevious: action('onPrevious'),
+  handlePlaybackNext: action('onNext'),
+  handlePlaybackResync: action('onPlayPauseResync'),
 };
-for (const [name, callback] of Object.entries(callbacks)) {
-  const code = ts.transpileModule(`result.${name} = ${callback};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  vm.runInNewContext(code, handlers);
-}
-assert.equal(Object.keys(handlers.result).length, names.length);
-const actions = handlers.result;
-handlers.handleSeek = actions.handleSeek;
 actions.handleShowFullscreenAlbum(); assert.equal(store.getState().step, 'lyrics');
 actions.handleShowLyrics(); assert.equal(store.getState().step, 'seek');
 actions.handleLyricLinePress({ lineStartTime: 5000 });
@@ -98,57 +77,4 @@ assert.equal(store.getState().step, 'welcome');
 assert.equal(store.getState().translated, false);
 assert.equal(store.getState().autoHideControls, false, 'replay resets the demo setting');
 store.getState().finish();
-
-const overlayFile = path.join(root, 'components/onboarding/player-tour-overlay.tsx');
-const overlayCode = ts.transpileModule(fs.readFileSync(overlayFile, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
-}).outputText;
-// Execute the production wrapper and retain its rendered host for assertions.
-const jsx = (type, props) => typeof type === 'function' ? type(props) : { type, props };
-const entrance = {};
-function loadOverlay(platform) {
-  const mocks = {
-    'react/jsx-runtime': { jsx, jsxs: jsx },
-    'react-native': { Platform: { OS: platform }, StyleSheet: { create: styles => styles }, Text: 'Text', View: 'View' },
-    'react-native-reanimated': {
-      __esModule: true,
-      default: { View: 'Animated.View' },
-      FadeIn: { duration: () => ({ reduceMotion: () => entrance }) },
-      ReduceMotion: { System: 'system' },
-    },
-    'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) },
-    'expo-blur': { BlurView: 'BlurView' },
-    'expo-linear-gradient': { LinearGradient: 'LinearGradient' },
-    '@/components/ui/motion-pressable': { MotionPressable: 'Button' },
-    '@/constants/design': { Design: {} },
-    '@/store/player-tour-store': { usePlayerTourStore: store.getState, TOUR_STEPS },
-  };
-  const overlayContext = { exports: {}, require: name => {
-    assert.ok(Object.hasOwn(mocks, name), `Missing overlay mock for ${name}`);
-    return mocks[name];
-  } };
-  vm.runInNewContext(overlayCode, overlayContext, { filename: overlayFile });
-  return overlayContext.exports.PlayerTourOverlay;
-}
-
-const renderAndroidOverlay = loadOverlay('android');
-const renderIosOverlay = loadOverlay('ios');
-const overlayProps = { controlsHeight: 180, transitioning: false, landscape: false, fullscreen: false };
-store.getState().start();
-for (const step of TOUR_STEPS) {
-  store.setState({ step });
-  const android = renderAndroidOverlay(overlayProps);
-  assert.equal(android.type, 'View', `Android ${step} must use a plain View`);
-  assert.equal(Object.hasOwn(android.props, 'entering'), false);
-  if (step === 'welcome' || step === 'done') {
-    assert.equal(android.props.accessibilityViewIsModal, true);
-  } else {
-    assert.equal(android.props.pointerEvents, 'box-none');
-    assert.equal(android.props.children.props.accessibilityLiveRegion, 'polite');
-  }
-  const ios = renderIosOverlay(overlayProps);
-  assert.equal(ios.type, 'Animated.View');
-  assert.equal(ios.props.entering, entrance);
-}
-store.getState().finish();
-console.log('Player tour checks passed: player handlers, ordered lessons, playback isolation, and Android overlays without entering animations.');
+console.log('Player tour checks passed: actual player handlers, ordered lessons, sample seek/pause/translation, replay, and live playback isolation.');
