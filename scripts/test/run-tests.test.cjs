@@ -102,7 +102,7 @@ const legacyMobileDefault = [
 ];
 const manifest = require('../test-manifest.json');
 
-test('the mobile manifest matches the legacy default command and all its named-script leaves', () => {
+test('the mobile manifest preserves legacy commands and adds the release-template regression', () => {
   const { scripts } = require('../../ExpoLyrics/package.json');
   function expand(command) {
     return command.split(/\s*&&\s*/).flatMap(part => {
@@ -118,7 +118,10 @@ test('the mobile manifest matches the legacy default command and all its named-s
       return [tokens.slice(1).map(token => token.startsWith('./') ? posix.normalize(token) : token)];
     });
   }
-  const commands = legacyMobileDefault.flatMap(expand);
+  const commands = [
+    ...legacyMobileDefault.flatMap(expand),
+    ['--test', 'scripts/test-release-dev-templates.cjs'],
+  ];
   const unique = new Map(commands.map(args => [JSON.stringify(args), { args }]));
   assert.deepEqual(manifest.ExpoLyrics, [...unique.values()]);
 });
