@@ -53,7 +53,7 @@ jobs:
   build-android-apk:
     name: Build signed Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       CACHE_MODE: ${{ inputs.cache_mode || 'normal' }}
       CACHE_EPOCH: ${{ inputs.cache_epoch || 'routine' }}
