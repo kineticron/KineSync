@@ -4,7 +4,7 @@ import { BlurView } from 'expo-blur';
 import { PromotionalBackdrop } from '@/components/ui/promotional-backdrop';
 import { cancelSpotifyLogin, useSpotifySessionStore } from '@/store/spotify-session-store';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   KeyboardAvoidingView,
@@ -158,12 +158,19 @@ async function resetOnboardingCompleted(): Promise<void> {
 const RustDiagnosticsSettings = __DEV__ ? function RustDiagnosticsSettings() {
   const showRustDebugOverlay = usePlaybackStore(s => s.showRustDebugOverlay);
   const setShowRustDebugOverlay = usePlaybackStore(s => s.setShowRustDebugOverlay);
+  // Native JSX here lets Loom hoist templates outside the development guard.
   return <>
     <SettingSection title="Rust diagnostics">
-      <View style={styles.sectionToggle}>
-        <Text style={styles.fieldLabel}>Show Rust debug overlay</Text>
-        <Switch accessibilityLabel="Show Rust debug overlay" value={showRustDebugOverlay} onValueChange={setShowRustDebugOverlay} trackColor={_stableTrackColor1} thumbColor="#FFFFFF" />
-      </View>
+      {createElement(View, { style: styles.sectionToggle },
+        createElement(Text, { style: styles.fieldLabel }, 'Show Rust debug overlay'),
+        createElement(Switch, {
+          accessibilityLabel: 'Show Rust debug overlay',
+          value: showRustDebugOverlay,
+          onValueChange: setShowRustDebugOverlay,
+          trackColor: _stableTrackColor1,
+          thumbColor: '#FFFFFF',
+        }),
+      )}
       <Text style={styles.fieldLabel}>Show status, controls, stats and the FPS strip. Errors are also logged when hidden.</Text>
     </SettingSection>
     <View style={styles.divider} />
@@ -212,27 +219,22 @@ const useTimingDiagnostics = __DEV__ ? function useTimingDiagnostics() {
       setLatencyInput(String(latency));
       setDropRateInput(String(dropRate));
     },
-    panel: <View style={timingStyles?.panel}>
-      <Text style={timingStyles?.title}>Bridge timing (live)</Text>
-      <Text style={timingStyles?.line}>
-        Pipeline: {Math.max(0, Number(bridgeTiming.measuredPipelineMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Forward bias: {Math.max(0, Number(bridgeTiming.estimatedForwardBiasMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Native extrapolation: {bridgeTiming.nativeExtrapolationEnabled ? 'yes' : 'no'}
-      </Text>
-      <Text style={timingStyles?.line}>
-        Raw GSMTC position: {Math.max(0, Number(bridgeTiming.lastRawGsmtcPositionMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Bridge projected: {Math.max(0, Number(bridgeTiming.projectedPositionMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Phone network latency: {Math.max(0, Number(driftOffset || 0))} ms
-      </Text>
-    </View>,
+    // Keep this native tree inside the guarded function, not a hoisted Loom template.
+    panel: createElement(View, { style: timingStyles?.panel },
+      createElement(Text, { style: timingStyles?.title }, 'Bridge timing (live)'),
+      createElement(Text, { style: timingStyles?.line },
+        'Pipeline: ', Math.max(0, Number(bridgeTiming.measuredPipelineMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Forward bias: ', Math.max(0, Number(bridgeTiming.estimatedForwardBiasMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Native extrapolation: ', bridgeTiming.nativeExtrapolationEnabled ? 'yes' : 'no'),
+      createElement(Text, { style: timingStyles?.line },
+        'Raw GSMTC position: ', Math.max(0, Number(bridgeTiming.lastRawGsmtcPositionMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Bridge projected: ', Math.max(0, Number(bridgeTiming.projectedPositionMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Phone network latency: ', Math.max(0, Number(driftOffset || 0)), ' ms'),
+    ),
     fields: <>
       <FieldRow
         label="Simulated Latency"
