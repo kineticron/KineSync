@@ -59,7 +59,8 @@
     {"args":["scripts/check-spotify-restrictions-owner.mjs"]},
     {"args":["--test","scripts/test-native-touch-feedback.cjs"]},
     {"args":["--experimental-strip-types","--test","../tests/rust-frame-trace.test.cjs"]},
-    {"args":["scripts/check-android-frame-metrics.cjs"]}
+    {"args":["scripts/check-android-frame-metrics.cjs"]},
+    {"args":["--test","scripts/test-release-dev-templates.cjs"]}
   ],
   "DesktopBridge": [
     {"args":["--test"],"testDirectory":"test","testSuffix":".test.js"}
