@@ -1,0 +1,68 @@
+export type Theme = {
+  style: 'spicy' | 'amll';
+  size: number;
+  highlight: string;
+  accent: string;
+  dynamic: boolean;
+  tint: string;
+  surrounding: number;
+};
+
+export const presets: Record<string, Theme> = {
+  Tide: { style: 'spicy', size: 100, highlight: '#7CF5D8', accent: '#3FA7FF', tint: '#06202B', dynamic: true, surrounding: 60 },
+  Dusk: { style: 'amll', size: 105, highlight: '#FFB38A', accent: '#FF5E8F', tint: '#2A0F2E', dynamic: false, surrounding: 55 },
+  Moon: { style: 'amll', size: 110, highlight: '#C9D6FF', accent: '#9D8CFF', tint: '#0D1030', dynamic: false, surrounding: 60 },
+  Ember: { style: 'spicy', size: 105, highlight: '#FFD36E', accent: '#FF6B3D', tint: '#24100A', dynamic: true, surrounding: 55 },
+  Orchid: { style: 'amll', size: 100, highlight: '#F5A8FF', accent: '#7BFFB2', tint: '#1A0B24', dynamic: true, surrounding: 65 },
+  Pure: { style: 'spicy', size: 100, highlight: '#F4F1EA', accent: '#E8C872', tint: '#111111', dynamic: false, surrounding: 60 },
+};
+
+export const isHex = (s: string) => /^#[0-9a-f]{6}$/i.test(s);
+export function contrast(a: string, b: string) {
+  function luminance(hex: string) {
+    const [r,g,b] = [1,3,5].map(i => parseInt(hex.slice(i,i+2),16)/255)
+      .map(c => c <= 0.04045 ? c/12.92 : ((c+0.055)/1.055)**2.4);
+    return 0.05 + r*0.2126 + g*0.7152 + b*0.0722;
+  }
+  const ratio = luminance(a)/luminance(b);
+  return Math.max(ratio,1/ratio);
+}
+
+export function encodeTheme(t: Theme) {
+  const color = (v: string) => v === 'album' ? '*' : v.slice(1);
+  return ['KS1','s='+t.style[0],'z='+t.size,'h='+color(t.highlight),'a='+color(t.accent),
+    'd='+Number(t.dynamic),'b='+color(t.tint),'l='+t.surrounding].join(';');
+}
+
+function invalid(): never { throw new Error('Invalid theme code. Copy the entire KS1 code and try again.'); }
+export function decodeTheme(code: string): Theme {
+  if (code.length > 1024) invalid();
+  const [version,...parts] = code.trim().split(';');
+  if (!/^KS[1-9]\d*$/.test(version)) invalid();
+  const t = {...presets.Tide};
+  const seen = new Set<string>();
+  const number = (v: string, lo: number, hi: number) =>
+    /^\d+$/.test(v) && +v >= lo && +v <= hi && +v%5 === 0 ? +v : invalid();
+  for (const part of parts) {
+    const match = /^([a-z]\w*)=([^;\s]+)$/i.exec(part);
+    if (!match) invalid();
+    const [,k,v] = match;
+    if (seen.has(k)) invalid();
+    switch (k) {
+      case 's': t.style = v==='s' ? 'spicy' : v==='a' ? 'amll' : invalid(); break;
+      case 'z': t.size = number(v,80,130); break;
+      case 'l': t.surrounding = number(v,40,75); break;
+      case 'd': t.dynamic = v==='1' ? true : v==='0' ? false : invalid(); break;
+      case 'h': case 'a': case 'b': {
+        const value = '#'+v.toUpperCase();
+        t[k==='h'?'highlight':k==='a'?'accent':'tint'] =
+          v==='*' && k!=='b' ? 'album' : isHex(value) ? value : invalid();
+        break;
+      }
+      default: continue;
+    }
+    seen.add(k);
+  }
+  if (!seen.size) invalid();
+  return t;
+}
