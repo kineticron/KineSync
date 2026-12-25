@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
-const { ABIS, validateReuse } = require('../android-reuse-run.cjs');
+const { ABIS, validateReuse, validateSourceTree, writeDiffSummary } = require('../android-reuse-run.cjs');
 function fixture() {
   const run = { id: 12345, repository: { full_name: 'kineticron/KineSync' },
     head_repository: { full_name: 'kineticron/KineSync' }, head_sha: 'a'.repeat(40),
@@ -20,7 +20,7 @@ function fixture() {
     return run;
   };
   return { run, jobs, artifacts, calls, api,
-    options: { repository: 'kineticron/KineSync', runId: '12345', architecture: 'universal' } };
+    options: { repository: 'kineticron/KineSync', runId: '12345', architecture: 'universal', verifySource: () => {} } };
 }
 test('reuse accepts failed packaging when all four trusted ABI jobs succeeded', async () => {
   const f = fixture();
@@ -128,4 +128,118 @@ test('reused APK variant guard rejects relabeling release and development binari
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, JSON.stringify({ BUILD_VARIANT, debuggable, TEST_ENTRIES, stderr: result.stderr }));
   }
+});
+
+function gitFixture(t) {
+  const os = require('node:os');
+  const { execFileSync } = require('node:child_process');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'android-reuse-tree-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const config = path.join(cwd, 'empty-git-config');
+  fs.writeFileSync(config, '');
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config,
+    GIT_AUTHOR_NAME: 'CI Test', GIT_AUTHOR_EMAIL: 'ci@example.invalid',
+    GIT_COMMITTER_NAME: 'CI Test', GIT_COMMITTER_EMAIL: 'ci@example.invalid' };
+  const git = (...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '--initial-branch=development');
+  const write = (file, content) => {
+    fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), content);
+  };
+  const commit = (file, content) => {
+    write(file, content); git('add', '--all'); git('-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture');
+    return git('rev-parse', 'HEAD');
+  };
+  const source = commit('ExpoLyrics/app/index.tsx', 'export default 1;\n');
+  return { cwd, git, write, commit, source };
+}
+function runWithTree(f, tree, currentSha, reportDiff) {
+  f.run.head_sha = tree.source;
+  for (const artifact of f.artifacts) artifact.workflow_run.head_sha = tree.source;
+  delete f.options.verifySource;
+  Object.assign(f.options, { cwd: tree.cwd, currentSha, reportDiff });
+  return validateReuse(f.api, f.options);
+}
+test('real git accepts identical commits and a CI-only ancestor with a diff summary', async t => {
+  const tree = gitFixture(t);
+  const unchanged = validateSourceTree(tree.source, { cwd: tree.cwd, currentSha: tree.source });
+  assert.equal(unchanged.summary, '(no changes)');
+  const current = tree.commit('scripts/merge-android-apks.py', '# corrected merger\n');
+  const reports = [];
+  const result = await runWithTree(fixture(), tree, current, diff => reports.push(diff));
+  assert.equal(result.commit, tree.source);
+  assert.deepEqual(reports[0].files, ['scripts/merge-android-apks.py']);
+  assert.equal(reports[0].blocked.length, 0);
+  assert.match(reports[0].summary, /merge-android-apks.py/);
+});
+test('real git rejects a valid-looking wrong source SHA even when the run and artifacts agree', async t => {
+  const tree = gitFixture(t), f = fixture();
+  const wrong = 'b'.repeat(40);
+  tree.source = wrong;
+  await assert.rejects(() => runWithTree(f, tree, tree.git('rev-parse', 'HEAD')), /not available/);
+  assert.equal(f.calls.some(url => url.includes('/artifacts?')), false);
+});
+test('real git rejects a non-ancestor source SHA', async t => {
+  const tree = gitFixture(t);
+  const base = tree.source;
+  const current = tree.commit('docs/current.md', 'current\n');
+  tree.git('checkout', '-b', 'other-ci-history', base);
+  tree.source = tree.commit('docs/other.md', 'other\n');
+  tree.git('checkout', 'development');
+  await assert.rejects(() => runWithTree(fixture(), tree, current), /not an ancestor/);
+});
+test('real git rejects an ancestor SHA supplied as the current build instead of HEAD', t => {
+  const tree = gitFixture(t);
+  tree.commit('docs/new.md', 'new\n');
+  assert.throws(() => validateSourceTree(tree.source, { cwd: tree.cwd, currentSha: tree.source }), /checked-out HEAD/);
+});
+test('real git rejects a source run whose diff touches app code and reports the blocked diff', async t => {
+  const tree = gitFixture(t), f = fixture();
+  const current = tree.commit('ExpoLyrics/app/index.tsx', 'export default 2;\n');
+  const reports = [];
+  await assert.rejects(() => runWithTree(f, tree, current, diff => reports.push(diff)), /APK inputs/);
+  assert.deepEqual(reports[0].blocked, ['ExpoLyrics/app/index.tsx']);
+  assert.match(reports[0].summary, /index.tsx/);
+  assert.equal(f.calls.some(url => url.includes('/artifacts?')), false);
+  const summary = path.join(tree.cwd, 'job-summary');
+  writeDiffSummary(summary, reports[0]);
+  assert.match(fs.readFileSync(summary, 'utf8'), /REJECTED[\s\S]*index.tsx/);
+});
+for (const file of [
+  'android/build.gradle', 'ExpoLyrics/modules/native/src/main.cpp',
+  'ExpoLyrics/lib/player.ts', 'ExpoLyrics/assets/cover.png', 'ExpoLyrics/package-lock.json',
+  'native/lyrics-renderer/src/lib.rs', 'native/lyrics-renderer/Cargo.lock',
+  'ExpoLyrics/android/gradle/wrapper/gradle-wrapper.properties', 'ExpoLyrics/app.config.js',
+  'ExpoLyrics/app.json', 'VERSION', 'package.json', 'scripts/build-rust-lyrics-android.sh',
+  'scripts/set-release-version.js', 'docs/native.cpp',
+]) {
+  test('real git fails closed on APK input ' + file, t => {
+    const tree = gitFixture(t);
+    const current = tree.commit(file, 'changed\n');
+    assert.throws(() => validateSourceTree(tree.source, { cwd: tree.cwd, currentSha: current }), /APK inputs/);
+  });
+}
+test('real git does not hide an app deletion as a documentation rename', t => {
+  const tree = gitFixture(t);
+  tree.git('mv', 'ExpoLyrics/app/index.tsx', 'index.md');
+  tree.git('-c', 'commit.gpgsign=false', 'commit', '-m', 'rename');
+  const current = tree.git('rev-parse', 'HEAD');
+  assert.throws(() => validateSourceTree(tree.source, { cwd: tree.cwd, currentSha: current }), /APK inputs/);
+});
+test('diff summary escapes repository-controlled HTML', t => {
+  const tree = gitFixture(t), file = path.join(tree.cwd, 'summary');
+  writeDiffSummary(file, { sourceSha: tree.source, currentSha: tree.source,
+    summary: '<script>alert(1)</script>', blocked: ['<img>'] });
+  const text = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /<script>|<img>/);
+  assert.match(text, /&lt;script&gt;/);
+});
+test('workflow fetches history only for reuse and keeps current SHA binding enabled', () => {
+  const workflow = fs.readFileSync(path.join(__dirname, '../../.github/workflows/android-apk.yml'), 'utf8');
+  const pack = workflow.split('  build-android-apk:\n')[1].split('  publish-android-apk:\n')[0];
+  assert.ok(pack.includes("fetch-depth: $" + "{{ inputs.reuse_run_id != '' && '0' || '1' }}"));
+  const script = fs.readFileSync(path.join(__dirname, '../android-reuse-run.cjs'), 'utf8');
+  assert.match(script, /currentSha: process.env.GITHUB_SHA/);
+  assert.match(script, /reportDiff: diff => writeDiffSummary/);
 });

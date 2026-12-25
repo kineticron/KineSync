@@ -3,7 +3,58 @@ const fs = require('node:fs');
 const ABIS = ['armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'];
 const WORKFLOW = '.github/workflows/android-apk.yml';
 
-async function validateReuse(api, { repository, runId, architecture }) {
+const { execFileSync } = require('node:child_process');
+
+function ciOnlyPath(file) {
+  // Default deny. Build/prebuild/version scripts are APK inputs, not generic CI exceptions.
+  return file.startsWith('.github/workflows/')
+    || file.startsWith('scripts/test/')
+    || /^docs\/.*\.(md|txt|rst|png|jpg|jpeg|svg)$/i.test(file)
+    || /^[^/]+\.md$/i.test(file)
+    || ['scripts/android-reuse-run.cjs', 'scripts/merge-android-apks.py'].includes(file);
+}
+
+function validateSourceTree(sourceSha, { currentSha, cwd = process.cwd(), reportDiff = () => {} }) {
+  if (!/^[0-9a-f]{40}$/.test(sourceSha || '') || !/^[0-9a-f]{40}$/.test(currentSha || '')) {
+    throw new Error('Source and current commit must be full SHA values');
+  }
+  const git = args => execFileSync('git', args, { cwd, encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  for (const sha of [sourceSha, currentSha]) {
+    let resolved;
+    try { resolved = git(['rev-parse', '--verify', sha + '^{commit}']).trim(); }
+    catch { throw new Error('Commit is not available in checkout: ' + sha); }
+    if (resolved !== sha) throw new Error('Commit resolution mismatch: ' + sha);
+  }
+  if (git(['rev-parse', 'HEAD']).trim() !== currentSha) {
+    throw new Error('Current build SHA does not match checked-out HEAD');
+  }
+  try { git(['merge-base', '--is-ancestor', sourceSha, currentSha]); }
+  catch { throw new Error('Source commit is not an ancestor of the current build'); }
+  const args = ['--no-ext-diff', '--no-textconv', '--no-renames', sourceSha, currentSha, '--'];
+  const files = git(['diff', '--name-only', '-z', ...args]).split('\0').filter(Boolean);
+  const summary = git(['diff', '--stat', ...args]).trim() || '(no changes)';
+  const blocked = files.filter(file => !ciOnlyPath(file));
+  reportDiff({ sourceSha, currentSha, files, summary, blocked });
+  if (blocked.length) {
+    throw new Error('Source diff touches APK inputs or unapproved paths: ' + blocked.map(JSON.stringify).join(', '));
+  }
+  return { sourceSha, currentSha, files, summary };
+}
+
+function writeDiffSummary(file, diff) {
+  const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  fs.appendFileSync(file,
+    '### Android reuse content comparison\n\nSource ' + diff.sourceSha + '\n\nCurrent ' + diff.currentSha
+    + '\n\nSource is an ancestor of the checked-out build. Diff result is '
+    + (diff.blocked.length ? 'REJECTED' : 'CI/docs/tests only')
+    + '.\n\n<pre>' + escape(diff.summary) + '</pre>\n\n'
+    + (diff.blocked.length ? 'Blocked paths\n\n<pre>' + escape(diff.blocked.join('\n')) + '</pre>\n\n' : ''));
+}
+
+
+async function validateReuse(api, { repository, runId, architecture, currentSha, cwd,
+  verifySource = validateSourceTree, reportDiff }) {
   if (!/^[1-9][0-9]*$/.test(runId || '')) throw new Error('reuse_run_id must be a positive integer');
   if (architecture !== 'universal') throw new Error('reuse_run_id requires universal architecture');
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository || '')) throw new Error('Invalid repository');
@@ -21,6 +72,7 @@ async function validateReuse(api, { repository, runId, architecture }) {
     throw new Error('Source run must be completed and trusted (push or workflow_dispatch)');
   }
   if (!/^[0-9a-f]{40}$/.test(run.head_sha)) throw new Error('Invalid source commit');
+  await verifySource(run.head_sha, { currentSha, cwd, reportDiff });
   async function list(resource, field, query = '') {
     const values = [];
     for (let page = 1; page <= 100; page++) {
@@ -70,6 +122,8 @@ async function main() {
     repository: process.env.GITHUB_REPOSITORY,
     runId: process.env.REUSE_RUN_ID,
     architecture: process.env.BUILD_ARCHITECTURE,
+    currentSha: process.env.GITHUB_SHA,
+    reportDiff: diff => writeDiffSummary(process.env.GITHUB_STEP_SUMMARY, diff),
   });
   fs.appendFileSync(process.env.GITHUB_OUTPUT,
     'run_id=' + source.runId + '\ncommit=' + source.commit
@@ -80,5 +134,5 @@ async function main() {
     + '\n\nThese are source-run binaries. Current-checkout JS and assets are not rebuilt.'
     + '\n\nCurrent strict merge, signing, alignment and signature checks still apply.\n');
 }
-module.exports = { validateReuse, ABIS };
+module.exports = { validateReuse, validateSourceTree, writeDiffSummary, ABIS };
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
