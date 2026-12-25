@@ -25,6 +25,14 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
+      - name: Install YAML parser for reuse regression tests
+        run: |
+          set -euo pipefail
+          parser_home="${RUNNER_TEMP}/android-reuse-python"
+          python3 -m venv "${parser_home}"
+          "${parser_home}/bin/python" -m pip install --disable-pip-version-check --no-deps 'PyYAML==6.0.5'
+          echo "REUSE_RECIPE_PYTHON=${parser_home}/bin/python" >> "$GITHUB_ENV"
+
       - name: Check documentation, versions, and workflow policy
         run: |
           node scripts/check-repository.cjs

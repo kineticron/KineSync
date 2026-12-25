@@ -6,12 +6,10 @@ const WORKFLOW = '.github/workflows/android-apk.yml';
 const { execFileSync } = require('node:child_process');
 
 function ciOnlyPath(file) {
-  // Default deny. Build/prebuild/version scripts are APK inputs, not generic CI exceptions.
-  return file.startsWith('.github/workflows/')
-    || file.startsWith('scripts/test/')
+  // Default deny. All scripts/action trees are frozen conservatively as producer inputs.
+  return /^\.github\/workflows\/.*\.ya?ml$/.test(file)
     || /^docs\/.*\.(md|txt|rst|png|jpg|jpeg|svg)$/i.test(file)
-    || /^[^/]+\.md$/i.test(file)
-    || ['scripts/android-reuse-run.cjs', 'scripts/merge-android-apks.py'].includes(file);
+    || /^[^/]+\.md$/i.test(file);
 }
 
 function validateSourceTree(sourceSha, { currentSha, cwd = process.cwd(), reportDiff = () => {} }) {
@@ -35,9 +33,22 @@ function validateSourceTree(sourceSha, { currentSha, cwd = process.cwd(), report
   const files = git(['diff', '--name-only', '-z', ...args]).split('\0').filter(Boolean);
   const summary = git(['diff', '--stat', ...args]).trim() || '(no changes)';
   const blocked = files.filter(file => !ciOnlyPath(file));
-  reportDiff({ sourceSha, currentSha, files, summary, blocked });
+  let recipeError;
+  if (!blocked.length) {
+    try {
+      execFileSync(process.env.REUSE_RECIPE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+        [require('node:path').join(__dirname, 'android-reuse-recipe.py'), sourceSha, currentSha],
+        { cwd, encoding: 'utf8', timeout: 120000, maxBuffer: 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      recipeError = String(error.stderr || error.message).trim();
+      blocked.push(WORKFLOW + ' (producer recipe or dependency validation failed)');
+    }
+  }
+  reportDiff({ sourceSha, currentSha, files, summary, blocked, recipeError });
   if (blocked.length) {
-    throw new Error('Source diff touches APK inputs or unapproved paths: ' + blocked.map(JSON.stringify).join(', '));
+    throw new Error('Source diff touches APK inputs or unapproved paths: ' + blocked.map(JSON.stringify).join(', ')
+      + (recipeError ? '\n' + recipeError : ''));
   }
   return { sourceSha, currentSha, files, summary };
 }
@@ -47,9 +58,10 @@ function writeDiffSummary(file, diff) {
   fs.appendFileSync(file,
     '### Android reuse content comparison\n\nSource ' + diff.sourceSha + '\n\nCurrent ' + diff.currentSha
     + '\n\nSource is an ancestor of the checked-out build. Diff result is '
-    + (diff.blocked.length ? 'REJECTED' : 'CI/docs/tests only')
+    + (diff.blocked.length ? 'REJECTED' : 'CI/docs only, producer recipe unchanged')
     + '.\n\n<pre>' + escape(diff.summary) + '</pre>\n\n'
-    + (diff.blocked.length ? 'Blocked paths\n\n<pre>' + escape(diff.blocked.join('\n')) + '</pre>\n\n' : ''));
+    + (diff.blocked.length ? 'Blocked paths\n\n<pre>' + escape(diff.blocked.join('\n')) + '</pre>\n\n' : '')
+    + (diff.recipeError ? 'Recipe validation\n\n<pre>' + escape(diff.recipeError) + '</pre>\n\n' : ''));
 }
 
 

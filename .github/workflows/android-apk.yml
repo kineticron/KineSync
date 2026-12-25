@@ -556,6 +556,15 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Install Android reuse YAML parser
+        if: inputs.reuse_run_id != ''
+        run: |
+          set -euo pipefail
+          parser_home="${RUNNER_TEMP}/android-reuse-python"
+          python3 -m venv "${parser_home}"
+          "${parser_home}/bin/python" -m pip install --disable-pip-version-check --no-deps 'PyYAML==6.0.5'
+          echo "REUSE_RECIPE_PYTHON=${parser_home}/bin/python" >> "$GITHUB_ENV"
+
       - name: Validate reused Android run
         id: reuse
         if: inputs.reuse_run_id != ''
