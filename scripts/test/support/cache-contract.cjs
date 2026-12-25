@@ -16,11 +16,15 @@ function assertShellCleanup(step, targets) {
   // Accept only a single rm command with fixed variable/path operands.
   // Substitute a shell function for rm so the probe never deletes files.
   assert.match(command ?? '', /^rm -r?f -- "(?:\$[A-Z_]+|\$\{[A-Z_]+:\?\})(?:\/[\w./-]+)?"(?:\/[\w./-]+\*?)?(?: "(?:\$[A-Z_]+|\$\{[A-Z_]+:\?\})(?:\/[\w./-]+)?")*$/);
-  const env = Object.fromEntries([
+  const envKeys = [
     'CARGO_HOME', 'CARGO_TARGET_DIR', 'GRADLE_USER_HOME', 'CP_CACHE_DIR', 'DERIVED_DATA_PATH',
-  ].map(name => [name, `/fixture/${name}`]));
-  const result = spawnSync('bash', ['--noprofile', '--norc', '-c',
-    `set -u\nrm() { printf '%s\\n' "$@"; }\n${command}`], { env, encoding: 'utf8' });
+  ];
+  const env = Object.fromEntries(envKeys.map(name => [name, `/fixture/${name}`]));
+  if (process.platform === 'win32') env.WSLENV = envKeys.join(':');
+  // Feed the script over stdin so WSL bash.exe preserves newlines and receives fixture env vars via WSLENV.
+  const result = spawnSync('bash', ['--noprofile', '--norc', '-s'], {
+    env, input: `set -u\nrm() { printf '%s\\n' "$@"; }\n${command}\n`, encoding: 'utf8',
+  });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n').slice(2), targets);
 }
