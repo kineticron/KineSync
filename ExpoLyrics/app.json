@@ -2,7 +2,7 @@
   "expo": {
     "name": "KineSync",
     "slug": "KineSync",
-    "version": "1.3.1",
+    "version": "1.3.2",
     "orientation": "default",
     "icon": "./assets/images/R.png",
     "scheme": "expolyrics",
@@ -23,7 +23,7 @@
           "audio"
         ]
       },
-      "buildNumber": "107"
+      "buildNumber": "108"
     },
     "android": {
       "blockedPermissions": [
@@ -39,7 +39,7 @@
       },
       "predictiveBackGestureEnabled": false,
       "package": "dev.kineticron.KineSync",
-      "versionCode": 107
+      "versionCode": 108
     },
     "web": {
       "output": "static",
