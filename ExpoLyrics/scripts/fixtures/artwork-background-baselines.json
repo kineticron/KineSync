@@ -1,0 +1,18 @@
+{
+  "3e2ba41": {
+    "file": "artwork-background-3e2ba4169655bcf7ed8d5de0a0a39499de43dddb.tsx.txt",
+    "sha256": "50bf8f7d8e9b24286802d3993b76904ddc0bcfdeedca53225632ba2db39e3ea6",
+    "sourceCommit": "3e2ba4169655bcf7ed8d5de0a0a39499de43dddb",
+    "sourcePath": "ExpoLyrics/components/lyrics/artwork-background.tsx",
+    "gitBlob": "075d918e21b6b321d7cf9eec1c1aa0fc43841ded",
+    "bytes": 8114
+  },
+  "c0c27dc": {
+    "file": "artwork-background-c0c27dc5264e2744039acf143f16f6defc88c226.tsx.txt",
+    "sha256": "882c3d34873e124d8fd308f3af1c4ada831afdc3a94197e7bb3688353efd582e",
+    "sourceCommit": "c0c27dc5264e2744039acf143f16f6defc88c226",
+    "sourcePath": "ExpoLyrics/components/lyrics/artwork-background.tsx",
+    "gitBlob": "8e79f2d97a16ffffee399e2596b6f985192ad6eb",
+    "bytes": 8890
+  }
+}

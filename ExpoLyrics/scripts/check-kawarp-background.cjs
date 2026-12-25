@@ -191,9 +191,18 @@ function checkInstalledMeasurementLifecycle() {
   ref = undefined;
   useFrameCallback(callback, true); effect(); assert.equal(active, true);
   useFrameCallback(callback, true); effect(); assert.equal(active, true);
+  // Deleted branch commits are byte-exact fixtures, not optional historical checks.
+  const baselines = require('./fixtures/artwork-background-baselines.json');
+  const { createHash } = require('node:crypto');
   for (const revision of ['cee7439', '3e2ba41', '9b6ee5c', 'c0c27dc', 'b6dd6eb', 'WORKTREE']) {
+    const baseline = baselines[revision];
     const source = revision === 'WORKTREE' ? fs.readFileSync(path.join(root, 'components/lyrics/artwork-background.tsx'), 'utf8')
+      : baseline ? fs.readFileSync(path.join(__dirname, 'fixtures', baseline.file), 'utf8')
       : execFileSync('git', ['show', `${revision}:ExpoLyrics/components/lyrics/artwork-background.tsx`], { cwd: root, encoding: 'utf8' });
+    if (baseline) {
+      assert.equal(createHash('sha256').update(source).digest('hex'), baseline.sha256,
+        `Historical background fixture ${revision} must retain its exact source bytes`);
+    }
     for (const fast of [false, true]) {
       assert.ok(!source.includes('fastLoading'), 'Background does not branch on Fast');
       const conditional = source.includes('onSize={visible ? canvasSize : undefined}');
