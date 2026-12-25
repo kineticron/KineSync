@@ -322,8 +322,12 @@ jobs:
           # all runner CPUs for the active ABI.
           if [[ "${BUILD_VARIANT}" == "development" ]]; then
             gradle_task=assembleDebug
+            gradle_args=()
           else
             gradle_task=assembleRelease
+            # RN otherwise embeds each runner's IP in resources.arsc, breaking
+            # byte-identical shared resources across the ABI APKs.
+            gradle_args=("-PreactNativeDevServerIp=localhost")
           fi
           export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
           echo "=== Gradle start $(date -u +%Y-%m-%dT%H:%M:%SZ) abi=${RUST_ANDROID_ABIS} cpus=${CMAKE_BUILD_PARALLEL_LEVEL} ==="
@@ -331,7 +335,7 @@ jobs:
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           (cd android && ./gradlew --no-daemon --stacktrace --max-workers=1 \
             '-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g' \
-            "-PreactNativeArchitectures=${RUST_ANDROID_ABIS}" "${gradle_task}")
+            "-PreactNativeArchitectures=${RUST_ANDROID_ABIS}" "${gradle_args[@]}" "${gradle_task}")
           echo "=== Gradle end $(date -u +%Y-%m-%dT%H:%M:%SZ) abi=${RUST_ANDROID_ABIS} ==="
           free -h
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"

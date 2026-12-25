@@ -198,3 +198,39 @@ test('android-apk workflow splits universal builds by ABI, pre-installs CMake, a
     assert.ok(saveIdx > uploadIdx, `${saveStep} must run after Upload APK artifact`);
   }
 });
+
+
+test('Android CI pins the release dev-server IP without overriding development discovery', () => {
+  const buildStep = workflow.slice(workflow.indexOf('      - name: Build single-ABI Android APK'));
+  const selection = buildStep.match(/^          if \[\[ "\$\{BUILD_VARIANT\}" == "development" \]\]; then\n[\s\S]*?^          fi$/m);
+  const invocation = buildStep.match(/^          \(cd android && \.\/gradlew[\s\S]*?\)\s*$/m);
+  assert.ok(selection, 'expected the build variant selection');
+  assert.ok(invocation, 'expected the actual Gradle invocation');
+  const shell = process.platform === 'win32'
+    ? path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe')
+    : 'bash';
+  const script = 'set -euo pipefail\n' +
+    [selection[0], invocation[0]].map(block => block.replace(/^          /gm, '')).join('\n');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'android-gradle-ip-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'android'));
+    fs.writeFileSync(path.join(dir, 'android', 'gradlew'),
+      '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > args.txt\n', { mode: 0o755 });
+    for (const variant of ['release', 'development']) {
+      execFileSync(shell, ['-c', script], {
+        cwd: dir,
+        env: { ...process.env, BUILD_VARIANT: variant, RUST_ANDROID_ABIS: 'arm64-v8a' },
+        encoding: 'utf8',
+      });
+      const args = fs.readFileSync(path.join(dir, 'android', 'args.txt'), 'utf8').trim().split('\n');
+      assert.ok(args.includes('-PreactNativeArchitectures=arm64-v8a'));
+      assert.ok(args.includes('--max-workers=1'));
+      assert.ok(args.includes('-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g'));
+      const ipArgs = args.filter(arg => arg.startsWith('-PreactNativeDevServerIp='));
+      assert.deepEqual(ipArgs, variant === 'release' ? ['-PreactNativeDevServerIp=localhost'] : []);
+      assert.equal(args.at(-1), variant === 'release' ? 'assembleRelease' : 'assembleDebug');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
