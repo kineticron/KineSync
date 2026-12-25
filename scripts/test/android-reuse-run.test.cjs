@@ -1,8 +1,9 @@
+const { execFileSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
-const { ABIS, validateReuse, validateSourceTree, writeDiffSummary } = require('../android-reuse-run.cjs');
+const { ABIS, validateReuse, validateSourceTree, writeDiffSummary, PACKAGING_ONLY_FILES } = require('../android-reuse-run.cjs');
 function fixture() {
   const run = { id: 12345, repository: { full_name: 'kineticron/KineSync' },
     head_repository: { full_name: 'kineticron/KineSync' }, head_sha: 'a'.repeat(40),
@@ -389,4 +390,165 @@ test('workflow installs the pinned YAML parser only for reuse and before provena
     < ci.indexOf('Check documentation, versions, and workflow policy'));
   assert.match(ci, /PyYAML==6\.0\.5/);
   assert.match(ci, /REUSE_RECIPE_PYTHON=/);
+});
+
+test('packaging exception lists stay explicit, short and synchronized', () => {
+  const expected = [
+    'scripts/merge-android-apks.py',
+    'scripts/android-reuse-run.cjs',
+    'scripts/android-reuse-recipe.py',
+    'scripts/test/android-reuse-run.test.cjs',
+    'scripts/test/merge-android-apks.test.cjs',
+  ].sort();
+  assert.deepEqual([...PACKAGING_ONLY_FILES].sort(), expected);
+  const python = process.env.REUSE_RECIPE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const code = 'import ast,json,sys; module=ast.parse(open(sys.argv[1],encoding="utf8").read()); '
+    + 'value=next(n.value for n in module.body if isinstance(n,ast.Assign) '
+    + 'and any(isinstance(t,ast.Name) and t.id=="PACKAGING_ONLY_FILES" for t in n.targets)); '
+    + 'print(json.dumps(sorted(ast.literal_eval(value))))';
+  const actual = JSON.parse(execFileSync(python,
+    ['-c', code, path.join(__dirname, '../android-reuse-recipe.py')], { encoding: 'utf8' }));
+  assert.deepEqual(actual, expected);
+});
+test('real Git accepts an actual merge-script-only packaging fix', t => {
+  const tree = recipeFixture(t);
+  const file = 'scripts/merge-android-apks.py';
+  const original = fs.readFileSync(path.join(__dirname, '../merge-android-apks.py'), 'utf8');
+  tree.source = tree.commit(file, original);
+  const current = tree.commit(file, original + '\n# Packaging-only repair regression.\n');
+  assert.deepEqual(validateRecipeDiff(tree, current).files, [file]);
+});
+for (const file of [
+  'scripts/android-reuse-run.cjs',
+  'scripts/android-reuse-recipe.py',
+  'scripts/test/android-reuse-run.test.cjs',
+  'scripts/test/merge-android-apks.test.cjs',
+]) {
+  test('real Git permits isolated packaging helper/test change in ' + file, t => {
+    const tree = recipeFixture(t);
+    tree.source = tree.commit(file, '# original packaging fixture\n');
+    const current = tree.commit(file, '# changed packaging fixture\n');
+    assert.deepEqual(validateRecipeDiff(tree, current).files, [file]);
+  });
+}
+test('real Git rejects a native build-script change through both validators', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/build-rust-lyrics-android.sh'));
+  tree.source = tree.commit('scripts/build-rust-lyrics-android.sh', 'echo original-native\n');
+  const current = tree.commit('scripts/build-rust-lyrics-android.sh', 'echo changed-native\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
+  const python = process.env.REUSE_RECIPE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  assert.throws(() => execFileSync(python,
+    [path.join(__dirname, '../android-reuse-recipe.py'), tree.source, current],
+    { cwd: tree.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
+  /script\/action dependencies changed/);
+});
+for (const file of [
+  'scripts/merge-android-apks.py',
+  'scripts/android-reuse-run.cjs',
+  'scripts/android-reuse-recipe.py',
+  'scripts/test/android-reuse-run.test.cjs',
+  'scripts/test/merge-android-apks.test.cjs',
+]) {
+  test('packaging exception rejects a protected producer reference to ' + file, t => {
+    const root = BASE_RECIPE.replace('echo native', 'python ' + file);
+    const tree = recipeFixture(t, root);
+    tree.source = tree.commit(file, '# original packaging fixture\n');
+    const current = tree.commit(file, '# changed packaging fixture\n');
+    assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
+  });
+}
+test('packaging exception rejects a transitive script dependency on the merger', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.sh'));
+  tree.write('scripts/native.sh', 'bash scripts/inner.sh\n');
+  tree.write('scripts/inner.sh', 'python scripts/merge-android-apks.py\n');
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
+});
+test('packaging exception rejects build-hook references outside the root scripts tree', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'node ExpoLyrics/scripts/native.cjs'));
+  tree.write('ExpoLyrics/scripts/native.cjs', 'require("../../scripts/android-reuse-run.cjs");\n');
+  tree.source = tree.commit('scripts/android-reuse-run.cjs', '// original validator\n');
+  const current = tree.commit('scripts/android-reuse-run.cjs', '// changed validator\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /referenced by immutable repository dependency/);
+});
+test('packaging exception rejects a transitive reusable-workflow reference to the merger', t => {
+  const root = BASE_RECIPE.replace('    steps:\n      - run: echo native',
+    '    uses: ./.github/workflows/native.yml');
+  const tree = recipeFixture(t, root);
+  tree.write('.github/workflows/native.yml',
+    'on: workflow_call\njobs:\n  inner:\n    uses: ./.github/workflows/inner.yml\n');
+  tree.write('.github/workflows/inner.yml',
+    REUSABLE_RECIPE.replace('echo old-native', 'python scripts/merge-android-apks.py'));
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
+});
+test('packaging exception rejects a composite-action dependency on the merger', t => {
+  const tree = recipeFixture(t, CALL_RECIPE);
+  tree.write('.github/actions/native/action.yml',
+    'name: Native\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: python scripts/merge-android-apks.py\n');
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
+});
+for (const selector of [
+  'scripts/*.py', 'scripts/merge-*', 'scripts/' + '$' + '{HELPER}.py',
+  'scripts/"' + '$' + '{HELPER}".py', 'scripts/%HELPER%.py', 'scripts/$env:HELPER.py',
+]) {
+  test('packaging exception fails closed on an ambiguous producer selector ' + selector, t => {
+    const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'python ' + selector));
+    tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+    const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+    assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
+  });
+}
+test('packaging allowlist never admits matching basenames at other paths', t => {
+  const tree = recipeFixture(t);
+  const current = tree.commit('scripts/extra/merge-android-apks.py', '# not an allowed exception\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
+});
+
+test('packaging exception rejects ambiguous selectors in a transitive producer script', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.sh'));
+  tree.write('scripts/native.sh', 'bash scripts/inner.sh\n');
+  tree.write('scripts/inner.sh', 'python scripts/' + '$' + '{HELPER}.py\n');
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
+});
+
+test('unreachable setup selectors and documentation examples do not block packaging-only fixes', t => {
+  const tree = recipeFixture(t);
+  tree.write('scripts/setup.sh', 'sudo sh "$downloaded_setup"\n');
+  tree.write('scripts/README.md', 'Examples only.\nnode --test scripts/test/*.test.cjs\n');
+  tree.write('scripts/native.cjs', 'const platform = "android-*"; const regex = ".*";\n');
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.deepEqual(validateRecipeDiff(tree, current).files, ['scripts/merge-android-apks.py']);
+});
+
+test('packaging exception rejects a document actually sourced by a producer', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.md'));
+  tree.write('scripts/native.md', 'python scripts/merge-android-apks.py\n');
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
+});
+
+test('packaging exception rejects dynamic interpreter arguments in a reachable script', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.sh'));
+  tree.write('scripts/native.sh', 'python "$HELPER"\n');
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
+});
+
+test('packaging exception rejects a dynamic selector in an action outside the standard action tree', t => {
+  const tree = recipeFixture(t, CALL_RECIPE.replace('./.github/actions/native', './ci/native'));
+  tree.write('ci/native/action.yml', 'name: Native\nruns:\n  using: node24\n  main: index.cjs\n');
+  tree.write('ci/native/index.cjs', 'require("node:child_process").execSync("python scripts/*.py");\n');
+  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
+  assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
 });

@@ -4,10 +4,18 @@ const ABIS = ['armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'];
 const WORKFLOW = '.github/workflows/android-apk.yml';
 
 const { execFileSync } = require('node:child_process');
+const PACKAGING_ONLY_FILES = Object.freeze([
+  'scripts/merge-android-apks.py',
+  'scripts/android-reuse-run.cjs',
+  'scripts/android-reuse-recipe.py',
+  'scripts/test/android-reuse-run.test.cjs',
+  'scripts/test/merge-android-apks.test.cjs',
+]);
 
 function ciOnlyPath(file) {
-  // Default deny. All scripts/action trees are frozen conservatively as producer inputs.
-  return /^\.github\/workflows\/.*\.ya?ml$/.test(file)
+  // Default deny. Only these packaging files are exempt, after the recipe dependency guard.
+  return PACKAGING_ONLY_FILES.includes(file)
+    || /^\.github\/workflows\/.*\.ya?ml$/.test(file)
     || /^docs\/.*\.(md|txt|rst|png|jpg|jpeg|svg)$/i.test(file)
     || /^[^/]+\.md$/i.test(file);
 }
@@ -146,5 +154,5 @@ async function main() {
     + '\n\nThese are source-run binaries. Current-checkout JS and assets are not rebuilt.'
     + '\n\nCurrent strict merge, signing, alignment and signature checks still apply.\n');
 }
-module.exports = { validateReuse, validateSourceTree, writeDiffSummary, ABIS };
+module.exports = { validateReuse, validateSourceTree, writeDiffSummary, ABIS, PACKAGING_ONLY_FILES };
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
