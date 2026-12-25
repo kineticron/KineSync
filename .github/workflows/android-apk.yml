@@ -28,6 +28,10 @@ on:
           - x86
           - x86_64
           - arm64-v8a
+      reuse_run_id:
+        description: 'Repackage all four ABI artifacts from a completed same-repository Android APK run'
+        type: string
+        default: ''
       cache_mode:
         description: 'normal, cold (skip managed restores and seed), or warm (report managed hits)'
         type: choice
@@ -40,6 +44,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -82,6 +87,7 @@ jobs:
   build-android-abi:
     name: Build Android ABI (${{ matrix.abi }})
     needs: prepare-android-matrix
+    if: inputs.reuse_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -521,6 +527,10 @@ jobs:
 
   build-android-apk:
     name: Build signed Android APK
+    if: >-
+      ${{ always() && !cancelled() && needs.prepare-android-matrix.result == 'success' &&
+          ((inputs.reuse_run_id == '' && needs.build-android-abi.result == 'success') ||
+           (inputs.reuse_run_id != '' && needs.build-android-abi.result == 'skipped')) }}
     needs:
       - prepare-android-matrix
       - build-android-abi
@@ -545,12 +555,61 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Validate reused Android run
+        id: reuse
+        if: inputs.reuse_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          BUILD_ARCHITECTURE: ${{ inputs.architecture || 'universal' }}
+        run: node scripts/android-reuse-run.cjs
+
       - name: Download per-ABI APK artifacts
+        if: inputs.reuse_run_id == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: android-abi-*
           path: per-abi
           merge-multiple: true
+
+      - name: Download reused per-ABI APK artifacts
+        if: inputs.reuse_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.reuse.outputs.run_id }}
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ steps.reuse.outputs.artifact_ids }}
+          path: per-abi
+          merge-multiple: true
+
+      - name: Verify reused APK variant
+        if: inputs.reuse_run_id != ''
+        env:
+          BUILD_VARIANT: ${{ inputs.build_variant || 'release' }}
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          [[ -n "${sdk_root}" ]] || { echo 'Android SDK is required.' >&2; exit 1; }
+          aapt2="$(find "${sdk_root}/build-tools" -type f -name aapt2 | sort -V | tail -1)"
+          [[ -n "${aapt2}" ]] || { echo 'aapt2 was not found.' >&2; exit 1; }
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            apk="per-abi/KineSync-Android-${abi}.apk"
+            badging="$("${aapt2}" dump badging "${apk}")"
+            debuggable=false
+            if grep -Fxq 'application-debuggable' <<< "${badging}"; then debuggable=true; fi
+            case "${BUILD_VARIANT}" in
+              release)
+                [[ "${debuggable}" == false ]] || { echo 'Source APK is debuggable, not release.' >&2; exit 1; }
+                entries="$(unzip -Z1 "${apk}")"
+                grep -Fxq 'assets/index.android.bundle' <<< "${entries}"
+                ;;
+              development)
+                [[ "${debuggable}" == true ]] || { echo 'Source APK is not a development build.' >&2; exit 1; }
+                ;;
+              *) echo 'Unsupported APK variant.' >&2; exit 1 ;;
+            esac
+          done
 
       - name: Configure release signing and version
         env:
@@ -658,7 +717,7 @@ jobs:
         run: rm -rf -- per-abi "${RUNNER_TEMP}/KineSync-Android-merged-unsigned.apk" "${RUNNER_TEMP}/KineSync-Android-aligned.apk"
 
       - name: Download cache metadata staging
-        if: success()
+        if: success() && inputs.reuse_run_id == ''
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -668,7 +727,7 @@ jobs:
 
       - name: Read staged cache metadata
         id: cache_meta
-        if: success()
+        if: success() && inputs.reuse_run_id == ''
         continue-on-error: true
         run: |
           set -euo pipefail
