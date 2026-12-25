@@ -13,11 +13,9 @@ const PACKAGING_ONLY_FILES = Object.freeze([
 ]);
 
 function ciOnlyPath(file) {
-  // Default deny. Only these packaging files are exempt, after the recipe dependency guard.
+  // Default deny. Android workflow and all non-packaging inputs stay frozen.
   return PACKAGING_ONLY_FILES.includes(file)
-    || /^\.github\/workflows\/.*\.ya?ml$/.test(file)
-    || /^docs\/.*\.(md|txt|rst|png|jpg|jpeg|svg)$/i.test(file)
-    || /^[^/]+\.md$/i.test(file);
+    || (file !== WORKFLOW && /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file));
 }
 
 function validateSourceTree(sourceSha, { currentSha, cwd = process.cwd(), reportDiff = () => {} }) {
@@ -66,7 +64,7 @@ function writeDiffSummary(file, diff) {
   fs.appendFileSync(file,
     '### Android reuse content comparison\n\nSource ' + diff.sourceSha + '\n\nCurrent ' + diff.currentSha
     + '\n\nSource is an ancestor of the checked-out build. Diff result is '
-    + (diff.blocked.length ? 'REJECTED' : 'CI/docs only, producer recipe unchanged')
+    + (diff.blocked.length ? 'REJECTED' : 'packaging/non-Android workflows only, producer recipe unchanged')
     + '.\n\n<pre>' + escape(diff.summary) + '</pre>\n\n'
     + (diff.blocked.length ? 'Blocked paths\n\n<pre>' + escape(diff.blocked.join('\n')) + '</pre>\n\n' : '')
     + (diff.recipeError ? 'Recipe validation\n\n<pre>' + escape(diff.recipeError) + '</pre>\n\n' : ''));

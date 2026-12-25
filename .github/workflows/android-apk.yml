@@ -110,6 +110,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Remove packaging-only files from ABI workspace
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          rm -f -- scripts/android-reuse-recipe.py scripts/android-reuse-run.cjs scripts/merge-android-apks.py scripts/test/android-reuse-run.test.cjs scripts/test/merge-android-apks.test.cjs
+
       - name: Select Android cache namespace
         id: cache_namespace
         continue-on-error: true

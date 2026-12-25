@@ -131,7 +131,8 @@ test('reused APK variant guard rejects relabeling release and development binari
   }
 });
 
-const BASE_RECIPE = "name: Android APK\non:\n  workflow_dispatch:\n    inputs:\n      build_variant: {default: release, type: string}\nenv:\n  NATIVE_MODE: release\njobs:\n  prepare-android-matrix:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo plan\n  build-android-abi:\n    needs: prepare-android-matrix\n    runs-on: ubuntu-24.04\n    env: {NATIVE_FLAG: baseline}\n    strategy:\n      matrix: {abi: [arm64-v8a, x86]}\n    steps:\n      - run: echo native\n  build-android-apk:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo package\n  publish-android-apk:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo publish\n";
+const ISOLATION_BLOCK = "      - name: Remove packaging-only files from ABI workspace\n        shell: bash\n        working-directory: ${{ github.workspace }}\n        run: |\n          set -euo pipefail\n          rm -f -- scripts/android-reuse-recipe.py scripts/android-reuse-run.cjs scripts/merge-android-apks.py scripts/test/android-reuse-run.test.cjs scripts/test/merge-android-apks.test.cjs\n\n";
+const BASE_RECIPE = "name: Android APK\non:\n  workflow_dispatch:\n    inputs:\n      build_variant: {default: release, type: string}\nenv:\n  NATIVE_MODE: release\njobs:\n  prepare-android-matrix:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo plan\n  build-android-abi:\n    needs: prepare-android-matrix\n    runs-on: ubuntu-24.04\n    env: {NATIVE_FLAG: baseline}\n    strategy:\n      matrix: {abi: [arm64-v8a, x86]}\n    steps:\n      - name: Checkout\n        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n      - name: Remove packaging-only files from ABI workspace\n        shell: bash\n        working-directory: ${{ github.workspace }}\n        run: |\n          set -euo pipefail\n          rm -f -- scripts/android-reuse-recipe.py scripts/android-reuse-run.cjs scripts/merge-android-apks.py scripts/test/android-reuse-run.test.cjs scripts/test/merge-android-apks.test.cjs\n\n      - run: echo native\n  build-android-apk:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo package\n  publish-android-apk:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo publish\n";
 function gitFixture(t) {
   const os = require('node:os');
   const { execFileSync } = require('node:child_process');
@@ -168,13 +169,13 @@ test('real git accepts identical commits and a CI-only ancestor with a diff summ
   const tree = gitFixture(t);
   const unchanged = validateSourceTree(tree.source, { cwd: tree.cwd, currentSha: tree.source });
   assert.equal(unchanged.summary, '(no changes)');
-  const current = tree.commit('docs/merger.md', 'corrected merger documentation\n');
+  const current = tree.commit('scripts/merge-android-apks.py', '# corrected packaging\n');
   const reports = [];
   const result = await runWithTree(fixture(), tree, current, diff => reports.push(diff));
   assert.equal(result.commit, tree.source);
-  assert.deepEqual(reports[0].files, ['docs/merger.md']);
+  assert.deepEqual(reports[0].files, ['scripts/merge-android-apks.py']);
   assert.equal(reports[0].blocked.length, 0);
-  assert.match(reports[0].summary, /merger.md/);
+  assert.match(reports[0].summary, /merge-android-apks.py/);
 });
 test('real git rejects a valid-looking wrong source SHA even when the run and artifacts agree', async t => {
   const tree = gitFixture(t), f = fixture();
@@ -247,7 +248,10 @@ test('workflow fetches history only for reuse and keeps current SHA binding enab
   assert.match(script, /reportDiff: diff => writeDiffSummary/);
 });
 
+
 const RECIPE_PATH = '.github/workflows/android-apk.yml';
+const PYTHON = process.env.REUSE_RECIPE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+const BASH = process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : 'bash';
 function recipeFixture(t, workflow = BASE_RECIPE) {
   const tree = gitFixture(t);
   if (workflow !== BASE_RECIPE) tree.source = tree.commit(RECIPE_PATH, workflow);
@@ -256,117 +260,227 @@ function recipeFixture(t, workflow = BASE_RECIPE) {
 function validateRecipeDiff(tree, current) {
   return validateSourceTree(tree.source, { cwd: tree.cwd, currentSha: current });
 }
-test('real Git rejects the actual Android producer versionCode recipe change', t => {
+function directRecipe(tree, source = tree.source, current = tree.git('rev-parse', 'HEAD')) {
+  return execFileSync(PYTHON, [path.join(__dirname, '../android-reuse-recipe.py'), source, current],
+    { cwd: tree.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+function actualIsolation() {
+  const workflow = fs.readFileSync(path.join(__dirname, '../../', RECIPE_PATH), 'utf8');
+  const start = workflow.indexOf('      - name: Remove packaging-only files from ABI workspace');
+  assert.ok(start > workflow.indexOf('  build-android-abi:\n'));
+  const end = workflow.indexOf('      - name:', start + 1);
+  const block = workflow.slice(start, end);
+  const script = block.split('        run: |\n')[1].trimEnd().split('\n')
+    .map(line => line.slice(10)).join('\n') + '\n';
+  return { workflow, block, script };
+}
+function shell(tree, script) {
+  const result = require('node:child_process').spawnSync(BASH, ['-c', script],
+    { cwd: tree.cwd, env: process.env, encoding: 'utf8' });
+  assert.ifError(result.error);
+  return result;
+}
+function packagingChange(tree) {
+  return tree.commit('scripts/merge-android-apks.py', '# packaging repaired\n');
+}
+
+test('packaging allowlist remains the same explicit five paths in JS, Python and deletion step', () => {
+  const expected = [
+    'scripts/merge-android-apks.py', 'scripts/android-reuse-run.cjs',
+    'scripts/android-reuse-recipe.py', 'scripts/test/android-reuse-run.test.cjs',
+    'scripts/test/merge-android-apks.test.cjs',
+  ].sort();
+  assert.deepEqual([...PACKAGING_ONLY_FILES].sort(), expected);
+  const result = execFileSync(PYTHON, ['-c',
+    'import runpy,json,sys; m=runpy.run_path(sys.argv[1]); print(json.dumps(sorted(m["PACKAGING_ONLY_FILES"])))',
+    path.join(__dirname, '../android-reuse-recipe.py')], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(result), expected);
+  const { block, script } = actualIsolation();
+  assert.equal(block, ISOLATION_BLOCK);
+  assert.equal(script, 'set -euo pipefail\nrm -f -- ' + expected.join(' ') + '\n');
+  const { workflow } = actualIsolation();
+  const producer = workflow.split('  build-android-abi:\n')[1].split('  build-android-apk:\n')[0];
+  assert.match(producer, /steps:\n      - name: Checkout\n[\s\S]*?persist-credentials: false\n\n      - name: Remove packaging-only files/);
+  const stepsBefore = producer.slice(producer.indexOf('    steps:'), producer.indexOf(block));
+  assert.equal((stepsBefore.match(/      - /g) || []).length, 1);
+});
+
+for (const file of PACKAGING_ONLY_FILES) {
+  test('real Git allows a packaging-only edit with the mandatory producer boundary ' + file, t => {
+    const tree = recipeFixture(t);
+    tree.source = tree.commit(file, '# old packaging\n');
+    const current = tree.commit(file, '# new packaging\n');
+    assert.deepEqual(validateRecipeDiff(tree, current).files, [file]);
+  });
+}
+test('real Git accepts unrelated non-Android workflow changes', t => {
+  const tree = recipeFixture(t);
+  const current = tree.commit('.github/workflows/other.yml', 'name: Other\non: push\njobs:\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo unchanged-ABI\n');
+  assert.deepEqual(validateRecipeDiff(tree, current).files, ['.github/workflows/other.yml']);
+});
+for (const file of [
+  'docs/native.md', 'docs/build.txt', 'docs/image.svg', 'README.md',
+  'scripts/extra/merge-android-apks.py', 'scripts/test/native-helper.cjs',
+  '.github/actions/native/action.yml', 'ci/native/index.cjs',
+  '.github/workflows/subdir/other.yml', '.github/actions/other.yml',
+]) {
+  test('complete source-tree freeze rejects non-allowlisted input ' + file, t => {
+    const tree = recipeFixture(t);
+    const current = tree.commit(file, 'changed\n');
+    assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
+    assert.throws(() => directRecipe(tree), /APK inputs/);
+  });
+}
+for (const [label, before, after] of [
+  ['workflow env', 'NATIVE_MODE: release', 'NATIVE_MODE: development'],
+  ['inputs', 'default: release', 'default: development'],
+  ['ABI env', 'NATIVE_FLAG: baseline', 'NATIVE_FLAG: different'],
+  ['ABI matrix', 'abi: [arm64-v8a, x86]', 'abi: [x86]'],
+  ['ABI steps', 'echo native', 'echo different-native'],
+  ['matrix planner', 'echo plan', 'echo different-plan'],
+  ['packaging job', 'echo package', 'echo repaired-package'],
+  ['publishing job', 'echo publish', 'echo repaired-publish'],
+]) {
+  test('Android workflow itself stays frozen, including ' + label, t => {
+    const tree = recipeFixture(t);
+    const current = tree.commit(RECIPE_PATH, BASE_RECIPE.replace(before, after));
+    assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
+    assert.throws(() => directRecipe(tree), /APK inputs/);
+  });
+}
+test('actual Android versionCode recipe mutation rejects rather than admitting a workflow diff', t => {
   const actual = fs.readFileSync(path.join(__dirname, '../../', RECIPE_PATH), 'utf8');
   assert.ok(actual.includes('const versionCode = 100000 + runNumber;'));
   const tree = recipeFixture(t, actual);
   const current = tree.commit(RECIPE_PATH,
     actual.replace('const versionCode = 100000 + runNumber;', 'const versionCode = 200000 + runNumber;'));
-  assert.throws(() => validateRecipeDiff(tree, current), /recipe changed after YAML normalization/);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
 });
-for (const [label, before, after] of [
-  ['workflow-level env', 'NATIVE_MODE: release', 'NATIVE_MODE: development'],
-  ['workflow inputs', 'default: release', 'default: development'],
-  ['ABI env', 'NATIVE_FLAG: baseline', 'NATIVE_FLAG: different'],
-  ['ABI matrix', 'abi: [arm64-v8a, x86]', 'abi: [x86]'],
-  ['ABI steps', 'echo native', 'echo different-native'],
-  ['matrix planner', 'echo plan', 'echo different-plan'],
+for (const [label, transform] of [
+  ['absent deletion step', recipe => recipe.replace(ISOLATION_BLOCK, '')],
+  ['late deletion step', recipe => recipe.replace(ISOLATION_BLOCK, '').replace('      - run: echo native\n', '      - run: echo native\n' + ISOLATION_BLOCK)],
+  ['conditional deletion', recipe => recipe.replace('        shell: bash', '        if: false\n        shell: bash')],
+  ['continue-on-error deletion', recipe => recipe.replace('        shell: bash', '        continue-on-error: true\n        shell: bash')],
+  ['incomplete file list', recipe => recipe.replace(' scripts/merge-android-apks.py', '')],
+  ['wrong working directory', recipe => recipe.replace('github.workspace', 'runner.temp')],
+  ['different shell', recipe => recipe.replace('shell: bash', 'shell: sh')],
+  ['rerooted checkout', recipe => recipe.replace('persist-credentials: false', 'persist-credentials: false\n          path: elsewhere')],
+  ['command before checkout', recipe => recipe.replace('      - name: Checkout', '      - run: echo before-checkout\n      - name: Checkout')],
 ]) {
-  test('real Git rejects changed ' + label, t => {
-    const tree = recipeFixture(t);
-    assert.ok(BASE_RECIPE.includes(before));
-    const current = tree.commit(RECIPE_PATH, BASE_RECIPE.replace(before, after));
-    assert.throws(() => validateRecipeDiff(tree, current), /recipe changed after YAML normalization/);
+  test('source run without the exact structural boundary rejects ' + label, t => {
+    const changed = transform(BASE_RECIPE);
+    assert.notEqual(changed, BASE_RECIPE);
+    const tree = recipeFixture(t, changed);
+    const current = packagingChange(tree);
+    assert.throws(() => validateRecipeDiff(tree, current), /must delete packaging-only files immediately after checkout/);
   });
 }
-test('real Git allows only packaging/publishing job changes after YAML normalization', t => {
-  const tree = recipeFixture(t);
-  const changed = BASE_RECIPE.replace('echo package', 'echo repaired-package')
-    .replace('echo publish', 'echo repaired-publish')
-    .replace('name: Android APK', 'name: "Android APK" # formatting only');
-  const current = tree.commit(RECIPE_PATH, changed);
-  assert.deepEqual(validateRecipeDiff(tree, current).files, [RECIPE_PATH]);
+test('a source run before the new boundary cannot be reused by a current run with the boundary', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace(ISOLATION_BLOCK, ''));
+  const current = tree.commit(RECIPE_PATH, BASE_RECIPE);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
 });
-test('real Git allows unrelated workflow changes', t => {
+test('real deletion step removes every allowlisted file but preserves native inputs and docs', t => {
   const tree = recipeFixture(t);
-  const current = tree.commit('.github/workflows/other.yml', 'name: Unrelated\non: push\njobs:\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo unrelated\n');
-  assert.doesNotThrow(() => validateRecipeDiff(tree, current));
+  for (const file of PACKAGING_ONLY_FILES) tree.write(file, 'packaging\n');
+  tree.write('scripts/native.sh', 'native\n');
+  tree.write('docs/native.md', 'frozen docs\n');
+  const result = shell(tree, actualIsolation().script);
+  assert.equal(result.status, 0, result.stderr);
+  for (const file of PACKAGING_ONLY_FILES) assert.equal(fs.existsSync(path.join(tree.cwd, file)), false, file);
+  assert.equal(fs.readFileSync(path.join(tree.cwd, 'scripts/native.sh'), 'utf8'), 'native\n');
+  assert.equal(fs.readFileSync(path.join(tree.cwd, 'docs/native.md'), 'utf8'), 'frozen docs\n');
+  assert.equal(shell(tree, actualIsolation().script).status, 0, 'missing packaging files are harmless');
 });
-for (const broken of [
+test('deletion failure cannot continue to the build', t => {
+  const tree = recipeFixture(t);
+  fs.mkdirSync(path.join(tree.cwd, 'scripts/merge-android-apks.py'), { recursive: true });
+  const result = shell(tree, actualIsolation().script + 'printf BUILD_RAN\n');
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.stdout, /BUILD_RAN/);
+});
+test('quote-split python3 merger reference cannot read mutable packaging after actual deletion', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'python3 scripts/merge-""android-apks.py'));
+  tree.source = tree.commit('scripts/merge-android-apks.py', 'print("OLD_NATIVE_MODE")\n');
+  const current = tree.commit('scripts/merge-android-apks.py', 'print("MUTATED_NATIVE_MODE")\n');
+  assert.deepEqual(validateRecipeDiff(tree, current).files, ['scripts/merge-android-apks.py']);
+  // Real shell and real Python. Only the python3 executable location is injected
+  // on Windows, whose installed interpreter is named python.exe.
+  const prefix = process.platform === 'win32'
+    ? 'python3() { "$REUSE_RECIPE_PYTHON" "$@"; }\n' : '';
+  const command = prefix + 'python3 scripts/merge-""android-apks.py\n';
+  const before = shell(tree, command);
+  assert.equal(before.status, 0, before.stderr);
+  assert.match(before.stdout, /MUTATED_NATIVE_MODE/);
+  const after = shell(tree, actualIsolation().script + command);
+  assert.notEqual(after.status, 0);
+  assert.doesNotMatch(after.stdout, /MUTATED_NATIVE_MODE/);
+  assert.equal(fs.existsSync(path.join(tree.cwd, 'scripts/merge-android-apks.py')), false);
+});
+test('docs sourced by unchanged producer cannot change across a reused run', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'source docs/native.md'));
+  tree.source = tree.commit('docs/native.md', 'echo OLD_NATIVE_MODE\n');
+  const current = tree.commit('docs/native.md', 'echo MUTATED_NATIVE_MODE\n');
+  assert.match(shell(tree, 'source docs/native.md').stdout, /MUTATED_NATIVE_MODE/);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs.*docs\/native.md/);
+  assert.throws(() => directRecipe(tree), /APK inputs.*docs\/native.md/);
+});
+test('docs reference is harmless only when the docs input stays identical', t => {
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'source docs/native.md'));
+  tree.source = tree.commit('docs/native.md', 'echo FROZEN_NATIVE_MODE\n');
+  const current = packagingChange(tree);
+  assert.deepEqual(validateRecipeDiff(tree, current).files, ['scripts/merge-android-apks.py']);
+});
+const INVALID_RECIPES = [
   'name: Android\njobs: [\n',
   BASE_RECIPE.replace('  NATIVE_MODE: release', '  NATIVE_MODE: release\n  NATIVE_MODE: different'),
   BASE_RECIPE + '\n---\nname: Second\n',
   BASE_RECIPE.replace('NATIVE_MODE: release', 'NATIVE_MODE: !unknown value'),
   BASE_RECIPE.replace('NATIVE_MODE: release', 'NATIVE_MODE: &mode release'),
-]) {
-  test('real Git rejects invalid or unsupported recipe YAML', t => {
-    const tree = recipeFixture(t);
-    const current = tree.commit(RECIPE_PATH, broken);
+];
+for (const [index, invalid] of INVALID_RECIPES.entries()) {
+  test('unchanged invalid or unsupported source/current YAML still rejects ' + index, t => {
+    const tree = recipeFixture(t, invalid);
+    const current = packagingChange(tree);
     assert.throws(() => validateRecipeDiff(tree, current), /producer recipe or dependency validation failed/);
   });
 }
-test('real Git rejects an unparseable source workflow even if current workflow is valid', t => {
-  const tree = recipeFixture(t, 'jobs: [\n');
-  const current = tree.commit(RECIPE_PATH, BASE_RECIPE);
-  assert.throws(() => validateRecipeDiff(tree, current), /producer recipe or dependency validation failed/);
+test('transitive reusable workflow edit rejects but non-semantic formatting can differ', t => {
+  const root = BASE_RECIPE + '  native-helper:\n    uses: ./.github/workflows/native.yml\n';
+  const tree = recipeFixture(t, root);
+  const reusable = 'on: workflow_call\njobs:\n  nested:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo old-native\n';
+  tree.source = tree.commit('.github/workflows/native.yml', reusable);
+  let current = tree.commit('.github/workflows/native.yml', reusable.replace('old-native', 'changed-native'));
+  assert.throws(() => validateRecipeDiff(tree, current), /recipe changed after YAML normalization/);
+  current = tree.commit('.github/workflows/native.yml', reusable.replace('on:', '# comment\non:'));
+  assert.deepEqual(validateRecipeDiff(tree, current).files, ['.github/workflows/native.yml']);
 });
-const REUSABLE_RECIPE = 'name: Native\non: workflow_call\njobs:\n  compile:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo old-native\n';
-const CALL_RECIPE = BASE_RECIPE.replace('      - run: echo native', '      - uses: ./.github/actions/native');
-test('real Git rejects changes in nested local reusable workflow recipes', t => {
-  const tree = recipeFixture(t, BASE_RECIPE.replace('      - run: echo native',
-    '      - run: echo unchanged'));
-  const root = BASE_RECIPE.replace('    steps:\n      - run: echo native',
-    '    uses: ./.github/workflows/native.yml');
-  tree.write(RECIPE_PATH, root);
-  tree.write('.github/workflows/native.yml',
-    'on: workflow_call\njobs:\n  nested:\n    uses: ./.github/workflows/toolchain.yml\n');
-  tree.source = tree.commit('.github/workflows/toolchain.yml', REUSABLE_RECIPE);
-  const current = tree.commit('.github/workflows/toolchain.yml',
-    REUSABLE_RECIPE.replace('old-native', 'changed-native'));
+test('nested reusable dependency changes reject', t => {
+  const tree = recipeFixture(t, BASE_RECIPE + '  native-helper:\n    uses: ./.github/workflows/native.yml\n');
+  tree.write('.github/workflows/native.yml', 'on: workflow_call\njobs:\n  nested:\n    uses: ./.github/workflows/toolchain.yml\n');
+  const toolchain = 'on: workflow_call\njobs:\n  nested:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo original\n';
+  tree.source = tree.commit('.github/workflows/toolchain.yml', toolchain);
+  const current = tree.commit('.github/workflows/toolchain.yml', toolchain.replace('original', 'changed'));
   assert.throws(() => validateRecipeDiff(tree, current), /recipe changed after YAML normalization/);
 });
-test('real Git rejects composite-action changes even behind unchanged ABI steps', t => {
-  const tree = recipeFixture(t, CALL_RECIPE);
-  tree.source = tree.commit('.github/actions/native/action.yml',
-    'name: Native\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo old-native\n');
-  const current = tree.commit('.github/actions/native/action.yml',
-    'name: Native\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo changed-native\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs|dependencies changed/);
-});
-test('real Git rejects an unparseable unchanged composite-action dependency', t => {
-  const tree = recipeFixture(t, CALL_RECIPE);
-  tree.source = tree.commit('.github/actions/native/action.yml', 'runs: [\n');
-  const current = tree.commit(RECIPE_PATH, CALL_RECIPE.replace('echo package', 'echo repaired-package'));
-  assert.throws(() => validateRecipeDiff(tree, current), /producer recipe or dependency validation failed/);
-});
-test('real Git rejects transitive script edits, including files under scripts/test', t => {
-  const root = BASE_RECIPE.replace('echo native', 'bash scripts/native.sh');
-  const tree = recipeFixture(t, root);
-  tree.write('scripts/native.sh', 'node scripts/test/native-helper.cjs\n');
-  tree.source = tree.commit('scripts/test/native-helper.cjs', 'console.log("old-native");\n');
-  const current = tree.commit('scripts/test/native-helper.cjs', 'console.log("changed-native");\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs|dependencies changed/);
-});
-test('real Git rejects a local reusable workflow cycle', t => {
-  const root = BASE_RECIPE.replace('    steps:\n      - run: echo native',
-    '    uses: ./.github/workflows/native.yml');
-  const tree = recipeFixture(t, root);
-  tree.source = tree.commit('.github/workflows/native.yml',
-    'on: workflow_call\njobs:\n  native:\n    uses: ./.github/workflows/native.yml\n');
-  const current = tree.commit(RECIPE_PATH, root.replace('echo package', 'echo repaired-package'));
-  assert.throws(() => validateRecipeDiff(tree, current), /Cyclic local recipe reference/);
-});
-test('real Git rejects a missing local dependency or an unpinned remote producer action', t => {
-  for (const uses of ['./.github/workflows/missing.yml', 'actions/checkout@main']) {
-    const root = BASE_RECIPE.replace('      - run: echo native', '      - uses: ' + uses);
-    const tree = recipeFixture(t, root);
-    const current = tree.commit(RECIPE_PATH, root.replace('echo package', 'echo repaired-package'));
+for (const [label, workflow, dependency, contents] of [
+  ['cycle', BASE_RECIPE + '  native-helper:\n    uses: ./.github/workflows/native.yml\n',
+    '.github/workflows/native.yml', 'on: workflow_call\njobs:\n  loop:\n    uses: ./.github/workflows/native.yml\n'],
+  ['invalid action', BASE_RECIPE.replace('      - run: echo native', '      - uses: ./.github/actions/native'),
+    '.github/actions/native/action.yml', 'runs: [\n'],
+  ['missing local workflow', BASE_RECIPE + '  native-helper:\n    uses: ./.github/workflows/missing.yml\n', null, null],
+  ['unpinned remote action', BASE_RECIPE.replace('      - run: echo native', '      - uses: actions/setup-node@main'), null, null],
+]) {
+  test('unsupported producer dependency fails closed ' + label, t => {
+    const tree = recipeFixture(t, workflow);
+    if (dependency) tree.source = tree.commit(dependency, contents);
+    const current = packagingChange(tree);
     assert.throws(() => validateRecipeDiff(tree, current), /producer recipe or dependency validation failed/);
-  }
-});
-test('recipe parser failures never fall back to allowing a changed workflow', t => {
+  });
+}
+test('parser absence never falls back to allowing a packaging change', t => {
   const tree = recipeFixture(t);
-  const current = tree.commit(RECIPE_PATH, BASE_RECIPE.replace('echo package', 'echo repaired-package'));
+  const current = packagingChange(tree);
   const previous = process.env.REUSE_RECIPE_PYTHON;
   process.env.REUSE_RECIPE_PYTHON = path.join(tree.cwd, 'missing-python');
   try {
@@ -376,7 +490,7 @@ test('recipe parser failures never fall back to allowing a changed workflow', t 
     else process.env.REUSE_RECIPE_PYTHON = previous;
   }
 });
-test('workflow installs the pinned YAML parser only for reuse and before provenance/signing', () => {
+test('workflow installs pinned YAML parser only for reuse and before provenance/signing', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../../', RECIPE_PATH), 'utf8');
   const parser = workflow.indexOf('      - name: Install Android reuse YAML parser');
   const guard = workflow.indexOf('      - name: Validate reused Android run');
@@ -386,169 +500,6 @@ test('workflow installs the pinned YAML parser only for reuse and before provena
   assert.match(workflow.slice(parser, guard), /PyYAML==6\.0\.5/);
   assert.match(workflow.slice(parser, guard), /REUSE_RECIPE_PYTHON=/);
   const ci = fs.readFileSync(path.join(__dirname, '../../.github/workflows/ci.yml'), 'utf8');
-  assert.ok(ci.indexOf('Install YAML parser for reuse regression tests')
-    < ci.indexOf('Check documentation, versions, and workflow policy'));
+  assert.ok(ci.indexOf('Install YAML parser for reuse regression tests') < ci.indexOf('Check documentation, versions, and workflow policy'));
   assert.match(ci, /PyYAML==6\.0\.5/);
-  assert.match(ci, /REUSE_RECIPE_PYTHON=/);
-});
-
-test('packaging exception lists stay explicit, short and synchronized', () => {
-  const expected = [
-    'scripts/merge-android-apks.py',
-    'scripts/android-reuse-run.cjs',
-    'scripts/android-reuse-recipe.py',
-    'scripts/test/android-reuse-run.test.cjs',
-    'scripts/test/merge-android-apks.test.cjs',
-  ].sort();
-  assert.deepEqual([...PACKAGING_ONLY_FILES].sort(), expected);
-  const python = process.env.REUSE_RECIPE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-  const code = 'import ast,json,sys; module=ast.parse(open(sys.argv[1],encoding="utf8").read()); '
-    + 'value=next(n.value for n in module.body if isinstance(n,ast.Assign) '
-    + 'and any(isinstance(t,ast.Name) and t.id=="PACKAGING_ONLY_FILES" for t in n.targets)); '
-    + 'print(json.dumps(sorted(ast.literal_eval(value))))';
-  const actual = JSON.parse(execFileSync(python,
-    ['-c', code, path.join(__dirname, '../android-reuse-recipe.py')], { encoding: 'utf8' }));
-  assert.deepEqual(actual, expected);
-});
-test('real Git accepts an actual merge-script-only packaging fix', t => {
-  const tree = recipeFixture(t);
-  const file = 'scripts/merge-android-apks.py';
-  const original = fs.readFileSync(path.join(__dirname, '../merge-android-apks.py'), 'utf8');
-  tree.source = tree.commit(file, original);
-  const current = tree.commit(file, original + '\n# Packaging-only repair regression.\n');
-  assert.deepEqual(validateRecipeDiff(tree, current).files, [file]);
-});
-for (const file of [
-  'scripts/android-reuse-run.cjs',
-  'scripts/android-reuse-recipe.py',
-  'scripts/test/android-reuse-run.test.cjs',
-  'scripts/test/merge-android-apks.test.cjs',
-]) {
-  test('real Git permits isolated packaging helper/test change in ' + file, t => {
-    const tree = recipeFixture(t);
-    tree.source = tree.commit(file, '# original packaging fixture\n');
-    const current = tree.commit(file, '# changed packaging fixture\n');
-    assert.deepEqual(validateRecipeDiff(tree, current).files, [file]);
-  });
-}
-test('real Git rejects a native build-script change through both validators', t => {
-  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/build-rust-lyrics-android.sh'));
-  tree.source = tree.commit('scripts/build-rust-lyrics-android.sh', 'echo original-native\n');
-  const current = tree.commit('scripts/build-rust-lyrics-android.sh', 'echo changed-native\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
-  const python = process.env.REUSE_RECIPE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-  assert.throws(() => execFileSync(python,
-    [path.join(__dirname, '../android-reuse-recipe.py'), tree.source, current],
-    { cwd: tree.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
-  /script\/action dependencies changed/);
-});
-for (const file of [
-  'scripts/merge-android-apks.py',
-  'scripts/android-reuse-run.cjs',
-  'scripts/android-reuse-recipe.py',
-  'scripts/test/android-reuse-run.test.cjs',
-  'scripts/test/merge-android-apks.test.cjs',
-]) {
-  test('packaging exception rejects a protected producer reference to ' + file, t => {
-    const root = BASE_RECIPE.replace('echo native', 'python ' + file);
-    const tree = recipeFixture(t, root);
-    tree.source = tree.commit(file, '# original packaging fixture\n');
-    const current = tree.commit(file, '# changed packaging fixture\n');
-    assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
-  });
-}
-test('packaging exception rejects a transitive script dependency on the merger', t => {
-  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.sh'));
-  tree.write('scripts/native.sh', 'bash scripts/inner.sh\n');
-  tree.write('scripts/inner.sh', 'python scripts/merge-android-apks.py\n');
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
-});
-test('packaging exception rejects build-hook references outside the root scripts tree', t => {
-  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'node ExpoLyrics/scripts/native.cjs'));
-  tree.write('ExpoLyrics/scripts/native.cjs', 'require("../../scripts/android-reuse-run.cjs");\n');
-  tree.source = tree.commit('scripts/android-reuse-run.cjs', '// original validator\n');
-  const current = tree.commit('scripts/android-reuse-run.cjs', '// changed validator\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /referenced by immutable repository dependency/);
-});
-test('packaging exception rejects a transitive reusable-workflow reference to the merger', t => {
-  const root = BASE_RECIPE.replace('    steps:\n      - run: echo native',
-    '    uses: ./.github/workflows/native.yml');
-  const tree = recipeFixture(t, root);
-  tree.write('.github/workflows/native.yml',
-    'on: workflow_call\njobs:\n  inner:\n    uses: ./.github/workflows/inner.yml\n');
-  tree.write('.github/workflows/inner.yml',
-    REUSABLE_RECIPE.replace('echo old-native', 'python scripts/merge-android-apks.py'));
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
-});
-test('packaging exception rejects a composite-action dependency on the merger', t => {
-  const tree = recipeFixture(t, CALL_RECIPE);
-  tree.write('.github/actions/native/action.yml',
-    'name: Native\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: python scripts/merge-android-apks.py\n');
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
-});
-for (const selector of [
-  'scripts/*.py', 'scripts/merge-*', 'scripts/' + '$' + '{HELPER}.py',
-  'scripts/"' + '$' + '{HELPER}".py', 'scripts/%HELPER%.py', 'scripts/$env:HELPER.py',
-]) {
-  test('packaging exception fails closed on an ambiguous producer selector ' + selector, t => {
-    const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'python ' + selector));
-    tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-    const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-    assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
-  });
-}
-test('packaging allowlist never admits matching basenames at other paths', t => {
-  const tree = recipeFixture(t);
-  const current = tree.commit('scripts/extra/merge-android-apks.py', '# not an allowed exception\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
-});
-
-test('packaging exception rejects ambiguous selectors in a transitive producer script', t => {
-  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.sh'));
-  tree.write('scripts/native.sh', 'bash scripts/inner.sh\n');
-  tree.write('scripts/inner.sh', 'python scripts/' + '$' + '{HELPER}.py\n');
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
-});
-
-test('unreachable setup selectors and documentation examples do not block packaging-only fixes', t => {
-  const tree = recipeFixture(t);
-  tree.write('scripts/setup.sh', 'sudo sh "$downloaded_setup"\n');
-  tree.write('scripts/README.md', 'Examples only.\nnode --test scripts/test/*.test.cjs\n');
-  tree.write('scripts/native.cjs', 'const platform = "android-*"; const regex = ".*";\n');
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.deepEqual(validateRecipeDiff(tree, current).files, ['scripts/merge-android-apks.py']);
-});
-
-test('packaging exception rejects a document actually sourced by a producer', t => {
-  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.md'));
-  tree.write('scripts/native.md', 'python scripts/merge-android-apks.py\n');
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /referenced by producer dependency/);
-});
-
-test('packaging exception rejects dynamic interpreter arguments in a reachable script', t => {
-  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'bash scripts/native.sh'));
-  tree.write('scripts/native.sh', 'python "$HELPER"\n');
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
-});
-
-test('packaging exception rejects a dynamic selector in an action outside the standard action tree', t => {
-  const tree = recipeFixture(t, CALL_RECIPE.replace('./.github/actions/native', './ci/native'));
-  tree.write('ci/native/action.yml', 'name: Native\nruns:\n  using: node24\n  main: index.cjs\n');
-  tree.write('ci/native/index.cjs', 'require("node:child_process").execSync("python scripts/*.py");\n');
-  tree.source = tree.commit('scripts/merge-android-apks.py', '# original merger\n');
-  const current = tree.commit('scripts/merge-android-apks.py', '# changed merger\n');
-  assert.throws(() => validateRecipeDiff(tree, current), /Ambiguous packaging-file selector/);
 });
