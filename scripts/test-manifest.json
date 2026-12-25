@@ -16,6 +16,7 @@
     {"args":["scripts/check-native-glyph-idle.cjs"]},
     {"args":["scripts/check-spicy-attribution.cjs"]},
     {"args":["scripts/check-lyrics-renderers.cjs"]},
+    {"args":["--experimental-strip-types","scripts/check-lyric-theme.cjs"]},
     {"args":["scripts/check-static-lyrics.cjs"]},
     {"args":["scripts/check-rust-gestures.cjs"]},
     {"args":["scripts/check-rust-surface-recovery.cjs"]},

@@ -510,8 +510,9 @@ export default function HomeScreen() {
     setScannerCoversPlayer(covered);
   }, [cancelAlbumWake]);
   const [ThemeEditor, setEditor] = useState<typeof import('@/components/lyrics/theme-editor').ThemeEditor | null>(null);
-  const customizing = !!ThemeEditor;
-  const closeMenu = () => { setEditor(null); setMenuOpen(false); };
+  const [editorRequested, setEditorRequested] = useState(false);
+  const customizing = menuOpen && editorRequested && !!ThemeEditor;
+  const closeMenu = () => { setEditorRequested(false); setMenuOpen(false); };
   const playerVisible = isScreenFocused && !scannerCoversPlayer && !customizing;
   const [fullscreenAlbumMode, setFullscreenAlbumMode] = useState(false);
   const [albumLyricsParked, setAlbumLyricsParked] = useState(false);
@@ -2085,7 +2086,7 @@ export default function HomeScreen() {
         : <SpotifyBrowserFallback ref={spotifyBrowserRef} />)}
 
       <SettingsMenu
-        editor={ThemeEditor && (
+        editor={customizing && ThemeEditor && (
           <ThemeEditor initial={theme} close={closeMenu}
             apply={async next => {
               await save(next);
@@ -2094,9 +2095,15 @@ export default function HomeScreen() {
             }} />
         )}
         onCustomize={() => {
-          void import('@/components/lyrics/theme-editor')
-            .then(module => setEditor(() => module.ThemeEditor))
-            .catch(() => Alert.alert('Could not open the theme editor'));
+          setEditorRequested(true);
+          if (!ThemeEditor) {
+            void import('@/components/lyrics/theme-editor')
+              .then(module => setEditor(() => module.ThemeEditor))
+              .catch(() => {
+                setEditorRequested(false);
+                Alert.alert('Could not open the theme editor');
+              });
+          }
         }}
         open={menuOpen}
         onScannerCoverageChange={handleScannerCoverageChange}
