@@ -313,10 +313,11 @@ for (const file of PACKAGING_ONLY_FILES) {
     assert.deepEqual(validateRecipeDiff(tree, current).files, [file]);
   });
 }
-test('real Git accepts unrelated non-Android workflow changes', t => {
+test('real Git rejects unrelated non-Android workflow changes', t => {
   const tree = recipeFixture(t);
   const current = tree.commit('.github/workflows/other.yml', 'name: Other\non: push\njobs:\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo unchanged-ABI\n');
-  assert.deepEqual(validateRecipeDiff(tree, current).files, ['.github/workflows/other.yml']);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
+  assert.throws(() => directRecipe(tree), /APK inputs/);
 });
 for (const file of [
   'docs/native.md', 'docs/build.txt', 'docs/image.svg', 'README.md',
@@ -445,15 +446,16 @@ for (const [index, invalid] of INVALID_RECIPES.entries()) {
     assert.throws(() => validateRecipeDiff(tree, current), /producer recipe or dependency validation failed/);
   });
 }
-test('transitive reusable workflow edit rejects but non-semantic formatting can differ', t => {
+test('transitive reusable workflow edit and non-semantic formatting both reject', t => {
   const root = BASE_RECIPE + '  native-helper:\n    uses: ./.github/workflows/native.yml\n';
   const tree = recipeFixture(t, root);
   const reusable = 'on: workflow_call\njobs:\n  nested:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo old-native\n';
   tree.source = tree.commit('.github/workflows/native.yml', reusable);
   let current = tree.commit('.github/workflows/native.yml', reusable.replace('old-native', 'changed-native'));
-  assert.throws(() => validateRecipeDiff(tree, current), /recipe changed after YAML normalization/);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
   current = tree.commit('.github/workflows/native.yml', reusable.replace('on:', '# comment\non:'));
-  assert.deepEqual(validateRecipeDiff(tree, current).files, ['.github/workflows/native.yml']);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
+  assert.throws(() => directRecipe(tree), /APK inputs/);
 });
 test('nested reusable dependency changes reject', t => {
   const tree = recipeFixture(t, BASE_RECIPE + '  native-helper:\n    uses: ./.github/workflows/native.yml\n');
@@ -461,7 +463,7 @@ test('nested reusable dependency changes reject', t => {
   const toolchain = 'on: workflow_call\njobs:\n  nested:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo original\n';
   tree.source = tree.commit('.github/workflows/toolchain.yml', toolchain);
   const current = tree.commit('.github/workflows/toolchain.yml', toolchain.replace('original', 'changed'));
-  assert.throws(() => validateRecipeDiff(tree, current), /recipe changed after YAML normalization/);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs/);
 });
 for (const [label, workflow, dependency, contents] of [
   ['cycle', BASE_RECIPE + '  native-helper:\n    uses: ./.github/workflows/native.yml\n',
@@ -502,4 +504,16 @@ test('workflow installs pinned YAML parser only for reuse and before provenance/
   const ci = fs.readFileSync(path.join(__dirname, '../../.github/workflows/ci.yml'), 'utf8');
   assert.ok(ci.indexOf('Install YAML parser for reuse regression tests') < ci.indexOf('Check documentation, versions, and workflow policy'));
   assert.match(ci, /PyYAML==6\.0\.5/);
+});
+
+test('changed unrelated workflow read by producer rejects reuse despite surviving deletion', t => {
+  const file = '.github/workflows/unrelated.yml';
+  const tree = recipeFixture(t, BASE_RECIPE.replace('echo native', 'cat ' + file));
+  tree.source = tree.commit(file, 'name: Unrelated\nenv:\n  NATIVE_MODE: release\n');
+  const current = tree.commit(file, 'name: Unrelated\nenv:\n  NATIVE_MODE: debug\n');
+  const result = shell(tree, actualIsolation().script + 'cat ' + file);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /NATIVE_MODE: debug/);
+  assert.throws(() => validateRecipeDiff(tree, current), /APK inputs.*unrelated[.]yml/);
+  assert.throws(() => directRecipe(tree), /APK inputs.*unrelated[.]yml/);
 });

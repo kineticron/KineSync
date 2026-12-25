@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed comparison of the Android producer recipe in two Git trees.
 
-Only five packaging-only files and non-Android workflow files may differ.
+Only the five packaging-only files deleted by the ABI producer may differ.
 The ABI job must remove the five packaging files immediately after checkout,
 before any producer command. Both Git trees must contain that exact boundary.
 All remaining repository inputs, including documentation, are frozen. Local
@@ -143,8 +143,6 @@ def compare(source, current):
     for encoded in filter(None, changed):
         file = encoded.decode("utf-8", errors="strict")
         if file in PACKAGING_ONLY_FILES:
-            continue
-        if file != WORKFLOW and re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", file):
             continue
         blocked.append(file)
     if blocked:

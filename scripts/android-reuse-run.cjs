@@ -13,9 +13,8 @@ const PACKAGING_ONLY_FILES = Object.freeze([
 ]);
 
 function ciOnlyPath(file) {
-  // Default deny. Android workflow and all non-packaging inputs stay frozen.
-  return PACKAGING_ONLY_FILES.includes(file)
-    || (file !== WORKFLOW && /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file));
+  // Only packaging files removed before the ABI build may differ.
+  return PACKAGING_ONLY_FILES.includes(file);
 }
 
 function validateSourceTree(sourceSha, { currentSha, cwd = process.cwd(), reportDiff = () => {} }) {
@@ -64,7 +63,7 @@ function writeDiffSummary(file, diff) {
   fs.appendFileSync(file,
     '### Android reuse content comparison\n\nSource ' + diff.sourceSha + '\n\nCurrent ' + diff.currentSha
     + '\n\nSource is an ancestor of the checked-out build. Diff result is '
-    + (diff.blocked.length ? 'REJECTED' : 'packaging/non-Android workflows only, producer recipe unchanged')
+    + (diff.blocked.length ? 'REJECTED' : 'deleted packaging files only, producer recipe unchanged')
     + '.\n\n<pre>' + escape(diff.summary) + '</pre>\n\n'
     + (diff.blocked.length ? 'Blocked paths\n\n<pre>' + escape(diff.blocked.join('\n')) + '</pre>\n\n' : '')
     + (diff.recipeError ? 'Recipe validation\n\n<pre>' + escape(diff.recipeError) + '</pre>\n\n' : ''));
