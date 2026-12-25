@@ -64,6 +64,7 @@ function useDevTuning(native: React.RefObject<NativeRef | null>, active: boolean
 
   useEffect(() => {
     if (!supported || !active || !endpoint || !view?.applyDevTuning || !view.getDevTuningOwner) return;
+    const tuningEndpoint = endpoint;
     const apply = view.applyDevTuning.bind(view);
     const getOwner = view.getDevTuningOwner.bind(view);
     let lifecycle = 0;
@@ -86,7 +87,7 @@ function useDevTuning(native: React.RefObject<NativeRef | null>, active: boolean
       void import('@/lib/rust-lyrics-dev-tuning-client').then(({ connectRustLyricsDevTuning }) => {
         if (!isCurrent()) return;
         const current = connectRustLyricsDevTuning({
-          endpoint,
+          endpoint: tuningEndpoint,
           token: process.env.EXPO_PUBLIC_RUST_LIVE_TUNING_TOKEN,
           apply: (sequence, envelope, session) => isCurrent()
             ? apply(sequence, envelope, session)

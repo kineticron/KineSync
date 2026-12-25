@@ -58,6 +58,8 @@ type SettingsMenuProps = {
   onRefetchLyrics: () => void;
   onRefetchLyricsFromSource: (source: LyricsSourcePreference) => void;
   onOpenBridgeSettings: () => void;
+  editor?: React.ReactNode;
+  onCustomize: () => void;
   onOpenButtonTutorial: () => void;
   lyricsStyle: LyricsStyle;
   onChangeLyricsStyle: (style: LyricsStyle) => void;
@@ -396,6 +398,8 @@ export const SettingsMenu = memo(function SettingsMenu({
   onRefetchLyrics,
   onRefetchLyricsFromSource,
   onOpenBridgeSettings,
+  editor,
+  onCustomize,
   onOpenButtonTutorial,
   lyricsStyle,
   onChangeLyricsStyle,
@@ -526,7 +530,7 @@ export const SettingsMenu = memo(function SettingsMenu({
         onRequestClose={onClose}
         supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       >
-        <GestureHandlerRootView
+        {editor ?? <GestureHandlerRootView
           style={[
             styles.overlay,
             !isLandscape && {
@@ -580,6 +584,7 @@ export const SettingsMenu = memo(function SettingsMenu({
               showsVerticalScrollIndicator={false}
             >
 <MenuSection title="Lyrics style">
+                <MenuAction icon="color-palette-outline" label="Customize lyrics" onPress={onCustomize} showChevron />
                 {RENDERER_OPTIONS.map((option) => (
                   <RendererOption
                     key={option.id}
@@ -659,7 +664,7 @@ export const SettingsMenu = memo(function SettingsMenu({
               </MenuSection>
             </ScrollView>
           </Animated.View>
-        </GestureHandlerRootView>
+        </GestureHandlerRootView>}
       </Modal>
 
       {/* QR Code Scanner Modal */}

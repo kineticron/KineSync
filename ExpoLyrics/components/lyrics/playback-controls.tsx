@@ -62,6 +62,7 @@ export type PlaybackControlsLayout =
   | 'landscape-utilities';
 
 type PlaybackControlsProps = {
+  accent?: string;
   controlsDisabled?: boolean;
   previousDisabled?: boolean;
   nextDisabled?: boolean;
@@ -274,6 +275,7 @@ function useControlsRowAccess(
 }
 
 export const PlaybackControls = memo(function PlaybackControls({
+  accent,
   controlsDisabled = false,
   previousDisabled = false,
   nextDisabled = false,
@@ -393,7 +395,7 @@ onPressIn={onUserInteraction}
             <Ionicons
               name={autoHidePlaybackControls ? 'eye-off' : 'eye'}
               size={19}
-              color={autoHidePlaybackControls ? '#FFFFFF' : '#18201E'}
+              color={autoHidePlaybackControls ? (accent ?? '#FFFFFF') : '#18201E'}
             />
 
           </View>
@@ -421,7 +423,7 @@ onPressIn={onUserInteraction}
         <Ionicons
           name="navigate-circle"
           size={21}
-          color={showResumeAutoFollow ? '#FFFFFF' : 'rgba(255,255,255,0.36)'}
+          color={showResumeAutoFollow ? (accent ?? '#FFFFFF') : 'rgba(255,255,255,0.36)'}
         />
       </NativeTouchable>
 
@@ -445,7 +447,7 @@ onPressIn={onUserInteraction}
         disabled={translationLoading}
         hitSlop={8}>
         <View style={[styles.translateButtonInner, translated && !translationLoading && styles.utilityButtonActive]}>
-          <Ionicons name="language" size={18} color={translated && !translationLoading ? "#18201E" : "#FFFFFF"} />
+          <Ionicons name="language" size={18} color={translated && !translationLoading ? "#18201E" : (accent ?? "#FFFFFF")} />
           {translationLoading ? (
             <View style={styles.translateLoadingDots}>
               <View style={styles.translateLoadingDot} />
@@ -483,7 +485,7 @@ onPressIn={onUserInteraction}
             <Ionicons
               name="navigate-circle"
               size={20}
-              color={showResumeAutoFollow ? '#FFFFFF' : 'rgba(255,255,255,0.36)'}
+              color={showResumeAutoFollow ? (accent ?? '#FFFFFF') : 'rgba(255,255,255,0.36)'}
             />
           </NativeTouchable>
         </View>
@@ -509,7 +511,7 @@ onPressIn={onUserInteraction}
             disabled={translationLoading}
             hitSlop={8}>
             <View style={[styles.translateButtonInner, translated && !translationLoading && styles.utilityButtonActive]}>
-              <Ionicons name="language" size={18} color={translated && !translationLoading ? "#18201E" : "#FFFFFF"} />
+              <Ionicons name="language" size={18} color={translated && !translationLoading ? "#18201E" : (accent ?? "#FFFFFF")} />
               {translationLoading ? (
                 <View style={styles.translateLoadingDots}>
                   <View style={styles.translateLoadingDot} />
@@ -535,6 +537,7 @@ onPressIn={onUserInteraction}
         onLayout={event => { timelineAccess.layout.value = { top: event.nativeEvent.layout.y, height: event.nativeEvent.layout.height }; }}
         style={[{ gap: isOverlay ? 2 : 10 }, timelineRevealStyle]}>
       <PlaybackTimeline
+        accent={accent}
         timelineClockEnabled={timelineClockEnabled}
         controlsDisabled={controlsDisabled || seekDisabled}
         pending={pendingCommands?.seekPending}
@@ -564,7 +567,7 @@ onPressIn={onUserInteraction}
           <Ionicons
             name="play-skip-back"
             size={isOverlay ? 22 : 34}
-            color="#FFFFFF"
+            color={accent ?? "#FFFFFF"}
           />
         </TransportButton>
 
@@ -588,7 +591,7 @@ onPressIn={onUserInteraction}
               <Ionicons
                 name="play"
                 size={isOverlay ? 30 : 48}
-                color="#FFFFFF"
+                color={accent ?? "#FFFFFF"}
                 style={isOverlay ? styles.playGlyphOverlay : styles.playGlyph}
               />
             </Reanimated.View>
@@ -602,7 +605,7 @@ onPressIn={onUserInteraction}
               <Ionicons
                 name="pause"
                 size={isOverlay ? 26 : 44}
-                color="#FFFFFF"
+                color={accent ?? "#FFFFFF"}
               />
             </Reanimated.View>
           </View>
@@ -619,7 +622,7 @@ onPressIn={onUserInteraction}
           <Ionicons
             name="play-skip-forward"
             size={isOverlay ? 22 : 34}
-            color="#FFFFFF"
+            color={accent ?? "#FFFFFF"}
           />
         </TransportButton>
       </Reanimated.View>
@@ -652,6 +655,7 @@ onPressIn={onUserInteraction}
 });
 
 const PlaybackTimeline = memo(function PlaybackTimeline({
+  accent,
   controlsDisabled = false,
   pending = false,
   durationMs,
@@ -666,7 +670,7 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
   seekEpoch,
 }: Pick<
   PlaybackControlsProps,
-  'controlsDisabled' | 'durationMs' | 'onScrubPreview' | 'onSeek' | 'onUserInteraction' | 'previewPlaybackSource' | 'timelineClockEnabled'
+  'accent' | 'controlsDisabled' | 'durationMs' | 'onScrubPreview' | 'onSeek' | 'onUserInteraction' | 'previewPlaybackSource' | 'timelineClockEnabled'
 > & {
   pending?: boolean;
   seekEpoch: number | null;
@@ -878,7 +882,7 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
           }}>
           <Reanimated.View style={[styles.timelineTrack, animatedTrackStyle]}>
             <Reanimated.View
-              style={[styles.timelineFill, pending && styles.timelineFillPending, animatedFillStyle]}
+              style={[styles.timelineFill, accent ? { backgroundColor: accent } : null, pending && styles.timelineFillPending, animatedFillStyle]}
             />
           </Reanimated.View>
         </View>

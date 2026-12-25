@@ -21,6 +21,7 @@ import {
 import type { LyricsTimingMode } from "@/lib/lyrics-timing";
 
 type TopBarProps = {
+  accent?: string;
   title: string;
   artist: string;
   artworkUrl: string;
@@ -37,6 +38,7 @@ type TopBarProps = {
 };
 
 export const TopBar = memo(function TopBar({
+  accent,
   title,
   artist,
   artworkUrl,
@@ -89,11 +91,11 @@ export const TopBar = memo(function TopBar({
 
         <View collapsable={false} style={styles.titleWrap}>
           {fitTitle ? <>
-            <Text style={_stableStyle1} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{title}</Text>
-            <Text style={_stableStyle2} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{artist}</Text>
+            <Text style={accent ? [_stableStyle1, {color:accent}] : _stableStyle1} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{title}</Text>
+            <Text style={accent ? [_stableStyle2, {color:accent}] : _stableStyle2} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{artist}</Text>
           </> : <>
-            <MarqueeText style={styles.title}>{title}</MarqueeText>
-            <MarqueeText style={styles.artist}>{artist}</MarqueeText>
+            <MarqueeText style={accent ? [styles.title, {color:accent}] : styles.title}>{title}</MarqueeText>
+            <MarqueeText style={accent ? [styles.artist, {color:accent}] : styles.artist}>{artist}</MarqueeText>
           </>}
         </View>
       </NativeTouchable>
@@ -104,7 +106,7 @@ export const TopBar = memo(function TopBar({
             mode={lyricsTimingMode}
             lyricsSource={lyricsSource}
             size={20}
-            color="#F9FAFC"
+            color={accent ?? "#F9FAFC"}
           />
         ) : null}
 
@@ -125,7 +127,7 @@ export const TopBar = memo(function TopBar({
                 animateIconButtonPressOut(menuScale);
               }}
               onPress={onMenuPress}>
-              <Ionicons name="ellipsis-horizontal" size={17} color="#F9FAFC" />
+              <Ionicons name="ellipsis-horizontal" size={17} color={accent ?? "#F9FAFC"} />
             </NativeTouchable>
           </BlurView>
         </Reanimated.View>

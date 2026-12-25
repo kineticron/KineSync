@@ -36,7 +36,6 @@ import {
   StyleSheet,
   useWindowDimensions,
   View,
-  Text,
 } from "react-native";
 import Reanimated, {
   cancelAnimation,
@@ -89,6 +88,7 @@ import {
   SpotifyBrowserFallback,
   type SpotifyBrowserFallbackHandle,
 } from "@/components/lyrics/spotify-browser-fallback";
+import { useAlbumColors, useLyricTheme } from "@/components/lyrics/use-lyric-theme";
 import { TopBar } from "@/components/lyrics/top-bar";
 import { SpotifyNativeDetector } from "@/components/lyrics/spotify-native-detector";
 import { ArtworkBackground } from "@/components/lyrics/artwork-background";
@@ -302,6 +302,7 @@ const tourTimelinePreviewSource: PreviewPlaybackSource = {
 };
 
 type PlaybackControlsDockProps = {
+  accent?: string;
   controlsDisabled?: boolean;
   previousDisabled?: boolean;
   nextDisabled?: boolean;
@@ -342,6 +343,7 @@ type PlaybackControlsDockProps = {
 };
 
 const PlaybackControlsDock = memo(function PlaybackControlsDock({
+  accent,
   controlsDisabled,
   previousDisabled,
   nextDisabled,
@@ -382,6 +384,7 @@ const PlaybackControlsDock = memo(function PlaybackControlsDock({
 }: PlaybackControlsDockProps) {
   return (
     <PlaybackControls
+      accent={accent}
       controlsDisabled={controlsDisabled}
       previousDisabled={previousDisabled}
       nextDisabled={nextDisabled}
@@ -506,7 +509,10 @@ export default function HomeScreen() {
     if (covered) cancelAlbumWake();
     setScannerCoversPlayer(covered);
   }, [cancelAlbumWake]);
-  const playerVisible = isScreenFocused && !scannerCoversPlayer;
+  const [ThemeEditor, setEditor] = useState<typeof import('@/components/lyrics/theme-editor').ThemeEditor | null>(null);
+  const customizing = !!ThemeEditor;
+  const closeMenu = () => { setEditor(null); setMenuOpen(false); };
+  const playerVisible = isScreenFocused && !scannerCoversPlayer && !customizing;
   const [fullscreenAlbumMode, setFullscreenAlbumMode] = useState(false);
   const [albumLyricsParked, setAlbumLyricsParked] = useState(false);
   const [wakeDrawSupported, setWakeDrawSupported] = useState(false);
@@ -686,6 +692,9 @@ export default function HomeScreen() {
     () => tour.active ? Asset.fromModule(require('@/assets/images/R.png')).uri : normalizeBridgeArtworkUri(trackArtworkUrl),
     [trackArtworkUrl, tour.active],
   );
+  const {theme, save} = useLyricTheme(lyricsStyle);
+  const resolvedTheme = useAlbumColors(theme, resolvedArtworkUrl);
+  const accent = theme.accent === 'native' ? undefined : resolvedTheme.accent;
   const hasResolvedArtwork = resolvedArtworkUrl.length > 0;
 
   useEffect(() => {
@@ -1394,6 +1403,8 @@ export default function HomeScreen() {
     (wakeDrawSupported && !isLandscape && fullscreenAlbumMode && albumLyricsParked && albumWakeID === null);
   const rustLyricsView = (
     <RustLyricsView
+      theme={theme.highlight === 'native' && theme.surrounding === 60
+        ? {size: theme.size, highlight: '', surrounding: 60} : resolvedTheme}
       active={playerVisible && !lyricsOccluded && (!tour.active || tour.foreground)}
       deferPlaybackAnchors={lyricsOccluded}
       albumWakeID={playerVisible && !isLandscape ? albumWakeID : null}
@@ -1647,11 +1658,13 @@ export default function HomeScreen() {
       {playerVisible && isPlaying && lyrics.length > 0 ? (
         <LyricsPlaybackWakeLock />
       ) : null}
-      <ArtworkBackground
+      {theme.dynamic && <ArtworkBackground
         uri={resolvedArtworkUrl}
         playing={isPlaying && !showEmptyState}
         active={playerVisible}
-      />
+      />}
+      {(!theme.dynamic || theme.tint !== 'native') && <View pointerEvents="none"
+        style={[StyleSheet.absoluteFill, {backgroundColor: resolvedTheme.tint + (theme.dynamic ? '99' : '')}]} />}
 
       {isLandscape ? (
         <View style={styles.landscapeRoot}>
@@ -1660,7 +1673,7 @@ export default function HomeScreen() {
               edges={_stableEdges1}
               style={_stableStyle2}
             >
-              <HorizontalPlayerPanel
+              <HorizontalPlayerPanel accent={accent}
                 title={currentTrack?.title || "KineSync"}
                 artist={
                   currentTrack?.artist || ""
@@ -1675,7 +1688,7 @@ export default function HomeScreen() {
                 onArtworkPress={handleLandscapeArtworkPress}
                 controlsOverlayVisible={landscapeArtControlsVisible}
                 controlsOverlay={
-                  <PlaybackControlsDock
+                  <PlaybackControlsDock accent={accent}
                     controlsDisabled={!tour.active && nativeUnavailable}
                     previousDisabled={!tour.active && previousDisabled}
                     nextDisabled={!tour.active && nextDisabled}
@@ -1700,7 +1713,7 @@ export default function HomeScreen() {
                   />
                 }
                 utilityRow={
-                  <PlaybackControlsDock
+                  <PlaybackControlsDock accent={accent}
                     controlsDisabled={!tour.active && nativeUnavailable}
                     previousDisabled={!tour.active && previousDisabled}
                     nextDisabled={!tour.active && nextDisabled}
@@ -1789,7 +1802,7 @@ export default function HomeScreen() {
                 : styles.topSafeArea}
             >
               <Reanimated.View style={lyricsChromeOpacityStyle}>
-                  <TopBar
+                  <TopBar accent={accent}
                   tourHighlight={tour.active && tour.step === 'artwork'}
                   fitTitle={tour.active}
                   title={currentTrack?.title || "KineSync"}
@@ -1858,10 +1871,10 @@ export default function HomeScreen() {
             <Reanimated.View style={styles.fullscreenAlbumMetaOuter}>
               <Reanimated.View style={styles.fullscreenAlbumMetaRow}>
                 <View style={styles.fullscreenAlbumTitleWrap}>
-                  <MarqueeText style={styles.fullscreenAlbumTitle}>
+                  <MarqueeText style={accent ? [styles.fullscreenAlbumTitle, {color:accent}] : styles.fullscreenAlbumTitle}>
                     {currentTrack?.title || "Waiting for Spotify"}
                   </MarqueeText>
-                  <MarqueeText style={styles.fullscreenAlbumArtist}>
+                  <MarqueeText style={accent ? [styles.fullscreenAlbumArtist, {color:accent}] : styles.fullscreenAlbumArtist}>
                     {currentTrack?.artist || "Desktop bridge not detected yet"}
                   </MarqueeText>
                 </View>
@@ -1892,7 +1905,7 @@ export default function HomeScreen() {
                         <Ionicons
                           name="ellipsis-horizontal"
                           size={18}
-                          color="#F9FAFC"
+                          color={accent ?? "#F9FAFC"}
                         />
                       </NativeTouchable>
                     </BlurView>
@@ -1993,7 +2006,7 @@ export default function HomeScreen() {
             style={[styles.controlsCoverageClip, controlsCoverageClipStyle]}>
             <Reanimated.View pointerEvents="box-none" style={controlsCoverageContentStyle}
               onLayout={event => handleControlsDockLayout(event.nativeEvent.layout.height)}>
-          <PlaybackControlsDock
+          <PlaybackControlsDock accent={accent}
             controlsDisabled={!tour.active && nativeUnavailable}
             previousDisabled={!tour.active && previousDisabled}
             nextDisabled={!tour.active && nextDisabled}
@@ -2033,13 +2046,13 @@ export default function HomeScreen() {
             fullscreenActions={
               <>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open local vault" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/vault")}>
-                  <Ionicons name="library-outline" size={20} color="#FFFFFF" />
+                  <Ionicons name="library-outline" size={20} color={accent ?? "#FFFFFF"} />
                 </NativeTouchable>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel={albumWakeID === null ? "Show lyrics" : "Cancel lyrics reveal"} accessibilityState={{ busy: albumWakeID !== null }} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, tour.active && tour.step === 'lyrics' && styles.tourHighlight, pressed && styles.fullscreenBottomButtonPressed]} onPress={handleShowLyrics}>
-                  <LyricsTypeIcon mode={lyricsTimingMode === "unknown" ? "interpolated" : lyricsTimingMode} size={17} color="#FFFFFF" />
+                  <LyricsTypeIcon mode={lyricsTimingMode === "unknown" ? "interpolated" : lyricsTimingMode} size={17} color={accent ?? "#FFFFFF"} />
                 </NativeTouchable>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open settings" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/explore")}>
-                  <Ionicons name="settings-outline" size={20} color="#FFFFFF" />
+                  <Ionicons name="settings-outline" size={20} color={accent ?? "#FFFFFF"} />
                 </NativeTouchable>
               </>
             }
@@ -2072,10 +2085,23 @@ export default function HomeScreen() {
         : <SpotifyBrowserFallback ref={spotifyBrowserRef} />)}
 
       <SettingsMenu
+        editor={ThemeEditor && (
+          <ThemeEditor initial={theme} close={closeMenu}
+            apply={async next => {
+              await save(next);
+              setLyricsStyle(next.style);
+              closeMenu();
+            }} />
+        )}
+        onCustomize={() => {
+          void import('@/components/lyrics/theme-editor')
+            .then(module => setEditor(() => module.ThemeEditor))
+            .catch(() => Alert.alert('Could not open the theme editor'));
+        }}
         open={menuOpen}
         onScannerCoverageChange={handleScannerCoverageChange}
         landscapeAnchorWidth={isLandscape ? landscapeLeftPaneWidth : undefined}
-        onClose={() => setMenuOpen(false)}
+        onClose={closeMenu}
         onReconnectBridge={() => {
           setMenuOpen(false);
           bridgeClient.reconnectNow();

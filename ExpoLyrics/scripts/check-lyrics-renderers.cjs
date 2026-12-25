@@ -146,6 +146,7 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
     jsx: (type, props) => ({ type, props }),
     RustLyricsView: 'rust',
     isLandscape, lyricsStyle, lyricsMounted: true, showEmptyState: false, isScreenFocused: true,
+    customizing: false, theme: { highlight:'native', size:100, surrounding:60 }, resolvedTheme: {},
     fullscreenAlbumMode: false, albumLyricsParked: false, scannerCoversPlayer: false,
     wakeDrawSupported: true, albumWakeID: null, completeAlbumWake: handler, setWakeDrawSupported: handler,
     tour: { active: true, foreground: true, onboardingVisible: false },

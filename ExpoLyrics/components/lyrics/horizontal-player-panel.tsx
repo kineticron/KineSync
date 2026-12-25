@@ -30,6 +30,7 @@ import type { LyricsTimingMode } from "@/lib/lyrics-timing";
 import { fitLandscapeArtwork } from "@/constants/player-layout";
 
 type HorizontalPlayerPanelProps = {
+  accent?: string;
   title: string;
   artist: string;
   artworkUrl: string;
@@ -46,6 +47,7 @@ type HorizontalPlayerPanelProps = {
 };
 
 export const HorizontalPlayerPanel = memo(function HorizontalPlayerPanel({
+  accent,
   title,
   artist,
   artworkUrl,
@@ -116,8 +118,8 @@ export const HorizontalPlayerPanel = memo(function HorizontalPlayerPanel({
       </View>
 
       <View style={styles.metaSection} onLayout={event => setMetadataHeight(event.nativeEvent.layout.height)}>
-        <MarqueeText style={styles.title}>{title}</MarqueeText>
-        <MarqueeText style={styles.artist}>{artist}</MarqueeText>
+        <MarqueeText style={accent ? [styles.title, {color:accent}] : styles.title}>{title}</MarqueeText>
+        <MarqueeText style={accent ? [styles.artist, {color:accent}] : styles.artist}>{artist}</MarqueeText>
 
         <View style={styles.actionRow}>
           {utilityRow}
@@ -128,7 +130,7 @@ export const HorizontalPlayerPanel = memo(function HorizontalPlayerPanel({
                 mode={lyricsTimingMode}
                 lyricsSource={lyricsSource}
                 size={20}
-                color="#F9FAFC"
+                color={accent ?? "#F9FAFC"}
               />
             </View>
           ) : null}
@@ -155,7 +157,7 @@ export const HorizontalPlayerPanel = memo(function HorizontalPlayerPanel({
                   <Ionicons
                     name="ellipsis-horizontal"
                     size={17}
-                    color="#F9FAFC"
+                    color={accent ?? "#F9FAFC"}
                   />
                 </NativeTouchable>
               </BlurView>

@@ -8,7 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { buildSync, transformSync } = require('esbuild');
 const app = path.resolve(__dirname, '..');
-const read = file => fs.readFileSync(path.join(__dirname, file), 'utf8');
+const read = file => fs.readFileSync(path.join(__dirname, file), 'utf8').replaceAll('\r\n', '\n');
 const swift = read('../modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift');
 const android = read('../modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/KineSyncRustLyricsView.kt');
 
