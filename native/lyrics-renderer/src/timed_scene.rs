@@ -377,6 +377,11 @@ impl TrackScene {
             // lead has ended keeps its reveal and glow while a background voice
             // is still singing.
             let active_row = time >= line.start && time < line.background_end;
+            let gain = if active_row {
+                1.0
+            } else {
+                self.surrounding_gain
+            };
             let row_top = y + cached.top;
             let full_bounds = Rect::new(
                 -64.0,
@@ -414,13 +419,14 @@ impl TrackScene {
                         },
                         |r| r.outer,
                     );
-                    let alpha = if spicy {
-                        spicy_voice_alpha(voice.background, sung) * outer
-                    } else {
-                        row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
-                            r.dark * r.outer
-                        }) * voice.alpha
-                    };
+                    let alpha = gain
+                        * if spicy {
+                            spicy_voice_alpha(voice.background, sung) * outer
+                        } else {
+                            row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
+                                r.dark * r.outer
+                            }) * voice.alpha
+                        };
                     let base = Affine::translate((voice.x, row_top + voice.offset + voice.padding));
                     // AMLL ducks its line scale on background voices.
                     let transform = if !spicy && effect.motion() && !voice.background {
@@ -437,7 +443,7 @@ impl TrackScene {
                     scene.push_layer(
                         Fill::NonZero,
                         BlendMode::default(),
-                        alpha as f32,
+                        alpha.min(1.0) as f32,
                         transform,
                         &full_bounds,
                     );
@@ -452,7 +458,7 @@ impl TrackScene {
                         t.draw(
                             scene,
                             transform,
-                            outer * voice.alpha,
+                            gain * outer * voice.alpha,
                             time,
                             interval,
                             effect.glow(),
@@ -487,7 +493,7 @@ impl TrackScene {
                 let interval = paint.interval();
                 let sung = time > interval.1;
                 let background = voice.background;
-                let outer = row.outer * voice.alpha;
+                let outer = gain * row.outer * voice.alpha;
                 let size = voice.size;
                 // Spicy scales background word/letter motion by the parent type size.
                 let unit = voice.unit;
@@ -745,6 +751,11 @@ impl TrackScene {
             let row = state.row(index);
             let line = &self.lines()[index];
             let active_row = time >= line.start && time < line.background_end;
+            let gain = if active_row {
+                1.0
+            } else {
+                self.surrounding_gain
+            };
             let row_top = y + cached.top;
             let full_bounds = [
                 -64.0_f32,
@@ -786,13 +797,14 @@ impl TrackScene {
                         },
                         |r| r.outer,
                     );
-                    let alpha = if spicy {
-                        spicy_voice_alpha(voice.background, sung) * outer
-                    } else {
-                        row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
-                            r.dark * r.outer
-                        }) * voice.alpha
-                    };
+                    let alpha = gain
+                        * if spicy {
+                            spicy_voice_alpha(voice.background, sung) * outer
+                        } else {
+                            row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
+                                r.dark * r.outer
+                            }) * voice.alpha
+                        };
                     let base = Affine::translate((voice.x, row_top + voice.offset + voice.padding));
                     let transform = if !spicy && effect.motion() && !voice.background {
                         base * pivot(
@@ -807,7 +819,7 @@ impl TrackScene {
                     };
                     let group_id = (atlas.groups.len() + 1) as u32;
                     atlas.groups.push(crate::glyph_atlas::AtlasGroup {
-                        alpha: alpha as f32,
+                        alpha: alpha.min(1.0) as f32,
                         bounds: full_bounds,
                         transform: affine_arr(transform),
                     });
@@ -908,7 +920,7 @@ impl TrackScene {
                 let interval = paint.interval();
                 let sung = time > interval.1;
                 let background = voice.background;
-                let outer = row.outer * voice.alpha;
+                let outer = gain * row.outer * voice.alpha;
                 let size = voice.size;
                 let unit = voice.unit;
                 let base = Affine::translate((voice.x, row_top + voice.offset + voice.padding));

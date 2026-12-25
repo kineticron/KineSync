@@ -604,9 +604,9 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
                 .layout_cache
                 .insert(std::mem::take(&mut engine.layout_key), old);
         }
-        engine.set_theme(theme);
         engine.layout_key = key;
         engine.layout = Some(layout);
+        engine.set_theme(theme);
         engine.appearance.reset();
         engine.revise_content(generation, render_epoch, reduce_motion, track_changed, true);
         Ok(0)
@@ -889,6 +889,7 @@ pub extern "C" fn kr_resize(handle: u64, width: u32, height: u32, scale: f32) ->
         };
         engine.crossfading = false;
         if let (Some(previous), Some(layout)) = (engine.layout.as_ref(), &mut layout) {
+            layout.surrounding_gain = previous.surrounding_gain;
             resize_track_scroll(
                 &mut engine.scroll,
                 previous,
@@ -1666,6 +1667,7 @@ impl Engine {
                         return Err(error.to_string());
                     }
                 };
+                candidate.surrounding_gain = old.surrounding_gain;
                 pose.apply(&mut self.scroll, &candidate, time);
                 let old = self.layout.replace(candidate).expect("existing geometry");
                 self.layout_cache
@@ -1708,6 +1710,9 @@ impl Engine {
     }
 
     fn set_theme(&mut self, theme: Option<[u8; 4]>) -> bool {
+        if let Some(layout) = &mut self.layout {
+            layout.surrounding_gain = theme.map_or(1.0, |value| f64::from(value[3]) / 60.0);
+        }
         #[cfg(test)]
         {
             self.surface.0.as_mut().is_some_and(|s| s.set_theme(theme))

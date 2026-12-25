@@ -123,6 +123,7 @@ pub struct TrackScene {
     pub width: u32,
     pub height: u32,
     pub font_size: f64,
+    pub(crate) surrounding_gain: f64,
     pub glyph_count: usize,
     pub missing_glyphs: usize,
     prefix: RowOffsets,
@@ -720,6 +721,7 @@ impl TrackScene {
         let dot_glyph = (settings.style == crate::typography::Style::Spicy)
             .then(|| crate::interlude::DotGlyph::prepare(fonts, f64::from(primary_size)));
         Ok(Self {
+            surrounding_gain: 1.0,
             timing: TimingIndex::new(&lines),
             lines,
             prefix: RowOffsets::new(&cached, 0.0),
@@ -1322,6 +1324,7 @@ impl TrackScene {
             .collect();
         let resident = (0..cached.len()).collect();
         Ok(Self {
+            surrounding_gain: 1.0,
             timing: TimingIndex::new(&lines),
             lines,
             prefix: RowOffsets::new(

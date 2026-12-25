@@ -774,12 +774,12 @@ impl Gpu {
     }
 
     fn write_colors(&self) {
-        let values = if let Some([r, g, b, level]) = self
+        let values = if let Some([r, g, b, _]) = self
             .theme
             .filter(|_| self.tuning_colors == Default::default())
         {
             let [r, g, b] = [r, g, b].map(|v| f32::from(v) / 255.0);
-            [r, g, b, 1.0, r, g, b, f32::from(level) / 60.0]
+            [r, g, b, 1.0, r, g, b, 1.0]
         } else {
             let [r, g, b] = self.tuning_colors.foreground;
             let [gr, gg, gb] = self.tuning_colors.glow;
@@ -2673,6 +2673,43 @@ mod ownership_tests {
 
     #[test]
     #[ignore = "requires a working Vulkan adapter; run explicitly for host tuning pixel proof"]
+    fn themed_reveal_keeps_unsung_text_neutral_and_restores_default() {
+        use vello::{
+            kurbo::{Affine, Rect},
+            peniko::Fill,
+        };
+        let mut gpu = pollster::block_on(Gpu::new(64, 64)).unwrap();
+        let mut lyrics = Scene::new();
+        for (x, alpha) in [(4.0, 0.85), (36.0, 0.50)] {
+            lyrics.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                crate::timed_scene::encoded(alpha, 0.0, 0.0, 1.0),
+                None,
+                &Rect::new(x, 12.0, x + 24.0, 52.0),
+            );
+        }
+        let render = |gpu: &mut Gpu| {
+            gpu.render_frame_with_overlay(&lyrics, None, (0.0, 64.0), 0.0, false, true, false)
+                .unwrap();
+            gpu.read_pixels().unwrap()
+        };
+        let defaults = render(&mut gpu);
+        gpu.theme = Some([124, 245, 216, 60]);
+        gpu.write_colors();
+        let pixels = render(&mut gpu);
+        let sung = 4 * (32 * 64 + 16);
+        let unsung = sung + 4 * 32;
+        assert!(pixels[sung] < pixels[sung + 2] && pixels[sung + 2] < pixels[sung + 1]);
+        assert_eq!(pixels[sung + 3], defaults[sung + 3]);
+        assert_eq!(pixels[unsung], pixels[unsung + 1]);
+        gpu.theme = None;
+        gpu.write_colors();
+        assert_eq!(render(&mut gpu), defaults);
+    }
+
+    #[test]
+    #[ignore = "requires a working Vulkan adapter"]
     fn tuning_reconstructs_independent_premultiplied_tints_and_preserves_footer() {
         use crate::dev_tuning::{Colors, Effects};
         use vello::{
