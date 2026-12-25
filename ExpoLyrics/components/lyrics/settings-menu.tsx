@@ -58,7 +58,7 @@ type SettingsMenuProps = {
   onRefetchLyrics: () => void;
   onRefetchLyricsFromSource: (source: LyricsSourcePreference) => void;
   onOpenBridgeSettings: () => void;
-  editor?: React.ReactNode;
+  editor?: React.ReactElement | null;
   onCustomize: () => void;
   onOpenButtonTutorial: () => void;
   lyricsStyle: LyricsStyle;

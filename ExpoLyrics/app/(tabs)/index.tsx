@@ -2086,14 +2086,14 @@ export default function HomeScreen() {
         : <SpotifyBrowserFallback ref={spotifyBrowserRef} />)}
 
       <SettingsMenu
-        editor={customizing && ThemeEditor && (
+        editor={customizing && ThemeEditor ? (
           <ThemeEditor initial={theme} close={closeMenu}
             apply={async next => {
               await save(next);
               setLyricsStyle(next.style);
               closeMenu();
             }} />
-        )}
+        ) : null}
         onCustomize={() => {
           setEditorRequested(true);
           if (!ThemeEditor) {
@@ -2110,23 +2110,23 @@ export default function HomeScreen() {
         landscapeAnchorWidth={isLandscape ? landscapeLeftPaneWidth : undefined}
         onClose={closeMenu}
         onReconnectBridge={() => {
-          setMenuOpen(false);
+          closeMenu();
           bridgeClient.reconnectNow();
         }}
         onRefetchLyrics={() => {
-          setMenuOpen(false);
+          closeMenu();
           void refreshLyricsForCurrentTrack("auto", { force: true });
         }}
         onRefetchLyricsFromSource={(source) => {
-          setMenuOpen(false);
+          closeMenu();
           void refreshLyricsForCurrentTrack(source, { force: true });
         }}
         onOpenBridgeSettings={() => {
-          setMenuOpen(false);
+          closeMenu();
           router.push("/(tabs)/explore");
         }}
         onOpenButtonTutorial={() => {
-          setMenuOpen(false);
+          closeMenu();
           usePlayerTourStore.getState().start();
         }}
         lyricsStyle={lyricsStyle}
