@@ -129,7 +129,7 @@ function loadNative(): { api: NativeApi | null; view: React.ComponentType<Props>
   if (Platform.OS !== 'ios' && Platform.OS !== 'android') return { api: null, view: null, error: 'Rust native surfaces require iOS or Android' };
   try {
     const api = requireOptionalNativeModule<NativeApi>('KineSyncRustLyrics');
-    if (!api || api.abiVersion() !== 11) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
+    if (!api || api.abiVersion() !== 12) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
     return { api, view: requireNativeViewManager<Props>('KineSyncRustLyrics'), error: '' };
   } catch (error) { return { api: null, view: null, error: `Rust module unavailable: ${String(error)}` }; }
 }
@@ -212,9 +212,10 @@ const emptyScrubPreview: ScrubPreviewSource = {
 };
 
 export const RustLyricsView = memo(function RustLyricsView({ active, deferPlaybackAnchors = false, albumWakeID = null, onAlbumWakeReady, onWakeDrawSupported, previewPositionMs: seekPreviewPositionMs, previewPositionSource, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
-  demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
+  theme, demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
   active: boolean; deferPlaybackAnchors?: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
   albumWakeID?: number | null; onAlbumWakeReady?: (wakeID: number) => void; onWakeDrawSupported?: (supported: boolean) => void;
+  theme?: {highlight: string; size: number; surrounding: number};
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
   demoInteractive?: boolean;
   fontScale?: number; showTranslatedText?: boolean;
@@ -285,16 +286,21 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   const showTranslation = usePlaybackValue(useFallbackPlayback, showTranslatedText ?? true, state => state.showTranslatedText);
   const window = useWindowDimensions();
   const landscape = window.width > window.height;
-  const fontScale = (isDemo ? demoFontScale : undefined) ?? (landscape ? LANDSCAPE_FONT_SCALE : 1);
+  const fontScale = ((isDemo ? demoFontScale : undefined) ?? (landscape ? LANDSCAPE_FONT_SCALE : 1)) * ((theme?.size ?? 100) / 100);
+  const highlight = theme?.highlight;
+  const level = theme?.surrounding;
   const prepared = useMemo(() => {
     const started = performance.now();
     if (showingFallback || showStaticLyrics) return { body: null, key: '', error: '', started };
     try {
-      const body = prepareRustTrackBody(trackId, lyrics, style === 'amll' ? 'amll' : 'spicy', fontScale, landscape, showTranslation, credits, empty);
+      const base = prepareRustTrackBody(trackId, lyrics, style === 'amll' ? 'amll' : 'spicy', fontScale, landscape, showTranslation, credits, empty);
+      const body = highlight ? { ...base, theme: [
+        ...[1, 3, 5].map(i => parseInt(highlight.slice(i, i + 2), 16)), level,
+      ] } : base;
       return { body, key: rustTrackContentKey(body), error: '', started };
     }
     catch (error) { return { body: null, key: '', error: String(error), started }; }
-  }, [lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty, showingFallback, showStaticLyrics]);
+  }, [highlight, level, lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty, showingFallback, showStaticLyrics]);
   const [previousRevision, setRevision] = useState<PacketRevision | null>(null);
   const contentKey = prepared.error || prepared.key;
   let packetRevision = previousRevision;
@@ -712,7 +718,6 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
     <View style={styles.gestureWrap} pointerEvents={interactive ? undefined : 'none'} {...(nativeGestureReady ? panResponder.panHandlers : {})}>
       {(unavailable || failed) ? <Text style={styles.rendererError}>
         {isDemo && !demoInteractive ? 'Lyrics preview unavailable.' : 'Lyrics renderer unavailable.'}
-        {' Choose Skia in Settings → Advanced → Lyrics renderer.'}
         {__DEV__ && visibleError ? ` ${visibleError}` : null}
       </Text> : null}
       {renderNative ? <NativeView key={surfaceEpoch} ref={tuning.ref}

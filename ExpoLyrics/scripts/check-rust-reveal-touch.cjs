@@ -33,7 +33,7 @@ function mountView(os) {
       PanResponder: { create: panHandlers => ({ panHandlers }) },
     },
     'expo-modules-core': {
-      requireOptionalNativeModule: () => ({ abiVersion: () => 11 }),
+      requireOptionalNativeModule: () => ({ abiVersion: () => 12 }),
       requireNativeViewManager: () => 'RustSurface',
     },
     '@/store/playback-store': {},

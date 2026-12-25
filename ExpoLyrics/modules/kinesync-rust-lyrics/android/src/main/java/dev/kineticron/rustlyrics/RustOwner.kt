@@ -164,7 +164,7 @@ internal class RustOwner(
     if (u.width <= 0 || u.height <= 0) return
     val w = minOf(8192, u.width); val h = minOf(8192, u.height)
     if (handle == 0L) {
-      if (RustBridge.abiVersion() != 11) { failed = true; emit(mapOf("state" to "error", "message" to "Rust ABI mismatch")); return }
+      if (RustBridge.abiVersion() != 12) { failed = true; emit(mapOf("state" to "error", "message" to "Rust ABI mismatch")); return }
       val s = Surface(texture)
       surface = s
       handle = RustBridge.create(s, w, h, u.scale)

@@ -163,7 +163,7 @@ const imports = {
     AppState: { addEventListener: () => ({ remove() {} }) },
     StyleSheet: { create: x => x }, useWindowDimensions: () => ({ width: 390, height: 640 }),
     Linking: { openURL: () => Promise.resolve() }, PanResponder: { create: handlers => ({ panHandlers: handlers }) } },
-  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 11, monotonicMs: () => 1000, contentTransitionAvailable: () => true }), requireNativeViewManager: () => 'NativeView' },
+  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 12, monotonicMs: () => 1000, contentTransitionAvailable: () => true }), requireNativeViewManager: () => 'NativeView' },
   '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(store), { getState: () => store, subscribe: subscribeStore }) },
   '@/lib/rust-lyrics-protocol': require('../lib/rust-lyrics-protocol.js'),
   '@/lib/rust-lyrics-preparation': prepared.exports,

@@ -123,6 +123,7 @@ pub struct Gpu {
     target_view: TextureView,
     filter: Filter,
     tuning_effects: crate::dev_tuning::Effects,
+    theme: Option<[u8; 4]>,
     tuning_colors: crate::dev_tuning::Colors,
     retained: crate::frame_reuse::RetainedFrameState,
     frame_reuse_enabled: bool,
@@ -680,6 +681,7 @@ impl Gpu {
             target_view,
             filter,
             tuning_effects: Default::default(),
+            theme: None,
             tuning_colors: Default::default(),
             retained: crate::frame_reuse::RetainedFrameState::default(),
             frame_reuse_enabled: false,
@@ -766,14 +768,26 @@ impl Gpu {
                     .write_buffer(buffer, 0, &gaussian_uniform(values));
             }
         }
-        if colors != self.tuning_colors {
+        if colors != self.tuning_colors || self.theme.is_some() {
+            self.write_colors();
+        }
+    }
+
+    fn write_colors(&self) {
+        let values = if let Some([r, g, b, level]) = self
+            .theme
+            .filter(|_| self.tuning_colors == Default::default())
+        {
+            let [r, g, b] = [r, g, b].map(|v| f32::from(v) / 255.0);
+            [r, g, b, 1.0, r, g, b, f32::from(level) / 60.0]
+        } else {
             let [r, g, b] = self.tuning_colors.foreground;
             let [gr, gg, gb] = self.tuning_colors.glow;
             let active = f32::from(self.tuning_colors != crate::dev_tuning::Colors::default());
-            let values = [r, g, b, active, gr, gg, gb, 0.0];
-            let bytes: [u8; 32] = std::array::from_fn(|i| values[i / 4].to_le_bytes()[i % 4]);
-            self.queue.write_buffer(&self.filter.tint, 0, &bytes);
-        }
+            [r, g, b, active, gr, gg, gb, 0.0]
+        };
+        let bytes: [u8; 32] = std::array::from_fn(|i| values[i / 4].to_le_bytes()[i % 4]);
+        self.queue.write_buffer(&self.filter.tint, 0, &bytes);
     }
 
     fn set_tuning(
@@ -1515,6 +1529,16 @@ pub struct SurfaceRenderer {
     _instance: Instance,
 }
 impl SurfaceRenderer {
+    pub(crate) fn set_theme(&mut self, theme: Option<[u8; 4]>) -> bool {
+        if self.gpu.theme == theme {
+            return false;
+        }
+        self.gpu.theme = theme;
+        self.gpu.write_colors();
+        self.gpu.retained.invalidate_and_bump();
+        true
+    }
+
     pub fn capabilities(&self) -> u32 {
         self.gpu.capabilities
     }

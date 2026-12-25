@@ -57,7 +57,7 @@ function load(available, live) {
       PanResponder: { create: () => ({ panHandlers: {} }) }, useWindowDimensions: () => ({ width: 390, height: 844 }),
     },
     'expo-modules-core': {
-      requireOptionalNativeModule: () => available ? { abiVersion: () => 11, monotonicMs: () => 9000, contentTransitionAvailable: () => true } : null,
+      requireOptionalNativeModule: () => available ? { abiVersion: () => 12, monotonicMs: () => 9000, contentTransitionAvailable: () => true } : null,
       requireNativeViewManager: () => 'NativeView',
     },
     '@/store/playback-store': { usePlaybackStore: Object.assign(live ? select => select(live) : rejectLiveInput, {

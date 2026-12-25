@@ -50,6 +50,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             let coverage=color.r;
             let glow_coverage=alpha-coverage;
             color=vec4<f32>(linear(tint.foreground.rgb)*coverage + linear(tint.glow.rgb)*glow_coverage, alpha);
+            if tint.glow.a > 0.0 {
+                // Keep the reveal bright and let quieter glyphs recede to neutral.
+                let lit = smoothstep(0.48, 0.94, coverage);
+                let gain = mix(tint.glow.a, 1.0, lit);
+                let opacity = min(alpha * gain, 1.0);
+                color = vec4<f32>(mix(vec3<f32>(1.0), linear(tint.foreground.rgb), lit) * opacity, opacity);
+            }
         } else {
 /* DEV_TUNING_END */        color=vec4<f32>(alpha);
 /* DEV_TUNING_BEGIN */        }

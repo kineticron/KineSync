@@ -7,6 +7,9 @@ use std::time::Instant;
 #[serde(deny_unknown_fields)]
 pub struct TrackPacket {
     pub schema: u32,
+    /// sRGB highlight and relative surrounding line brightness.
+    #[serde(default)]
+    pub theme: Option<[u8; 4]>,
     #[serde(default)]
     pub settings: Option<crate::typography::Settings>,
     pub generation: u64,
@@ -85,6 +88,7 @@ impl TrackPacket {
         // that older binaries reject, so ABI8 (not the schema number) is the
         // client-compatibility gate. Old packets parse with no backgrounds.
         if packet.schema != 6
+            || packet.theme.is_some_and(|t| !(40..=75).contains(&t[3]))
             || packet
                 .settings
                 .as_ref()

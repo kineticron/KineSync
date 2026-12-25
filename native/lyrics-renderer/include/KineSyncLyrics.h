@@ -23,13 +23,14 @@ typedef struct {
   uint32_t visible_changes;
 } KRMetrics;
 uint32_t kr_abi_version(void);
-/* ABI 11 makes manual release carry its monotonic clock, defines the fling
+/* ABI 12 adds optional theme [red, green, blue, brightness] to schema 6.
+   ABI 11 makes manual release carry its monotonic clock, defines the fling
    recapture return and requires a ready anchored layout for release recapture.
    ABI 10 added footer hit targets and static empty packets. ABI9 added idle-frame
    scheduling metrics and a resume display step.
    Schema6 includes background voices. The ABI is the client compatibility gate. */
 /* Native owner retains CAMetalLayer (iOS) or acquired ANativeWindow (Android)
-   until kr_destroy completes. Same ABI11 contract on both platforms. */
+   until kr_destroy completes. Same ABI12 contract on both platforms. */
 uint64_t kr_create(void *retained_native_surface, uint32_t width, uint32_t height, float scale);
 /* ABI8: font bytes copied once before the first track; immutable owner font set. */
 int32_t kr_set_fonts(uint64_t handle, const uint8_t *regular, size_t regular_length, const uint8_t *bold, size_t bold_length);

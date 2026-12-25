@@ -274,7 +274,7 @@ fn dimensions(width: u32, height: u32, scale: f32) -> Result<(), String> {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kr_abi_version() -> u32 {
-    11
+    12
 }
 /// # Safety
 /// `layer` is a CAMetalLayer on iOS or ANativeWindow on Android.
@@ -480,6 +480,7 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
         if packet.generation <= engine.timeline.generation {
             return Ok(1);
         }
+        let theme = packet.theme;
         let generation = packet.generation;
         let track_id = packet.track_id.clone();
         let render_epoch = packet.render_epoch;
@@ -552,7 +553,8 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
             geometry,
         )?;
         if !track_changed && engine.layout.is_some() && engine.layout_key == key {
-            engine.revise_content(generation, render_epoch, reduce_motion, false, false);
+            let changed = engine.set_theme(theme);
+            engine.revise_content(generation, render_epoch, reduce_motion, false, changed);
             return Ok(0);
         }
         let mut layout = if let Some(cached) = engine.layout_cache.take(&key) {
@@ -602,6 +604,7 @@ pub unsafe extern "C" fn kr_set_track(handle: u64, bytes: *const u8, length: usi
                 .layout_cache
                 .insert(std::mem::take(&mut engine.layout_key), old);
         }
+        engine.set_theme(theme);
         engine.layout_key = key;
         engine.layout = Some(layout);
         engine.appearance.reset();
@@ -1702,6 +1705,17 @@ impl Engine {
             self.restore_manual_after_empty = false;
         }
         Ok(())
+    }
+
+    fn set_theme(&mut self, theme: Option<[u8; 4]>) -> bool {
+        #[cfg(test)]
+        {
+            self.surface.0.as_mut().is_some_and(|s| s.set_theme(theme))
+        }
+        #[cfg(not(test))]
+        {
+            self.surface.set_theme(theme)
+        }
     }
 
     fn revise_content(
@@ -3203,7 +3217,7 @@ mod tests {
 
     #[test]
     fn abi_v11_metrics_layout_matches_header() {
-        assert_eq!(kr_abi_version(), 11);
+        assert_eq!(kr_abi_version(), 12);
         assert_eq!(std::mem::size_of::<Metrics>(), 168);
         assert_eq!(std::mem::offset_of!(Metrics, capabilities), 80);
         assert_eq!(std::mem::offset_of!(Metrics, animating), 84);
