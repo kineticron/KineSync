@@ -404,7 +404,10 @@ impl TrackScene {
                     );
                 }
             };
-            let detailed = (active_row || row.is_some_and(|r| r.releasing))
+            let detailed = (active_row
+                || row.is_some_and(|r| {
+                    r.releasing || (self.inactive_brightness.is_some() && r.theme_release > 0.0)
+                }))
                 && cached.timed_ready()
                 && row.is_some();
             if !detailed {
@@ -642,7 +645,7 @@ impl TrackScene {
                             (x, fade)
                         };
                         let (bright, dark) = if let Some(level) = self.inactive_brightness {
-                            (if active_row { 1.0 } else { level }, level)
+                            (level + (1.0 - level) * row.theme_release, level)
                         } else if spicy && !active_row {
                             // A settled/dimmed Spicy voice paints its own sung or
                             // unsung alpha instead of the reveal shader.
@@ -796,7 +799,10 @@ impl TrackScene {
                 (f64::from(self.width) + 64.0) as f32,
                 (cached.height + 64.0) as f32,
             ];
-            let detailed = (active_row || row.is_some_and(|r| r.releasing))
+            let detailed = (active_row
+                || row.is_some_and(|r| {
+                    r.releasing || (self.inactive_brightness.is_some() && r.theme_release > 0.0)
+                }))
                 && cached.timed_ready()
                 && row.is_some();
             if !detailed {
@@ -1080,7 +1086,7 @@ impl TrackScene {
                             (x, fade)
                         };
                         let (bright, dark) = if let Some(level) = self.inactive_brightness {
-                            (if active_row { 1.0 } else { level }, level)
+                            (level + (1.0 - level) * row.theme_release, level)
                         } else if spicy && !active_row {
                             let alpha = spicy_voice_alpha(background, sung);
                             (alpha, alpha)

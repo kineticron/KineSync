@@ -34,6 +34,10 @@ pub struct RowState {
     pub bright: f64,
     pub dark: f64,
     pub outer: f64,
+    /// Reveal-to-inactive blend, driven by the existing row-opacity timing.
+    pub theme_release: f64,
+    from_theme_release: f64,
+    theme_release_start: f64,
     target_outer: f64,
     from_outer: f64,
     outer_start: f64,
@@ -68,6 +72,8 @@ impl AppearanceState {
             for row in self.rows.values_mut() {
                 row.from_outer = row.outer;
                 row.outer_start = native_ms;
+                row.from_theme_release = row.theme_release;
+                row.theme_release_start = native_ms;
             }
         }
         self.timing = timing;
@@ -165,6 +171,9 @@ impl AppearanceState {
                     },
                     dark: if spicy || active || paused { 0.4 } else { 0.2 },
                     outer,
+                    theme_release: if active { 1.0 } else { 0.0 },
+                    from_theme_release: if active { 1.0 } else { 0.0 },
+                    theme_release_start: native_ms,
                     target_outer: outer,
                     from_outer: outer,
                     outer_start: native_ms,
@@ -212,6 +221,10 @@ impl AppearanceState {
                 && time < line.start
                 && primed.is_some_and(|(start, end)| i >= start && i <= end);
             row.clock.advance(active, time, dt * 1000.0);
+            if row.active && !active {
+                row.from_theme_release = row.theme_release;
+                row.theme_release_start = native_ms;
+            }
             row.active = active;
             let target = if spicy {
                 if active || pre_active {
@@ -243,6 +256,18 @@ impl AppearanceState {
                 style_timing::bezier(fraction, 0.25, 0.1, 0.25, 1.0)
             };
             row.outer = row.from_outer + (target - row.from_outer) * eased;
+            let release_fraction =
+                ((native_ms - row.theme_release_start) / duration).clamp(0.0, 1.0);
+            let release_eased = if spicy {
+                style_timing::bezier(release_fraction, 0.61, 1.0, 0.88, 1.0)
+            } else {
+                style_timing::bezier(release_fraction, 0.25, 0.1, 0.25, 1.0)
+            };
+            row.theme_release = if active {
+                1.0
+            } else {
+                row.from_theme_release * (1.0 - release_eased)
+            };
             let mut line_animating = false;
             if spicy {
                 for voice in &mut row.voices {
@@ -319,7 +344,8 @@ impl AppearanceState {
                     })
                 };
             row.animating = effect.motion()
-                && ((row.from_outer != target && fraction < 1.0)
+                && ((track.inactive_brightness.is_some() && !active && row.theme_release > 0.0)
+                    || (row.from_outer != target && fraction < 1.0)
                     || if spicy {
                         row.voices
                             .iter()

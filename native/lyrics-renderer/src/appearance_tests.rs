@@ -557,3 +557,83 @@ fn surface_copy_preserves_text_orientation_and_clears_previous_glyphs() {
     assert!(gpu.read_pixels().unwrap().iter().all(|v| *v == 0));
     assert!(gpu.surface_pixels().unwrap().iter().all(|v| *v == 0));
 }
+
+#[test]
+fn themed_line_release_fades_in_both_paint_paths() {
+    for (style, fixture) in [(Style::Amll, 1), (Style::Spicy, 11)] {
+        for landscape in [false, true] {
+            for level in [0.4, 0.6, 0.75, 0.9] {
+                let (mut track, _) = track(fixture, style, landscape);
+                track.inactive_brightness = Some(level);
+                let end = track.lines()[0].background_end;
+                let mut state = AppearanceState::default();
+                let duration = if style == Style::Spicy {
+                    state.timing.spicy_row_opacity_ms
+                } else {
+                    state.timing.amll_row_opacity_ms
+                };
+                let mut previous = 1.0_f32;
+                // Native wall time advances across the actual presentation boundary.
+                for offset in [-1.0, 0.0, duration * 0.1, duration * 0.5] {
+                    let time = end + offset;
+                    track.prepare(time).unwrap();
+                    state.prepare(&track, time, time);
+                    state.advance(&track, time, time, true, Effect::Glow);
+                    let mut scene = vello::Scene::new();
+                    track.frame_appearance(
+                        time,
+                        track.scroll_target(time),
+                        &[],
+                        &state,
+                        &mut scene,
+                        Effect::Glow,
+                    );
+                    let stops = &scene.encoding().resources.color_stops;
+                    let bright = stops
+                        .first()
+                        .expect("releasing row stays detailed")
+                        .color
+                        .components[0];
+                    let dark = stops[1].color.components[0];
+                    assert!((dark - crate::timed_scene::srgb(level)).abs() < 0.0001);
+                    if offset <= 0.0 {
+                        assert!(
+                            (bright - 1.0).abs() < 0.0001,
+                            "{style:?} snapped at boundary"
+                        );
+                    } else {
+                        assert!(
+                            bright < previous && bright > crate::timed_scene::srgb(level),
+                            "{style:?} must interpolate, got {bright} after {previous}"
+                        );
+                        assert!(state.animating(), "fade must keep frames scheduled");
+                    }
+                    previous = bright;
+                    let (_, atlas) = track.frame_appearance_atlas(
+                        time,
+                        track.scroll_target(time),
+                        &[],
+                        &state,
+                        &mut scene,
+                        Effect::Glow,
+                    );
+                    let atlas_stops = &scene.encoding().resources.color_stops;
+                    assert!((atlas_stops[0].color.components[0] - bright).abs() < 0.0001);
+                    if atlas.fallback_reason.is_none() {
+                        let glyph = atlas
+                            .glyphs
+                            .iter()
+                            .find(|g| g.group_id == 0)
+                            .expect("releasing lead glyph");
+                        assert!(
+                            (crate::timed_scene::srgb(f64::from(glyph.bright_alpha)) - bright)
+                                .abs()
+                                < 0.0001
+                        );
+                        assert!((glyph.dark_alpha - level as f32).abs() < 0.0001);
+                    }
+                }
+            }
+        }
+    }
+}
