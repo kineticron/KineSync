@@ -1,6 +1,6 @@
 import { Canvas, Fill, FilterMode, Image, ImageShader, MipmapMode, Shader, Skia, type SkData } from '@shopify/react-native-skia';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, AppState, PixelRatio, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
+import { AccessibilityInfo, AppState, Image as StaticImage, PixelRatio, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
 import Animated, {
   cancelAnimation, Easing, makeMutable, useAnimatedStyle, useDerivedValue, useFrameCallback, useReducedMotion,
   useSharedValue, withTiming, type SharedValue,
@@ -10,11 +10,29 @@ import { LaunchVisibilityContext } from '@/components/ui/launch-visibility';
 import { PromotionalBackdrop } from '@/components/ui/promotional-backdrop';
 import { ArtworkBackgroundFallback, type ArtworkBackgroundProps } from './artwork-background-fallback';
 import { kawarpRenderSize, KAWARP_FRAME_MS, KAWARP_TEXTURE_SIZE, KAWARP_TRANSITION_MS } from './kawarp-shaders';
-import { prepareKawarpArtwork, type PreparedArtwork } from './kawarp-artwork-loader';
+import { staticArtwork, prepareKawarpArtwork, type PreparedArtwork } from './kawarp-artwork-loader';
 
 type Scene = PreparedArtwork & { blend: SharedValue<number>; generation: number; uri: string; density: number };
 const SAMPLING = { filter: FilterMode.Linear, mipmap: MipmapMode.None } as const;
 const TRANSITION_EASE = Easing.bezier(0.45, 0, 0.55, 1);
+
+export const StaticArtworkBackground = memo(function StaticArtworkBackground({
+  uri, active, fallback,
+}: { uri: string; active: boolean; fallback: string }) {
+  const [ready, setReady] = useState<{ cover: string; source: { uri: string } } | null>(null);
+  useEffect(() => {
+    if (!active || !uri || ready?.cover === uri) return;
+    let current = true;
+    void staticArtwork(uri).then(frame => {
+      if (current) setReady({ cover: uri, source: { uri: frame.uri } });
+    }).catch(() => { /* Keep the no-art fallback on a broken cover. */ });
+    return () => { current = false; };
+  }, [active, uri, ready]);
+  return <View pointerEvents="none" aria-hidden style={[styles.root, { backgroundColor: fallback }]}>
+    {ready?.cover === uri && <StaticImage key={uri} source={ready.source} resizeMode="cover"
+      fadeDuration={0} style={StyleSheet.absoluteFill} />}
+  </View>;
+});
 
 export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing, active }: ArtworkBackgroundProps) {
   const launchVisible = useContext(LaunchVisibilityContext);

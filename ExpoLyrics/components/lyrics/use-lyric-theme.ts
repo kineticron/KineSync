@@ -1,7 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { useEffect, useState } from 'react';
-import { contrast, decodeTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
+import { brightReveal, readableSwatch, type coverPalette } from '@/lib/theme-colors';
+import { decodeTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
 
 const key = 'kinesync_theme';
 
@@ -30,49 +31,35 @@ export function useLyricTheme(style: Theme['style']) {
   };
 }
 
-// The DC coefficient of a 1x1 BlurHash is the album's linear-light average.
-const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~';
-export function useAlbumColors(theme: Theme, uri: string) {
-  const [sample, setSample] = useState<{ uri: string; rgb: number }>();
-  const source = theme.highlight === 'album' || theme.accent === 'album' ? uri : '';
+type Sample = { uri: string; palette: ReturnType<typeof coverPalette>; background: number[] };
+export function useAlbumColors(theme: Theme, uri: string, preview = false) {
+  const [sample, setSample] = useState<Sample>();
+  const source = preview || theme.highlight === 'album' || theme.accent === 'album' ? uri : '';
   useEffect(() => {
     if (!source) return;
     let live = true;
-    import('expo-image')
-      .then(({ Image }) => Image.generateBlurhashAsync(source, [1, 1]))
-      .then((hash) => {
-        if (!live || !hash) return;
-        const rgb = [...hash.slice(2, 6)].reduce((value, c) => value * 83 + alphabet.indexOf(c), 0);
-        setSample({ uri: source, rgb });
+    void import('./kawarp-artwork-loader')
+      .then(({ staticArtwork }) => (live ? staticArtwork(source) : null))
+      .then((result) => {
+        if (live && result?.sample) setSample({ uri: source, ...result.sample });
       })
       .catch(() => {});
     return () => {
       live = false;
     };
   }, [source]);
-  function resolve(field: 'highlight' | 'accent', minimum: number) {
+  const current = sample?.uri === source ? sample : undefined;
+  function resolve(field: 'highlight' | 'accent') {
     if (theme[field] === 'native') return '#FFFFFF';
     if (theme[field] !== 'album') return theme[field];
-    if (!sample || sample.uri !== source) return '#FFFFFF';
-    const channels = [16, 8, 0].map((shift) => (sample!.rgb >> shift) & 255);
-    for (let i = 0; i <= 20; i++) {
-      const hex =
-        '#' +
-        channels
-          .map((c) =>
-            Math.round(c + ((255 - c) * i) / 20)
-              .toString(16)
-              .padStart(2, '0'),
-          )
-          .join('');
-      if (contrast(hex, theme.tint === 'native' ? '#0A0B11' : theme.tint) >= minimum) return hex;
-    }
-    return '#ffffff';
+    if (!current?.palette) return '#F8F7F2';
+    return readableSwatch(current.palette[field], current.background, theme.dynamic, theme.overlay, field);
   }
   return {
     ...theme,
     tint: theme.tint === 'native' ? '#0A0B11' : theme.tint,
-    highlight: resolve('highlight', 10),
-    accent: resolve('accent', 6),
+    coverBackground: current?.background,
+    highlight: brightReveal(resolve('highlight')),
+    accent: resolve('accent'),
   };
 }

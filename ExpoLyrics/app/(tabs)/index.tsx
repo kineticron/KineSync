@@ -91,7 +91,7 @@ import {
 import { useAlbumColors, useLyricTheme } from "@/components/lyrics/use-lyric-theme";
 import { TopBar } from "@/components/lyrics/top-bar";
 import { SpotifyNativeDetector } from "@/components/lyrics/spotify-native-detector";
-import { ArtworkBackground } from "@/components/lyrics/artwork-background";
+import { ArtworkBackground, StaticArtworkBackground } from "@/components/lyrics/artwork-background";
 import { useSpotifySessionStore } from "@/store/spotify-session-store";
 import { ListeningEmptyState } from "@/components/lyrics/listening-empty-state";
 import { MarqueeText } from "@/components/ui/marquee-text";
@@ -1659,13 +1659,13 @@ export default function HomeScreen() {
       {playerVisible && isPlaying && lyrics.length > 0 ? (
         <LyricsPlaybackWakeLock />
       ) : null}
-      {theme.dynamic && <ArtworkBackground
-        uri={resolvedArtworkUrl}
-        playing={isPlaying && !showEmptyState}
-        active={playerVisible}
-      />}
-      {(!theme.dynamic || theme.tint !== 'native') && <View pointerEvents="none"
-        style={[StyleSheet.absoluteFill, {backgroundColor: resolvedTheme.tint + (theme.dynamic ? '99' : '')}]} />}
+      {theme.dynamic ? (
+        <ArtworkBackground uri={resolvedArtworkUrl} playing={isPlaying && !showEmptyState} active={playerVisible} />
+      ) : (
+        <StaticArtworkBackground uri={resolvedArtworkUrl} active={playerVisible} fallback={resolvedTheme.tint} />
+      )}
+      {theme.dynamic && theme.overlay !== 'native' && <View pointerEvents="none"
+        style={[StyleSheet.absoluteFill, { backgroundColor: theme.overlay + '99' }]} />}
 
       {isLandscape ? (
         <View style={styles.landscapeRoot}>

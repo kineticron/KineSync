@@ -21,13 +21,36 @@ function load(entry, dependencies = {}, contents, globals = {}) {
   return module.exports;
 }
 
+const { coverPalette, brightReveal, readableSwatch, staticShade, fromHex, toHex } = load('lib/theme-colors.ts');
+const { presets, contrast } = load('lib/lyric-theme.ts');
+const gray = new Uint8Array(40 * 40 * 4).fill(126);
+assert.equal(coverPalette(gray), null);
+for (let i = 0; i < 200; i++) gray.set(i < 120 ? [0,160,200,255] : [232,96,30,255], i*4);
+gray.set([255,0,255,255], 0);
+const palette = coverPalette(gray);
+assert.equal(toHex(palette.highlight), '#00A0C8');
+assert.equal(toHex(palette.accent), '#E8601E');
+assert.ok(staticShade([255,255,255]) * 255 <= 73);
+assert.equal(staticShade([25,50,75]), 0.72);
+for (const preset of Object.values(presets)) assert.equal(brightReveal(preset.highlight),preset.highlight);
+for (const color of ['#000000', '#808080', '#05191F', '#0000FF', '#481926']) {
+  assert.equal(toHex(fromHex(color)), color);
+  const hsv = fromHex(brightReveal(color));
+  assert.ok(hsv.v * (1 - hsv.s/2) >= 0.71);
+}
+for (const rgb of [[240,240,240], [100,80,60]]) {
+  const reveal = readableSwatch(palette.highlight, rgb, false, 'native', 'highlight');
+  assert.ok(fromHex(reveal).s > 0.3);
+  assert.ok(contrast(reveal,'#484848') >= 4.5);
+}
+
 async function checkPixels() {
   // Execute the production texture pipeline with Skia's real CPU backend, not shader mocks.
   const kit = await CanvasKitInit({ locateFile: file => path.join(path.dirname(require.resolve('canvaskit-wasm/bin/full/canvaskit.js')), file) });
   const adapter = load(null, {}, [
     'export { JsiSkApi } from "./node_modules/@shopify/react-native-skia/src/skia/web/JsiSkia";',
-    'export { FilterMode, MipmapMode, TileMode } from "./node_modules/@shopify/react-native-skia/src/skia/types";',
-  ].join('\n'));
+    'export { AlphaType, ColorType, FilterMode, MipmapMode, TileMode } from "./node_modules/@shopify/react-native-skia/src/skia/types";',
+  ].join('\n'), { btoa, Buffer });
   const Skia = adapter.JsiSkApi(kit);
   const api = { ...adapter, Skia };
   const texture = load('components/lyrics/kawarp-texture.ts', { '@shopify/react-native-skia': api });
@@ -73,6 +96,33 @@ async function checkPixels() {
   const encoded = Skia.Data.fromBytes(fs.readFileSync(process.env.KAWARP_PREVIEW_ART || path.join(root, 'assets/images/promotional-banner.png')));
   const art = Skia.Image.MakeImageFromEncoded(encoded);
   const blurred = texture.makeKawarpTexture(art, effects);
+  // Run the real static raster and encoder. Only HTTP and worker dispatch are injected.
+  let preparations = 0;
+  const loader = load('components/lyrics/kawarp-artwork-loader.ts', {
+    '@shopify/react-native-skia': api,
+    'react-native-worklets': {
+      createWorkletRuntime: () => ({}),
+      runOnRuntimeAsync: async (_, prepare, data) => { preparations++; return prepare(data); },
+    },
+  }, undefined, { AbortController, setTimeout, clearTimeout, fetch: async () => ({
+    ok: true, arrayBuffer: async () => art.encodeToBytes(),
+  }) });
+  const first = loader.staticArtwork('cover-a');
+  assert.equal(loader.staticArtwork('cover-a'), first, 'coalesce requests for a pending cover');
+  const { uri: png, sample } = await first;
+  assert.ok(sample.palette, "cover colors come from the unblurred album");
+  assert.match(png, /^data:image\/png;base64,/);
+  const raster = Skia.Image.MakeImageFromEncoded(Skia.Data.fromBytes(Buffer.from(png.split(',')[1], 'base64')));
+  const still = raster.readPixels(), reference = blurred.readPixels();
+  assert.equal(still.length, 128 * 128 * 4);
+  for (let i = 0; i < still.length; i++) {
+    if (i % 4 === 3) assert.equal(still[i], 255);
+    else assert.ok(Math.abs(still[i] - reference[i] * staticShade(sample.background)) <= 2, 'static cover is shaded without warping');
+  }
+  raster.dispose();
+  await loader.staticArtwork('cover-b');
+  assert.equal((await loader.staticArtwork('cover-a')).uri, png);
+  assert.equal(preparations, 2, 'editor and current cover remain warm across mode switches');
   const imageShader = image => image.makeShaderOptions(api.TileMode.Clamp, api.TileMode.Clamp, api.FilterMode.Linear, api.MipmapMode.None);
   function render(time, blend, first = blurred, second = blurred) {
     const surface = Skia.Surface.Make(180, 320), paint = Skia.Paint();
