@@ -340,6 +340,16 @@ impl FollowScroll {
         self.drag_raw = self.position;
     }
 
+    /// Seed ordinary follow at a mapped visible pose after replacing geometry.
+    /// A new command retargets from here without using the old row trajectories.
+    pub(crate) fn restore_follow_position(&mut self, position: f64) {
+        self.position = position;
+        self.target = position;
+        self.command_offset = position;
+        self.from = position;
+        self.armed = false;
+    }
+
     /// Update the manual coordinate system without changing ownership or
     /// momentum. Preserve any rubber-band displacement during measurement.
     pub(crate) fn relocate_manual(&mut self, position: f64, max: f64, viewport: f64) {
@@ -348,6 +358,32 @@ impl FollowScroll {
             self.max_offset = max;
             self.viewport = viewport;
             self.drag_raw = Self::unband(position, max, viewport);
+        }
+    }
+
+    pub(crate) fn relocate_tuned_follow(&mut self, delta: f64) {
+        // These are absolute coordinates. AMLL's spring segments are relative
+        // to target, so their timing, velocity and offsets travel together.
+        self.position += delta;
+        self.target += delta;
+        self.command_offset += delta;
+        self.from += delta;
+    }
+
+    pub(crate) fn manual_in_motion(&self) -> bool {
+        self.dragging || self.fling_velocity != 0.0 || self.settling
+    }
+
+    pub(crate) fn relocate_tuned_manual(
+        &mut self,
+        position: f64,
+        max: f64,
+        viewport: f64,
+        target_delta: f64,
+    ) {
+        self.relocate_manual(position, max, viewport);
+        if let Some(target) = &mut self.escape.input_target {
+            *target += target_delta;
         }
     }
 

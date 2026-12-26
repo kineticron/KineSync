@@ -20,7 +20,7 @@ export const SpotifyConnectionStrip = memo(function SpotifyConnectionStrip() {
   if (healthy) return null;
   const signIn = h.phase === 'signInRequired' || h.phase === 'denied' || h.phase === 'idle';
   const openDevice = h.phase === 'ready' && h.target === 'absent';
-  const retry = h.phase === 'retryWait';
+  const retry = h.phase === 'retryWait' || h.phase === 'registering' || h.phase === 'renewingSession';
   return <View style={[styles.strip, { top: insets.top + 4 }]}>
     <Text accessibilityLiveRegion="polite" style={styles.message}>{spotifyHealthMessage(h)}{h.phase !== 'ready' || h.target === 'absent' ? ' · Last known playback' : ''}</Text>
     {(signIn || openDevice || retry) && <NativeTouchable accessibilityRole="button"

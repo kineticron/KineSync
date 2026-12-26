@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const ts = require('typescript');
 const { buildSync } = require('esbuild');
 
 const source = buildSync({
@@ -153,43 +152,43 @@ for (const [spicy, reverseFrames, fps] of [[false, false, 60], [false, true, 60]
   for (let frame = 0; frame < 30; frame++) tick();
   assert.equal(host.actualOffset.value, 900, 'A user drag cancels all pending follow motion');
 }
-const viewSource = fs.readFileSync(path.join(__dirname, '../components/lyrics/native/native-lyrics-view.tsx'), 'utf8');
-const ast = ts.createSourceFile('native-lyrics-view.tsx', viewSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-let retry;
-let scrollCallback;
-function visit(node) {
-  if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'onContentSizeChange') retry = node.initializer.getText(ast);
-  if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'scrollTo') scrollCallback = node.initializer.getText(ast);
-  ts.forEachChild(node, visit);
+const { mountNativeLyrics, lyric } = require('./test-support/behavior/native-lyrics.cjs');
+const scrollFixture = () => {
+  const view = mountNativeLyrics({ lyrics: [lyric(0, 1900), lyric(2000, 3900)] });
+  view.viewport();
+  view.content();
+  return view;
+};
+for (const seek of [false, true]) {
+  const view = scrollFixture();
+  const getLayout = view.surface.getLayout;
+  view.surface.getLayout = index => index === 1 ? undefined : getLayout(index);
+  const before = view.commands.length;
+  const ready = view.ready;
+  view.cue(2200, { seek });
+  assert.equal(view.commands.length, before, 'An unmeasured target waits for native layout');
+  view.surface.getLayout = getLayout;
+  view.content();
+  assert.equal(view.ready, ready + 1, 'Content layout releases a waiting packet transition');
+  assert.equal(view.commands.length, before + 1);
+  assert.equal(view.commands.at(-1).index, 1);
+  assert.equal(view.commands.at(-1).instant, seek, 'Cold row retry preserves the original seek or cue motion');
+  assert.equal(view.commands.at(-1).geometry, false, 'A new cue uses regular follow motion');
+  view.content();
+  assert.equal(view.commands.length, before + 1, 'The retry retires after layout');
 }
-visit(ast);
-assert.ok(retry);
-assert.ok(scrollCallback);
-for (const animated of [false, true]) {
-  const calls = [];
-  let ready = false;
-  const context = { refreshBlurGeometry() {}, useCallback: fn => fn, transition: { onReady: () => { ready = true; } }, markRendererReady() {}, rendererReadyKey: 'test', pendingScroll: { current: { index: 4, animated } },
-    following: { current: true }, lastScrollTarget: { current: 'old' },
-    scrollTo: (index, animation) => calls.push([index, animation]), backgrounds: [], lyrics: [], timing: {} };
-  vm.runInNewContext(`(${retry})()`, context);
-  assert.deepEqual(calls, [[4, animated]], 'A cold row measurement must preserve the original scroll animation');
-  assert.equal(context.pendingScroll.current, null);
-  assert.equal(ready, true, 'A measured replacement must release the waiting lyrics crossfade');
-}
-for (const [index, animated, snap, geometry] of [[4, true, true, true], [5, true, true, false], [4, false, true, false], [4, true, false, false]]) {
-  const command = { current: { serial: 8, index: 4, offset: 600, snap } };
-  const context = { useCallback: fn => fn, nativeFollowIndex: (_rows, index) => index,
-    manualDrag: { current: false }, currentPosition: { current: 14000 }, following: { current: true }, active: true, staticLyrics: false,
-    rows: Array.from({ length: 10 }, (_, index) => ({ lead: { start: index * 1000, end: (index + 1) * 1000 } })),
-    list: 'flash', flashRef: { current: { getLayout: () => ({ y: 500 }), getFirstItemOffset: () => 150, getFirstVisibleIndex: () => 3 } },
-    flatRef: {}, lastScrollTarget: { current: '' }, landscapeMode: false, fontScale: 1, showTranslatedText: true,
-    viewportHeight: 800, preview: false, style: 'amll', pendingScroll: { current: null }, scrollState: command, scrollCommand: {} };
-  context.latestRows = { current: context.rows };
-  context.translationOnlyLayout = { current: false };
-  vm.runInNewContext(ts.transpileModule(`(${scrollCallback})(${index}, ${animated})`,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
-  assert.equal(context.scrollCommand.value.geometry, geometry,
-    'The host must distinguish background reflow from lyric advances, seeks and manual-follow resumes');
+{
+  const view = scrollFixture();
+  view.cue(2200);
+  view.surface.getLayout = () => ({ y: 300, height: 100 });
+  view.content();
+  assert.equal(view.commands.at(-1).geometry, true, 'Same-target reflow retargets geometry');
+  view.cue(2200, { seek: true });
+  assert.equal(view.commands.at(-1).geometry, false, 'Same-target seek reanchors directly');
+  view.list().onScrollBeginDrag();
+  view.draw({ resumeAutoFollowSignal: 1 });
+  assert.equal(view.commands.at(-1).snap, true);
+  assert.equal(view.commands.at(-1).geometry, false, 'Manual-follow resume uses regular follow motion');
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -203,20 +202,6 @@ for (const [index, animated, snap, geometry] of [[4, true, true, true], [5, true
 // and then on Frame 1, frame callbacks updated host.renderedResidual and stepped springs, collapsing rowDy back
 // to ~0px (a -175px snap back).
 //
-// 1) Explicit reproduction of the unpatched Frame 0 jump:
-const unpatchedDelta = 180;
-const unpatchedP0 = 0;
-const unpatchedRenderedResidual0 = 0; // Host renderedResidual before useFrameCallback ticks
-const unpatchedRowP = unpatchedP0 + unpatchedDelta; // In command reaction, state.value.p += delta
-const unpatchedRowDy = unpatchedRowP - unpatchedRenderedResidual0; // Buggy formula from commit 95c2c96
-assert.equal(unpatchedRowDy, unpatchedDelta, 'Old unpatched logic exposes full unrendered delta (+180px) on Frame 0');
-const unpatchedNextHostP = 175.2; // After 1 frame at 60Hz
-const unpatchedNextRowP = 175.2;  // Row spring after 1 frame at 60Hz
-const unpatchedFrame1RowDy = unpatchedNextRowP - unpatchedNextHostP; // Settles to 0 on Frame 1
-const unpatchedGlitchSnap = unpatchedFrame1RowDy - unpatchedRowDy;
-assert.ok(Math.abs(unpatchedGlitchSnap) > 170, 'Old unpatched logic produced a severe one-frame glitch snap (>170px)');
-
-// 2) Frame-by-frame continuity test on actual compiled hook code across AMLL and Spicy:
 function checkScrollStartContinuity(spicyMode, targetFps) {
   const sharedState = initial => {
     let current = initial;
@@ -497,63 +482,48 @@ function checkActiveLineWorkload(fps) {
 checkActiveLineWorkload(60);
 checkActiveLineWorkload(120);
 
-// Worklet Closure Dependency Count & Reanimated Input Extraction Regression
-function checkWorkletClosureDependencies() {
-  const rootDir = path.resolve(__dirname, '..');
-  const babel = require(require.resolve('@babel/core', { paths: [rootDir] }));
-  const sourcePath = path.resolve(__dirname, '../components/lyrics/native/reference-scroll.tsx');
-  const res = babel.transformFileSync(sourcePath, {
-    configFile: false,
-    babelrc: false,
-    presets: [
-      [require.resolve('@babel/preset-typescript', { paths: [rootDir] }), { isTSX: true, allExtensions: true }]
-    ],
-    plugins: [
-      [require.resolve('react-native-worklets/plugin', { paths: [rootDir] })]
-    ]
+// Inspect captures delivered to the actual style hook and run the serialized
+// worklet with its three shared inputs in an isolated UI context.
+{
+  const { createLoader } = require('./test-support/behavior/module.cjs');
+  const filename = path.resolve(__dirname, '../components/lyrics/native/reference-scroll.tsx');
+  const { code } = require('@babel/core').transformFileSync(filename, {
+    filename, presets: ['babel-preset-expo'], configFile: false, babelrc: false,
   });
-
-  const matches = [...res.code.matchAll(/__closure\s*=\s*\[([^\]]+)\]/g)].map(m => m[1].split(',').map(s => s.trim()));
-  const styleClosure = matches[matches.length - 1]; // useAnimatedStyle worklet in useReferenceRowScroll
-
-  assert.ok(!styleClosure.includes('host'), 'useAnimatedStyle must NOT capture plain object host in worklet closure');
-  assert.ok(styleClosure.includes('command'), 'useAnimatedStyle must capture destructured command');
-  assert.ok(styleClosure.includes('renderedResidual'), 'useAnimatedStyle must capture destructured renderedResidual');
-  assert.ok(styleClosure.includes('state'), 'useAnimatedStyle must capture state');
-
-  function isSharedValue(v) { return Boolean(v && v._isReanimatedSharedValue); }
-  function extractInputs(inputs, resultArray) {
-    if (Array.isArray(inputs)) {
-      for (const input of inputs) if (input) extractInputs(input, resultArray);
-    } else if (isSharedValue(inputs)) {
-      resultArray.push(inputs);
-    } else if (Object.getPrototypeOf(inputs) === Object.prototype) {
-      for (const element of Object.values(inputs)) if (element) extractInputs(element, resultArray);
-    }
-    return resultArray;
-  }
-
-  const mockHost = {
-    command: { _isReanimatedSharedValue: true, name: 'command' },
-    residual: { _isReanimatedSharedValue: true, name: 'residual' },
-    renderedResidual: { _isReanimatedSharedValue: true, name: 'renderedResidual' },
-    actualOffset: { _isReanimatedSharedValue: true, name: 'actualOffset' },
-    spicy: false,
-    motions: { _isReanimatedSharedValue: true, name: 'motions' },
+  const shared = value => ({ value });
+  const captures = [];
+  let style;
+  const reanimated = {
+    useSharedValue: value => { const cell = shared(value); captures.push(cell); return cell; },
+    useAnimatedReaction() {}, useFrameCallback() {},
+    useAnimatedStyle: callback => { style = callback; },
   };
-  const mockState = { _isReanimatedSharedValue: true, name: 'state' };
-
-  // Old closure captured [host, state]:
-  const oldExtracted = extractInputs([mockHost, mockState], []);
-  assert.equal(oldExtracted.length, 6, 'Old closure leaked all 6 SharedValues including host.motions');
-  assert.ok(oldExtracted.some(x => x.name === 'motions'), 'Old closure leaked host.motions');
-
-  // New closure captures [spicy, command, state, renderedResidual]:
-  const newExtracted = extractInputs([mockHost.spicy, mockHost.command, mockState, mockHost.renderedResidual], []);
-  assert.equal(newExtracted.length, 3, 'New closure extracts strictly 3 SharedValues');
-  assert.ok(!newExtracted.some(x => x.name === 'motions'), 'New closure strictly excludes host.motions');
+  const react = { createContext: () => ({}), forwardRef: fn => fn, useCallback: fn => fn, useEffect() {} };
+  const module = { exports: {} };
+  const load = createLoader({ 'react-native-reanimated': reanimated });
+  vm.runInNewContext(code, {
+    module, exports: module.exports, global: { Error },
+    require(id) {
+      if (id === 'react') return react;
+      if (id === 'react-native-reanimated') return reanimated;
+      if (id.startsWith('.')) return load(path.resolve(path.dirname(filename), id + '.ts')).exports;
+      return require(id);
+    },
+  });
+  const host = {
+    command: shared({ snap: true }), residual: shared(0), renderedResidual: shared(20),
+    actualOffset: shared(0), spicy: false, motions: shared({}),
+  };
+  module.exports.useReferenceRowScroll(host, 3, true);
+  const [state] = captures;
+  const actual = Object.values(style.__closure);
+  assert.equal(actual.length, 4, 'Style captures one primitive and exactly three shared inputs');
+  for (const input of [false, host.command, state, host.renderedResidual]) assert.ok(actual.includes(input));
+  const renderStyle = vm.runInNewContext(style.__initData.code).bind({ __closure: style.__closure });
+  state.value.renderedP = 60;
+  assert.equal(renderStyle().transform[0].translateY, 40);
+  host.motions.value = { 3: { row: 999 } };
+  assert.equal(renderStyle().transform[0].translateY, 40, 'Motion registry changes cannot affect the style mapper');
+  host.command.value = { snap: false };
+  assert.equal(renderStyle().transform[0].translateY, 0);
 }
-
-checkWorkletClosureDependencies();
-
-console.log('Native scrolling checks passed: coordinated focus at 60/120 Hz in either callback order, interrupted geometry, cold retries, manual follow, scroll-start frame continuity, active-line workload optimization, and worklet closure dependency verification.');

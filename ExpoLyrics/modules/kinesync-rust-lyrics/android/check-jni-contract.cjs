@@ -1,3 +1,4 @@
+// Limited JNI and Kotlin source contract. Predicate probes do not exercise JNI symbols, Kotlin lifecycle, or TextureView presentation on Android.
 // Verifies every RustBridge external fun has a matching JNI symbol, and the CMake header path resolves.
 const fs = require("fs"), path = require("path");
 const d = __dirname;
@@ -19,6 +20,7 @@ const header = path.resolve(d, "src/main/cpp", "../../../../../../../native/lyri
 if (!fs.existsSync(header)) errs.push("header path unresolved " + header);
 const view = fs.readFileSync(path.join(d, "src/main/java/dev/kineticron/rustlyrics/KineSyncRustLyricsView.kt"), "utf8");
 const owner = fs.readFileSync(path.join(d, "src/main/java/dev/kineticron/rustlyrics/RustOwner.kt"), "utf8");
+const moduleSource = variantFile("main", "KineSyncRustLyricsModule");
 const metrics = cpp.match(/^FRAME_FN\(fillMetrics\)\(JNIEnv \*env, jobject, jlong p, jdoubleArray out\) \{([\s\S]*?)\n\}/m)?.[1] || "";
 const metricSlots = [
   ["FRAMES", "frames"], ["GENERATION", "generation"], ["POSITION", "position_ms"],
@@ -48,16 +50,20 @@ const draw = owner.match(/\bfun draw\([^\n]+ = worker\.post \{([\s\S]*?)\n  \}/)
 const frameState = cpp.match(/^FRAME_FN\(fillFrameState\)\(JNIEnv \*env, jobject, jlong p, jdoubleArray out\) \{([\s\S]*?)\n\}/m)?.[1] || "";
 if (!/private val frameSample = FrameSample\(\)/.test(owner) ||
     /\bDoubleArray\s*\(/.test(draw) ||
+    !/renderedGeneration = frameSample\.generation\s+wakeAnchor = appliedWakeAnchor\?\.takeIf \{ it\.generation == renderedGeneration \}/.test(draw) ||
+    !/FrameResult\(result, renderedGeneration, animating, nextCue, wakeAnchor\)/.test(draw) ||
     !/if \(!frameSample\.read\(handle\)\) \{ failure\(\); return@post \}\s+animating = frameSample\.animating\s+nextCue = frameSample\.nextCue/.test(draw)) {
   errs.push("worker draw must reuse its frame sample and handle failure before reading scheduling state");
 }
 if (!/#if KINESYNC_ANDROID_FRAME_DIAGNOSTICS[\s\S]*?FRAME_FN\(fillMetrics\)[\s\S]*?#else\s+FRAME_FN\(fillFrameState\)[\s\S]*?#endif/.test(cpp) ||
-    !/constexpr jsize slotCount = 2;/.test(frameState) ||
-    !/const double v\[\] = \{\(double\)m\.animating, m\.next_cue_native_ms\};/.test(frameState) ||
+    !/constexpr jsize slotCount = 3;/.test(frameState) ||
+    !/const double v\[\] = \{\(double\)m\.animating, m\.next_cue_native_ms, \(double\)m\.generation\};/.test(frameState) ||
     !/external fun fillFrameState\(owner: Long, out: DoubleArray\): Boolean/.test(releaseSample) ||
-    !/DoubleArray\(2\)/.test(releaseSample) ||
+    !/DoubleArray\(3\)/.test(releaseSample) ||
+    !/val generation get\(\) = state\[2\]\.toLong\(\)/.test(releaseSample) ||
+    !/val generation get\(\) = m\[M_GENERATION\]\.toLong\(\)/.test(debugSample) ||
     /fillMetrics|onMetrics|profilerReason|presentCallRate/.test(releaseSample + releaseObserver)) {
-  errs.push("release JNI must expose only the two scheduling slots, without FPS diagnostics");
+  errs.push("release JNI must expose only scheduling and generation, without FPS diagnostics");
 }
 for (const entry of ["copyLayout", "lastError"]) {
   const declaration = new RegExp(`external fun ${entry}\\(`);
@@ -77,7 +83,7 @@ if (/textureView\.visibility\s*=/.test(view)) errs.push("TextureView must stay V
 // Settings must hide the retained texture even when a worker frame arrives late.
 const viewMethod = (name) => view.match(new RegExp("\\bfun " + name + "\\([\\s\\S]*?\\n  \\}"))?.[0] || "";
 const presentation = viewMethod("updatePresentationVisibility");
-const alphaWrites = view.match(/textureView\.alpha\s*=/g) || [];
+const alphaWrites = view.match(/textureView\.alpha\s*=(?!=)/g) || [];
 if (alphaWrites.length !== 1 || !/textureView\.alpha = if \(presentable\) 1f else 0f/.test(presentation)) {
   errs.push("all texture alpha writes must use the centralized presentation gate");
 }
@@ -92,10 +98,15 @@ for (const name of ["onSurfaceTextureAvailable", "onSurfaceTextureDestroyed"]) {
 }
 if (!/private var displayedGeneration = -1L/.test(view)) errs.push("a new view must start without presented content");
 const frame = viewMethod("onFrame");
-if (!/session != epoch/.test(frame) || !/frameRevision != requestedRevision \|\| r\.generation != generation/.test(frame) ||
-    !/displayedGeneration = r\.generation/.test(frame) ||
-    frame.lastIndexOf("lifecycle()") < frame.indexOf("displayedGeneration = r.generation")) {
-  errs.push("frame completion must validate its session and revision, then apply the presentation lifecycle");
+if (!/if \(session != epoch\) return[\s\S]*?if \(failed\) return[\s\S]*?if \(frameRevision != requestedRevision \|\| r\.generation != generation\) \{ lifecycle\(\); return \}[\s\S]*?0 -> \{[\s\S]*?displayedGeneration = r\.generation[\s\S]*?lifecycle\(\)/.test(frame)) {
+  errs.push("only a successful frame matching the current session, revision and generation may update presentation");
+}
+const setTrack = viewMethod("setTrack");
+const trackChange = setTrack.match(/if \((nextTrackId[^\n]+)\) \{([^}]+)\}/);
+if (!trackChange || !/displayedGeneration = -1L/.test(trackChange[2]) ||
+    (setTrack.match(/displayedGeneration\s*=/g) || []).length !== 1 ||
+    setTrack.indexOf("updatePresentationVisibility()") < setTrack.indexOf("displayedGeneration = -1L")) {
+  errs.push("setTrack must invalidate old pixels on an identity change before applying the presentation gate");
 }
 // Exercise the actual Kotlin Boolean expression, which also uses valid JS syntax.
 const gate = presentation.match(/val presentable = ([\s\S]*?)\n    textureView\.alpha/);
@@ -114,20 +125,51 @@ if (!gate) {
   expectPresentation("inactive retained content", { enabled: false }, false);
   expectPresentation("late current frame while inactive", { enabled: false, displayedGeneration: 7 }, false);
   expectPresentation("reactivation with current content", { enabled: true }, true);
-  expectPresentation("reactivation with stale content", { enabled: true, generation: 8 }, false);
+  if (trackChange) {
+    const changesInstance = new Function("nextTrackId", "trackId", "nextEpoch", "renderEpoch", "return (" + trackChange[1] + ");");
+    for (const [label, nextTrackId, nextEpoch, expected] of [
+      ["same-instance revision", "song", 1, true],
+      ["different track", "other", 1, false],
+      ["coalesced return to the same track ID", "song", 2, false],
+    ]) {
+      const displayedGeneration = changesInstance(nextTrackId, "song", nextEpoch, 1) ? -1 : 7;
+      expectPresentation("reactivation after " + label, { enabled: true, displayedGeneration, generation: 8 }, expected);
+    }
+  }
   expectPresentation("new surface without a frame", { displayedGeneration: -1, generation: 0 }, false);
-  for (const patch of [{ attached: false }, { foreground: false }, { failed: true }, { surfaceWaiting: true }, { owner: null }]) {
+  expectPresentation("surface retry retains an already presented same-instance frame", { surfaceWaiting: true }, true);
+  expectPresentation("surface retry before the first eligible frame stays hidden", { surfaceWaiting: true, displayedGeneration: -1 }, false);
+  for (const patch of [{ attached: false }, { foreground: false }, { failed: true }, { owner: null }]) {
     expectPresentation("late frame while " + JSON.stringify(patch), { ...patch, displayedGeneration: 7 }, false);
   }
 }
 if (!/override fun onLayout/.test(view)) errs.push("view must lay out its TextureView");
 if (!/onSurfaceTextureDestroyed[\s\S]*?removeFrameCallback/.test(view)) errs.push("destroy must cancel Choreographer");
-if (!/onDetachedFromWindow[\s\S]*?velocity\?\.recycle/.test(view)) errs.push("detach must recycle VelocityTracker");
 if (!/profilerReason/.test(debugSample)) errs.push("metrics need profilerReason");
 if (/new Owner\{/.test(cpp)) errs.push("use nothrow new");
-if (!/override fun onTouchEvent\(event: MotionEvent\): Boolean = true/.test(view)) errs.push("view must claim touches via onTouchEvent");
-if (!/override fun dispatchTouchEvent[\s\S]*?return super\.dispatchTouchEvent/.test(view)) errs.push("dispatchTouchEvent must still delegate to super");
-if (/requestDisallowInterceptTouchEvent\(true\)/.test(view) === false) errs.push("drag should disallow parent intercept once dragging");
+if (/dispatchTouchEvent|onTouchEvent|onInterceptTouchEvent|VelocityTracker|MotionEvent|requestDisallowInterceptTouchEvent|touchActive|ownershipFloor/.test(view)) {
+  errs.push("Android must leave touch classification and movement to JS");
+}
+for (const name of ["setTrack", "onDetachedFromWindow", "onSurfaceTextureDestroyed"]) {
+  if (!/clearGesture\(\)/.test(viewMethod(name))) errs.push(name + " must invalidate Android gesture ownership");
+}
+for (const [name, args] of [
+  ["setFollowing", "value, epoch, generation, gesture"],
+  ["reserveTouchEpoch", "value, epoch, generation"],
+  ["scrollBy", "dy, epoch, generation"],
+  ["fling", "velocity, epoch, generation"],
+]) {
+  const forward = `-> view.${name}(${args}) }.runOnQueue(Queues.MAIN)`;
+  if (!moduleSource.split("\n").some(line => line.includes(`AsyncFunction("${name}")`) && line.includes(forward))) {
+    errs.push(name + " must forward the JS ownership arguments on the main queue");
+  }
+}
+for (const name of ["scrollBy", "fling"]) {
+  const call = new RegExp("\\." + name + "\\(", "g");
+  if ((view.match(call) || []).length !== 1 || !viewMethod(name).includes("o." + name + "(")) {
+    errs.push(name + " must have exactly one forwarding path to the Rust owner");
+  }
+}
 if (!/kPremul/.test(cpp)) errs.push("JNI creation boundary must document premultiplied alpha");
 if (errs.length) { console.error(errs.join("\n")); process.exit(1); }
-console.log("android JNI contract ok:", ext.length, "functions");
+console.log("Android JNI source contract ok:", ext.length, "functions");

@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 import { AppState } from "react-native";
 import { useFocusEffect } from "expo-router";
 import { cancelAnimation, Easing, useSharedValue, withTiming } from "react-native-reanimated";
@@ -10,13 +10,21 @@ export type PreviewPlaybackSource = {
   getSnapshot: () => PreviewPlaybackAnchor | undefined;
   subscribe: (listener: () => void) => () => void;
 };
+function sameAnchor(a: PreviewPlaybackAnchor | undefined, b: PreviewPlaybackAnchor | undefined) {
+  return a === b || (!!a && !!b && a.anchorPositionMs === b.anchorPositionMs &&
+    a.anchorMonotonicMs === b.anchorMonotonicMs && a.isPlaying === b.isPlaying);
+}
 
-export function usePlaybackTimelineClock(durationMs: number, preview?: PreviewPlaybackSource) {
+export function usePlaybackTimelineClock(durationMs: number, preview?: PreviewPlaybackSource, enabled = true) {
   const position = useSharedValue(usePlaybackStore.getState().playbackPosition);
+  const clockEnabled = useRef(enabled);
+  const focused = useRef(false);
+  const readAnchor = useCallback(() => preview?.getSnapshot() ?? usePlaybackStore.getState(), [preview]);
   const sync = useCallback(() => {
+    if (!clockEnabled.current || !focused.current) return;
     cancelAnimation(position);
     if (AppState.currentState !== "active") return;
-    const state = preview?.getSnapshot() ?? usePlaybackStore.getState();
+    const state = readAnchor();
     const elapsed = state.isPlaying ? Math.max(0, performance.now() - state.anchorMonotonicMs) : 0;
     const current = Math.max(0, Math.min(durationMs, state.anchorPositionMs + elapsed));
     position.value = current;
@@ -26,14 +34,27 @@ export function usePlaybackTimelineClock(durationMs: number, preview?: PreviewPl
         easing: Easing.linear,
       });
     }
-  }, [durationMs, position, preview]);
+    return state;
+  }, [durationMs, position, readAnchor]);
+  const wakeAnchor = useRef<PreviewPlaybackAnchor | undefined>(undefined);
+  useLayoutEffect(() => {
+    const wasEnabled = clockEnabled.current;
+    clockEnabled.current = enabled;
+    if (!enabled) {
+      wakeAnchor.current = undefined;
+      cancelAnimation(position);
+    }
+    else if (!wasEnabled && focused.current) {
+      wakeAnchor.current = sync();
+    }
+  }, [enabled, position, sync]);
   useFocusEffect(useCallback(() => {
-    sync();
+    focused.current = true;
+    if (!enabled) return () => { focused.current = false; };
     let lastPreview = preview?.getSnapshot();
     const unsubscribePreview = preview?.subscribe(() => {
       const next = preview?.getSnapshot();
-      if (next === lastPreview || (next && lastPreview && next.anchorPositionMs === lastPreview.anchorPositionMs &&
-          next.anchorMonotonicMs === lastPreview.anchorMonotonicMs && next.isPlaying === lastPreview.isPlaying)) return;
+      if (sameAnchor(next, lastPreview)) return;
       lastPreview = next;
       sync();
     });
@@ -44,12 +65,15 @@ export function usePlaybackTimelineClock(durationMs: number, preview?: PreviewPl
           state.isPlaying !== previous.isPlaying) sync();
     });
     const subscription = AppState.addEventListener("change", sync);
+    if (!sameAnchor(wakeAnchor.current, readAnchor())) sync();
+    wakeAnchor.current = undefined;
     return () => {
+      focused.current = false;
       unsubscribePreview?.();
       unsubscribe();
       subscription.remove();
       cancelAnimation(position);
     };
-  }, [position, preview, sync]));
+  }, [enabled, position, preview, readAnchor, sync]));
   return { position, sync };
 }

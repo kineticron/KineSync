@@ -3,10 +3,10 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
-const {execFileSync}=require('node:child_process');
+const {createHash}=require('node:crypto');
+const expected=require('./fixtures/test-contracts/native-model-output.json');
 const {buildSync}=require('esbuild');
 const filename=path.join(__dirname,'../components/lyrics/native/native-lyrics-model.ts');
-const original=execFileSync('git',['show','0b3c5ce31492146095d6537ed40b6894f0f5f45a:ExpoLyrics/components/lyrics/native/native-lyrics-model.ts'],{encoding:'utf8'});
 function run(source){
  let calls=0;
  const code=buildSync({stdin:{contents:source,resolveDir:path.dirname(filename),loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false,external:['../../../lib/graphemes']}).outputFiles[0].text;
@@ -19,7 +19,17 @@ function run(source){
  }
  return {calls,outputs};
 }
-const before=run(original),after=run(fs.readFileSync(filename,'utf8'));
-assert.deepEqual(after.outputs,before.outputs,'all completed model fields preserve five TTML corpora in both styles');
-assert.ok(after.calls<before.calls,'discarded preliminary model grapheme work removed');
-console.log(JSON.stringify({baselineGetGraphemesCalls:before.calls,candidateGetGraphemesCalls:after.calls,scope:'actual models; isolated uncached grapheme boundary counts, not production segmenter misses or latency'}));
+const {calls,outputs}=run(fs.readFileSync(filename,'utf8'));
+// Object property order has no meaning to consumers. Row and word order do.
+function canonicalize(value) {
+ if(Array.isArray(value)) return value.map(canonicalize);
+ if(value===null || typeof value!=='object') return value;
+ return Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonicalize(value[key])]));
+}
+const digests=outputs.map(output=>createHash('sha256').update(JSON.stringify(canonicalize(output))).digest('hex'));
+assert.deepEqual(digests,expected,'completed model fields for five TTML corpora in each style');
+// Allow limited corpus-wide growth above 8,406 measured calls while rejecting
+// the 9,408-call path that discarded preliminary grapheme work.
+const maxCalls=8600;
+assert.ok(calls<=maxCalls,`uncached grapheme calls: ${calls} exceeds ${maxCalls}`);
+console.log(JSON.stringify({getGraphemesCalls:calls,maxCalls,scope:'uncached host boundary counts'}));

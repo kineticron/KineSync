@@ -29,10 +29,12 @@ function MarqueeLabel({
   const offset = useRef(new Animated.Value(0)).current;
   const overflow = Math.max(0, contentWidth - viewportWidth);
 
-  useFocusEffect(useCallback(() => {
+  // Keep the two hooks separate so Loom can rewrite each call independently.
+  const updateFocus = useCallback(() => {
     setFocused(true);
     return () => setFocused(false);
-  }, []));
+  }, []);
+  useFocusEffect(updateFocus);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", state => setAppActive(state === "active"));

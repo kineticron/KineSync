@@ -14,9 +14,11 @@ import { useFocusEffect, useRouter } from "expo-router";
 import * as Sharing from "expo-sharing";
 import Ionicons from "@react-native-vector-icons/ionicons";
 import {
+  cloneElement,
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -42,6 +44,7 @@ import Reanimated, {
   useSharedValue,
   withTiming,
   withDelay,
+  useAnimatedReaction,
   useAnimatedStyle,
   useDerivedValue,
   Easing as ReanimatedEasing,
@@ -102,6 +105,7 @@ import {
 } from "@/lib/lyrics-sync";
 import { getPlaybackWindowState } from "@/lib/lyrics-layout";
 import { projectPosition } from "@/lib/rust-lyrics-protocol";
+import { createScrubPreview, type ScrubGesture } from "@/lib/scrub-preview";
 import { detectLyricsTimingMode } from "@/lib/lyrics-timing";
 import { isSpicyLyricsResponse, spicyLyricsExpiresAt } from "@/lib/lyrics-policy";
 import type { PlaybackMode } from "@/lib/playback-source";
@@ -121,7 +125,10 @@ const LYRICS_PLAYBACK_WAKE_LOCK_TAG = "kinesync-lyrics-playback";
 const CONTROLS_EASE = ReanimatedEasing.bezier(0.16, 1, 0.3, 1);
 const CONTROLS_IDLE_TIMEOUT_MS = 2500;
 const PLAYER_MODE_TRANSITION_MS = 420;
+const FULLSCREEN_LYRICS_HIDE_PROGRESS = 0.32;
 const PLAYER_MODE_EASE = ReanimatedEasing.out(ReanimatedEasing.cubic);
+const PORTRAIT_LYRICS_ENTRANCE = FadeInUp.duration(PLAYER_MODE_TRANSITION_MS).easing(PLAYER_MODE_EASE);
+const PORTRAIT_LYRICS_EXIT = FadeOut.duration(300).easing(PLAYER_MODE_EASE);
 const TOP_BAR_ARTWORK_LEFT = 24;
 const TOP_BAR_ARTWORK_RADIUS = 11;
 const FULLSCREEN_ARTWORK_WIDTH_RATIO = 0.94;
@@ -307,7 +314,7 @@ type PlaybackControlsDockProps = {
   shareSelectionCount?: number;
   shareSelectionMode?: boolean;
   shareBusy?: boolean;
-  onScrubPreview?: (positionMs: number | null) => void;
+  onScrubPreview?: (positionMs: number | null, gesture: ScrubGesture) => void;
   showResumeAutoFollow?: boolean;
   onResumeAutoFollow?: () => void;
   onOpenShareMenu?: () => void;
@@ -315,7 +322,7 @@ type PlaybackControlsDockProps = {
   onPlayPauseResync?: () => void;
   onNext: () => void;
   onPrevious: () => void;
-  onSeek: (positionMs: number, expectedSeekEpoch?: number | null) => void;
+  onSeek: (positionMs: number, expectedSeekEpoch?: number | null, gestureToken?: string) => void;
   onRequestTranslate?: () => void;
   translationLoading?: boolean;
   autoHidePlaybackControls?: boolean;
@@ -328,6 +335,7 @@ type PlaybackControlsDockProps = {
   fullscreenAlbumProgress: SharedValue<number>;
   controlsProgress?: SharedValue<number>;
   controlsCoverage?: SharedValue<{ top: number; bottom: number; originY: number }>;
+  timelineClockEnabled?: boolean;
   layout?: PlaybackControlsLayout;
   previewPlaybackSource?: PreviewPlaybackSource;
   tourStep?: PlayerTourStep;
@@ -367,6 +375,7 @@ const PlaybackControlsDock = memo(function PlaybackControlsDock({
   fullscreenAlbumProgress,
   controlsProgress,
   controlsCoverage,
+  timelineClockEnabled,
   layout,
   previewPlaybackSource,
   tourStep,
@@ -409,6 +418,7 @@ const PlaybackControlsDock = memo(function PlaybackControlsDock({
       fullscreenAlbumProgress={fullscreenAlbumProgress}
       controlsProgress={controlsProgress}
       controlsCoverage={controlsCoverage}
+      timelineClockEnabled={timelineClockEnabled}
       layout={layout}
     />
   );
@@ -419,15 +429,24 @@ export default function HomeScreen() {
   const nativeSelected = usePlaybackStore(s => s.playbackMode === 'mobile' && s.connectionStatus !== 'connected');
   const isMobileNative = (Platform.OS === 'ios' || Platform.OS === 'android') && nativeSelected;
   const router = useRouter();
+  const [albumWakeID, setAlbumWakeID] = useState<number | null>(null);
+  const pendingAlbumWake = useRef<number | null>(null);
+  const nextAlbumWake = useRef(0);
+  const cancelAlbumWake = useCallback(() => {
+    if (pendingAlbumWake.current === null) return;
+    pendingAlbumWake.current = null;
+    setAlbumWakeID(null);
+  }, []);
   const [isScreenFocused, setIsScreenFocused] = useState(true);
   useFocusEffect(
     useCallback(() => {
       setIsScreenFocused(true);
       return () => {
+        cancelAlbumWake();
         setIsScreenFocused(false);
         if (usePlayerTourStore.getState().active) usePlayerTourStore.getState().finish();
       };
-    }, []),
+    }, [cancelAlbumWake]),
   );
   const spotifyBrowserRef = useRef<SpotifyBrowserFallbackHandle>(null);
   const insets = useSafeAreaInsets();
@@ -437,6 +456,7 @@ export default function HomeScreen() {
   const currentTrack = tour.active ? TOUR_TRACK : liveTrack;
   const connectionStatus = usePlaybackStore((s) => s.connectionStatus);
   const playbackMode = usePlaybackStore((s) => s.playbackMode);
+  const spotifySessionStatus = useSpotifySessionStore(s => s.status);
   const spotifySignedIn = useSpotifySessionStore((s) => s.signedIn);
   const showEmptyState = !tour.active && (!currentTrack || (playbackMode === 'mobile' && !spotifySignedIn) || (playbackMode === 'desktop' && connectionStatus !== 'connected'));
   const errorMessage = usePlaybackStore((s) => s.errorMessage);
@@ -482,7 +502,15 @@ export default function HomeScreen() {
     return () => { clearTimeout(timer); subscription.remove(); };
   }, [spicyExpiry, liveLyrics.length]);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [scannerCoversPlayer, setScannerCoversPlayer] = useState(false);
+  const handleScannerCoverageChange = useCallback((covered: boolean) => {
+    if (covered) cancelAlbumWake();
+    setScannerCoversPlayer(covered);
+  }, [cancelAlbumWake]);
+  const playerVisible = isScreenFocused && !scannerCoversPlayer;
   const [fullscreenAlbumMode, setFullscreenAlbumMode] = useState(false);
+  const [albumLyricsParked, setAlbumLyricsParked] = useState(false);
+  const [wakeDrawSupported, setWakeDrawSupported] = useState(false);
   const [lyricsMounted, setLyricsMounted] = useState(true);
   const [topBarMounted, setTopBarMounted] = useState(true);
   const [albumArtworkMorphing, setAlbumArtworkMorphing] = useState(false);
@@ -513,20 +541,43 @@ export default function HomeScreen() {
     setAutoFollowEnabled(true);
   }, [currentTrack?.id]);
   const [controlsDockHeight, setControlsDockHeight] = useState(0);
-  const [scrubPreviewPositionMs, setScrubPreviewPositionMs] = useState<
-    number | null
-  >(null);
+  const scrubTourActive = tour.active;
+  const scrubTrackId = scrubTourActive ? undefined : liveTrack?.id;
+  const scrubSeekEpoch = pendingCommands?.seekEpoch;
+  const isCurrentScrubScope = useCallback(() =>
+    scrubTourActive === usePlayerTourStore.getState().active &&
+    (scrubTourActive || (scrubTrackId === usePlaybackStore.getState().currentTrack?.id &&
+      scrubSeekEpoch === playbackCommands.getSnapshot().seekEpoch)),
+  [scrubSeekEpoch, scrubTourActive, scrubTrackId]);
+  const scrubPreview = useMemo(() => createScrubPreview(isCurrentScrubScope, scrubTourActive ? undefined : {
+    getSnapshot: () => playbackCommands.getSnapshot().seekPreviewPositionMs,
+    subscribe: playbackCommands.subscribe,
+  }), [isCurrentScrubScope, scrubTourActive]);
+  const scrubActive = useSyncExternalStore(
+    scrubPreview.subscribeToActivity, scrubPreview.isActive, scrubPreview.isActive,
+  );
+  const currentScrubPreview = useRef(scrubPreview);
   const controlsScrubActive = useRef(false);
-  const handleScrubPreview = useCallback((positionMs: number | null) => {
-    if (positionMs !== null && nativePlaybackBlocked('seek')) return;
+  const setScrubPreviewPositionMs = useCallback((positionMs: number | null) => {
     controlsScrubActive.current = positionMs !== null;
-    setScrubPreviewPositionMs(positionMs);
+    currentScrubPreview.current.setPosition(positionMs);
   }, []);
+  const handleScrubPreview = useCallback((positionMs: number | null, gesture: ScrubGesture) => {
+    if (currentScrubPreview.current !== scrubPreview || !isCurrentScrubScope() ||
+        gesture.seekEpoch !== (scrubSeekEpoch ?? null) ||
+        (positionMs !== null && nativePlaybackBlocked('seek'))) return;
+    if (scrubPreview.fromGesture(positionMs, gesture)) controlsScrubActive.current = positionMs !== null;
+  }, [isCurrentScrubScope, scrubPreview, scrubSeekEpoch]);
+  useLayoutEffect(() => {
+    currentScrubPreview.current = scrubPreview;
+    controlsScrubActive.current = scrubPreview.isActive();
+  }, [scrubPreview]);
   const [selectedLineKeys, setSelectedLineKeys] = useState<Set<string>>(
     () => new Set(),
   );
   const [shareBusy, setShareBusy] = useState(false);
   useEffect(() => {
+    cancelAlbumWake();
     setFullscreenAlbumMode(false);
     setAlbumArtworkMorphing(false);
     setLyricsMounted(true);
@@ -534,7 +585,7 @@ export default function HomeScreen() {
     setScrubPreviewPositionMs(null);
     setAutoFollowEnabled(true);
     setSelectedLineKeys(new Set());
-  }, [tour.active]);
+  }, [cancelAlbumWake, tour.active, setScrubPreviewPositionMs]);
   const fullscreenAlbumProgress = useSharedValue(0);
   const topBarTrackPress = useSharedValue(0);
   const fullscreenMenuButtonScale = useSharedValue(1);
@@ -542,9 +593,19 @@ export default function HomeScreen() {
   const controlsOpacity = useSharedValue(1);
   const controlsStageProgress = useSharedValue(1);
   const controlsTarget = useSharedValue(1);
+  const controlsIntent = useRef({ shown: true, generation: 0 });
+  const dockHideGeneration = useSharedValue(0);
   const reducedMotion = useReducedMotion();
   const [liveReducedMotion, setLiveReducedMotion] = useState(reducedMotion);
   const [controlsInteractive, setControlsInteractive] = useState(true);
+  const [dockClockParked, setDockClockParkedState] = useState(false);
+  const dockClockParkedRef = useRef(false);
+  const dockRevealPending = useRef(false);
+  const [dockRevealGeneration, setDockRevealGeneration] = useState(0);
+  const setDockClockParked = useCallback((parked: boolean) => {
+    dockClockParkedRef.current = parked;
+    setDockClockParkedState(parked);
+  }, []);
   const controlsTouchActive = useRef(false);
   const dockTop = useSharedValue(windowDimensions.height);
   const dockLayout = useRef({ y: windowDimensions.height, childY: 0 });
@@ -563,6 +624,27 @@ export default function HomeScreen() {
   const showControlsRef = useRef<() => void>(() => {});
   const autoHidePlaybackControlsRef = useRef(autoHidePlaybackControls);
   const fullscreenAlbumModeRef = useRef(fullscreenAlbumMode);
+  const parkAlbumLyricsIfCovered = useCallback(() => {
+    if (fullscreenAlbumModeRef.current && fullscreenAlbumProgress.get() >= FULLSCREEN_LYRICS_HIDE_PROGRESS) {
+      setAlbumLyricsParked(true);
+    }
+  }, [fullscreenAlbumProgress]);
+  useAnimatedReaction(
+    () => fullscreenAlbumProgress.value >= FULLSCREEN_LYRICS_HIDE_PROGRESS,
+    (covered, previous) => { if (covered && !previous) runOnJS(parkAlbumLyricsIfCovered)(); },
+  );
+  const parkDockClockIfClipped = useCallback((generation: number) => {
+    const intent = controlsIntent.current;
+    if (!intent.shown && intent.generation === generation && controlsOpacity.get() === 0) {
+      setDockClockParked(true);
+    }
+  }, [controlsOpacity, setDockClockParked]);
+  useAnimatedReaction(
+    () => controlsOpacity.value === 0 ? dockHideGeneration.value : null,
+    (generation, previous) => {
+      if (generation !== null && generation !== previous) runOnJS(parkDockClockIfClipped)(generation);
+    },
+  );
   const albumArtworkMorphingRef = useRef(albumArtworkMorphing);
   const trackArtworkUrl = currentTrack?.artworkUrl ?? "";
   const trackAlbumTitle = String(currentTrack?.album || "").trim();
@@ -787,6 +869,9 @@ export default function HomeScreen() {
     }
     setLandscapeArtControlsVisible(false);
   }, [fullscreenAlbumMode, fullscreenAlbumProgress, isLandscape]);
+  useLayoutEffect(() => {
+    if (isLandscape || !playerVisible) cancelAlbumWake();
+  }, [cancelAlbumWake, isLandscape, playerVisible]);
 
   const clearControlsIdleTimer = useCallback(() => {
     if (controlsIdleTimerRef.current !== null) {
@@ -800,12 +885,22 @@ export default function HomeScreen() {
     controlsScrubActive.current = false;
     setScrubPreviewPositionMs(null);
     clearControlsIdleTimer();
-  }, [clearControlsIdleTimer]);
+  }, [clearControlsIdleTimer, setScrubPreviewPositionMs]);
 
   const animateControls = useCallback((shown: boolean) => {
     // Enable visible rows immediately. UI-thread row guards keep clipped or
     // transparent descendants inert without waiting for animation completion.
     setControlsInteractive(shown);
+    if (shown && (dockClockParkedRef.current || dockRevealPending.current)) {
+      dockRevealPending.current = true;
+      // A park and wake can batch to the same clock state in React.
+      setDockRevealGeneration(controlsIntent.current.generation);
+      setDockClockParked(false);
+      setControlsVisible(true);
+      return;
+    }
+    dockRevealPending.current = false;
+    if (shown || controlsOpacity.get() === 0) setDockClockParked(!shown);
     cancelAnimation(controlsOpacity);
     cancelAnimation(controlsStageProgress);
     const target = shown ? 1 : 0;
@@ -829,19 +924,28 @@ export default function HomeScreen() {
       controlsStageProgress.value = shown ? withDelay(60, rowAnimation) : rowAnimation;
     }
     setControlsVisible(shown);
-  }, [controlsOpacity, controlsStageProgress, liveReducedMotion]);
-  const hideControls = useCallback(() => {
-    controlsTarget.set(0);
-    animateControls(false);
-  }, [animateControls, controlsTarget]);
-  const showControls = useCallback(() => {
-    const alreadyShown = controlsTarget.get() === 1;
-    controlsTarget.set(1);
-    if (!alreadyShown) animateControls(true);
-  }, [animateControls, controlsTarget]);
+  }, [controlsOpacity, controlsStageProgress, liveReducedMotion, setDockClockParked]);
+  useLayoutEffect(() => {
+    const intent = controlsIntent.current;
+    if (!dockRevealPending.current || dockClockParked || !intent.shown ||
+        intent.generation !== dockRevealGeneration) return;
+    // The child timeline commits its wake anchor before exposing the dock.
+    dockRevealPending.current = false;
+    animateControls(true);
+  }, [animateControls, dockClockParked, dockRevealGeneration]);
+  const requestControls = useCallback((shown: boolean) => {
+    if (shown && controlsIntent.current.shown) return;
+    const generation = controlsIntent.current.generation + 1;
+    controlsIntent.current = { shown, generation };
+    if (!shown) dockHideGeneration.set(generation);
+    controlsTarget.set(shown ? 1 : 0);
+    animateControls(shown);
+  }, [animateControls, controlsTarget, dockHideGeneration]);
+  const hideControls = useCallback(() => requestControls(false), [requestControls]);
+  const showControls = useCallback(() => requestControls(true), [requestControls]);
   useEffect(() => {
-    animateControls(controlsTarget.get() > 0);
-  }, [animateControls, controlsTarget]);
+    animateControls(controlsIntent.current.shown);
+  }, [animateControls]);
 
   useEffect(() => () => {
     controlsTouchActive.current = false;
@@ -903,9 +1007,9 @@ export default function HomeScreen() {
       scheduleControlsHideRef.current();
       return;
     }
-    if (controlsTarget.get() === 0) showControlsRef.current();
+    showControlsRef.current();
     scheduleControlsHideRef.current();
-  }, [controlsTarget, tourAutoHideDemo]);
+  }, [tourAutoHideDemo]);
 
   // Interaction ownership survives timer-policy and callback identity changes.
   // Only entering a different presentation invalidates its current gesture.
@@ -943,20 +1047,21 @@ export default function HomeScreen() {
   ]);
 
   useEffect(() => {
-    if (scrubPreviewPositionMs === null) scheduleControlsHide();
+    if (!scrubActive) scheduleControlsHide();
     else clearControlsIdleTimer();
-  }, [clearControlsIdleTimer, scheduleControlsHide, scrubPreviewPositionMs]);
+  }, [clearControlsIdleTimer, scheduleControlsHide, scrubActive]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', state => {
       const foreground = controlsAppIsForeground(state);
       if (controlsForeground.current === foreground) return;
       controlsForeground.current = foreground;
+      if (!foreground) cancelAlbumWake();
       resetControlsInteraction();
       if (controlsForeground.current) scheduleControlsHideRef.current();
     });
     return () => subscription.remove();
-  }, [resetControlsInteraction]);
+  }, [cancelAlbumWake, resetControlsInteraction]);
 
   const sendSeekToPlaybackSource = useCallback((positionMs: number, expectedSeekEpoch?: number | null) => {
     if (nativePlaybackBlocked('seek')) return false;
@@ -1004,7 +1109,7 @@ export default function HomeScreen() {
     setScrubPreviewPositionMs(null);
     setAutoFollowEnabled(true);
     setResumeAutoFollowSignal(value => value + 1);
-  }, []);
+  }, [setScrubPreviewPositionMs]);
 
   // Sync Studio (its own screen) taps and seeks against this same playback source.
   useEffect(
@@ -1022,6 +1127,13 @@ export default function HomeScreen() {
     }
     finishSeekInteraction();
   }, [finishSeekInteraction, sendSeekToPlaybackSource]);
+
+  const handleScrubSeek = useCallback((positionMs: number, expectedSeekEpoch?: number | null, gestureToken?: string) => {
+    if (currentScrubPreview.current === scrubPreview && isCurrentScrubScope() &&
+        gestureToken !== undefined && scrubPreview.owns(gestureToken)) {
+      handleSeek(positionMs, expectedSeekEpoch);
+    }
+  }, [handleSeek, isCurrentScrubScope, scrubPreview]);
 
   const handleLyricLinePress = useCallback((line: LyricLine) => {
     handleSeek(line.lineStartTime);
@@ -1193,7 +1305,7 @@ export default function HomeScreen() {
     setAutoFollowEnabled(true);
     setResumeAutoFollowSignal((value) => value + 1);
     usePlayerTourStore.getState().advance('autoScroll');
-  }, []);
+  }, [setScrubPreviewPositionMs]);
 
   const handleToggleAutoHidePlaybackControls = useCallback(() => {
     if (usePlayerTourStore.getState().active) { usePlayerTourStore.getState().toggleAutoHide(); return; }
@@ -1203,14 +1315,16 @@ export default function HomeScreen() {
   }, [setAutoHidePlaybackControls]);
 
   const handleShowFullscreenAlbum = useCallback(() => {
+    cancelAlbumWake();
     usePlayerTourStore.getState().advance('artwork');
     albumArtworkMorphingRef.current = true;
     setAlbumArtworkMorphing(true);
     fullscreenAlbumModeRef.current = true;
+    setAlbumLyricsParked(fullscreenAlbumProgress.get() >= FULLSCREEN_LYRICS_HIDE_PROGRESS);
     setFullscreenAlbumMode(true);
     showControls();
     setScrubPreviewPositionMs(null);
-  }, [showControls]);
+  }, [cancelAlbumWake, fullscreenAlbumProgress, showControls, setScrubPreviewPositionMs]);
 
   const handleLandscapeArtworkPress = useCallback(() => {
     usePlayerTourStore.getState().advance('artwork');
@@ -1228,14 +1342,37 @@ export default function HomeScreen() {
     handleControlsInteraction();
   }, [clearControlsIdleTimer, handleControlsInteraction, scheduleControlsHide]);
 
-  const handleShowLyrics = useCallback(() => {
+  const revealLyrics = useCallback(() => {
     usePlayerTourStore.getState().advance('lyrics');
     albumArtworkMorphingRef.current = true;
     setAlbumArtworkMorphing(true);
     fullscreenAlbumModeRef.current = false;
+    setAlbumLyricsParked(false);
     setFullscreenAlbumMode(false);
     setTopBarMounted(true);
   }, []);
+  const showLyricsRenderer = lyricsMounted && !showEmptyState && !tour.onboardingVisible;
+  const completeAlbumWake = useCallback((wakeID: number) => {
+    if (pendingAlbumWake.current !== wakeID || !playerVisible || isLandscape || !controlsForeground.current) return;
+    cancelAlbumWake();
+    revealLyrics();
+  }, [cancelAlbumWake, isLandscape, playerVisible, revealLyrics]);
+  useLayoutEffect(() => {
+    if (albumWakeID !== null && !showLyricsRenderer) completeAlbumWake(albumWakeID);
+  }, [albumWakeID, completeAlbumWake, showLyricsRenderer]);
+  const handleShowLyrics = useCallback(() => {
+    if (pendingAlbumWake.current !== null) {
+      cancelAlbumWake();
+      return;
+    }
+    if (!wakeDrawSupported || !albumLyricsParked || !showLyricsRenderer) {
+      revealLyrics();
+      return;
+    }
+    const wakeID = ++nextAlbumWake.current;
+    pendingAlbumWake.current = wakeID;
+    setAlbumWakeID(wakeID);
+  }, [albumLyricsParked, cancelAlbumWake, revealLyrics, showLyricsRenderer, wakeDrawSupported]);
 
   const handleAutoFollowChange = useCallback(
     (enabled: boolean) => {
@@ -1247,10 +1384,9 @@ export default function HomeScreen() {
         handleControlsInteraction();
       }
     },
-    [handleControlsInteraction],
+    [handleControlsInteraction, setScrubPreviewPositionMs],
   );
 
-  const showLyricsRenderer = lyricsMounted && !showEmptyState && !tour.onboardingVisible;
   const [rustOwnsReveal, setRustOwnsReveal] = useState(false);
   const rustHandlesReveal = !isLandscape && showLyricsRenderer && rustOwnsReveal;
   const shouldRevealRustTap = useCallback((pageY: number) =>
@@ -1258,14 +1394,21 @@ export default function HomeScreen() {
     pageY >= screenOriginY.current + screenHeight * 0.6,
   [controlsTarget, screenHeight]);
 
-  const lyricsRenderer = showLyricsRenderer ? (
+  // Older clients lack the receipt. Keep their renderer warm throughout the hold.
+  const lyricsOccluded = scannerCoversPlayer ||
+    (wakeDrawSupported && !isLandscape && fullscreenAlbumMode && albumLyricsParked && albumWakeID === null);
+  const rustLyricsView = (
     <RustLyricsView
-      active={isScreenFocused && (isLandscape || !fullscreenAlbumMode) && (!tour.active || tour.foreground)}
+      active={playerVisible && !lyricsOccluded && (!tour.active || tour.foreground)}
+      deferPlaybackAnchors={lyricsOccluded}
+      albumWakeID={playerVisible && !isLandscape ? albumWakeID : null}
+      onAlbumWakeReady={completeAlbumWake}
+      onWakeDrawSupported={setWakeDrawSupported}
       demoLyrics={tour.active ? DEMO_LYRICS : undefined}
       demoPlayback={previewPlayback}
       demoDurationMs={TOUR_DURATION_MS}
       showTranslatedText={showTranslatedText}
-      previewPositionMs={scrubPreviewPositionMs ?? pendingCommands?.seekPreviewPositionMs}
+      previewPositionSource={scrubPreview}
       tapToSeekEnabled={tapToSeekEnabled}
       autoFollowEnabled={autoFollowEnabled}
       resumeAutoFollowSignal={resumeAutoFollowSignal}
@@ -1279,6 +1422,10 @@ export default function HomeScreen() {
       demoStyle={lyricsStyle}
       demoInteractive
     />
+  );
+  const lyricsRenderer = showLyricsRenderer ? rustLyricsView : null;
+  const listeningEmptyState = showEmptyState ? (
+    <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
   ) : null;
 
   const lyricTop = insets.top + TOP_BAR_CONTENT_HEIGHT + LYRICS_WRAP_MARGIN_TOP;
@@ -1423,7 +1570,7 @@ export default function HomeScreen() {
   const lyricsChromeOpacityStyle = useAnimatedStyle(() => {
     const modeOpacity = interpolate(
       fullscreenAlbumProgress.value,
-      [0, 0.32],
+      [0, FULLSCREEN_LYRICS_HIDE_PROGRESS],
       [1, 0],
       Extrapolation.CLAMP,
     );
@@ -1431,6 +1578,30 @@ export default function HomeScreen() {
       opacity: modeOpacity * lyricsRestoreOpacity.value,
     };
   });
+
+  // A retained portrait Metal view can cover the new landscape surface.
+  const renderPortraitLyrics = useCallback((content: ReactNode, hasTimedNativeSurface = false) => (
+    <Reanimated.View
+      entering={PORTRAIT_LYRICS_ENTRANCE}
+      exiting={hasTimedNativeSurface ? undefined : PORTRAIT_LYRICS_EXIT}
+      style={[
+        styles.lyricsContentWrap,
+        showEmptyState && { paddingBottom: Math.max(controlsDockHeight + 12, 210) },
+      ]}
+    >
+      <Reanimated.View style={[styles.lyricsContentInner, lyricsChromeOpacityStyle]}>
+        {content}
+      </Reanimated.View>
+    </Reanimated.View>
+  ), [controlsDockHeight, lyricsChromeOpacityStyle, showEmptyState]);
+  // Keep the renderer and its animated wrapper at the same React position
+  // when the portrait slot switches between lyrics and player fallback.
+  const portraitLyrics = Platform.OS === "ios"
+    ? cloneElement(rustLyricsView, {
+      renderContainer: renderPortraitLyrics,
+      fallbackContent: showLyricsRenderer ? undefined : listeningEmptyState,
+    })
+    : renderPortraitLyrics(listeningEmptyState ?? lyricsRenderer);
 
   const fullscreenChromeOpacityStyle = useAnimatedStyle(() => ({
     opacity: interpolate(
@@ -1478,13 +1649,13 @@ export default function HomeScreen() {
         if (!controlsTouchActive.current) scheduleControlsHide();
       }}
     >
-      {isScreenFocused && isPlaying && lyrics.length > 0 ? (
+      {playerVisible && isPlaying && lyrics.length > 0 ? (
         <LyricsPlaybackWakeLock />
       ) : null}
       <ArtworkBackground
         uri={resolvedArtworkUrl}
         playing={isPlaying && !showEmptyState}
-        active={isScreenFocused}
+        active={playerVisible}
       />
 
       {isLandscape ? (
@@ -1501,7 +1672,7 @@ export default function HomeScreen() {
                 }
                 artworkUrl={resolvedArtworkUrl}
                 animatedArtworkUrl={resolvedAnimatedSquareUrl}
-                artworkActive={isScreenFocused}
+                artworkActive={playerVisible}
                 artworkSize={landscapeArtworkSize}
                 lyricsTimingMode={lyricsTimingMode}
                 lyricsSource={lyricsSource}
@@ -1520,6 +1691,7 @@ export default function HomeScreen() {
                     tourStep={tour.active ? tour.step : undefined}
                     previewTranslated={tour.active ? tour.translated : undefined}
                     layout="overlay"
+                    timelineClockEnabled={playerVisible}
                     isPlaying={controlsPlaying}
                     durationMs={currentTrack?.durationMs ?? 0}
                     onScrubPreview={handleScrubPreview}
@@ -1527,7 +1699,7 @@ export default function HomeScreen() {
                     onPlayPauseResync={handlePlaybackResync}
                     onPrevious={handlePlaybackPrevious}
                     onNext={handlePlaybackNext}
-                    onSeek={handleSeek}
+                    onSeek={handleScrubSeek}
                     onUserInteraction={handleControlsInteraction}
                     fullscreenAlbumProgress={fullscreenAlbumProgress}
                   />
@@ -1548,14 +1720,14 @@ export default function HomeScreen() {
                     durationMs={currentTrack?.durationMs ?? 0}
                     onScrubPreview={handleScrubPreview}
                     showResumeAutoFollow={
-                      !autoFollowEnabled && scrubPreviewPositionMs === null
+                      !autoFollowEnabled && !scrubActive
                     }
                     onResumeAutoFollow={handleResumeAutoFollow}
                     onPlayPause={handlePlaybackPlayPause}
                     onPlayPauseResync={handlePlaybackResync}
                     onPrevious={handlePlaybackPrevious}
                     onNext={handlePlaybackNext}
-                    onSeek={handleSeek}
+                    onSeek={handleScrubSeek}
                     onRequestTranslate={handleTranslate}
                     translationLoading={translationLoading}
                     onUserInteraction={handleControlsInteraction}
@@ -1571,9 +1743,7 @@ export default function HomeScreen() {
               edges={_stableEdges3}
               style={_stableStyle4}
             >
-              {showEmptyState ? (
-                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} signedIn={spotifySignedIn} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
-              ) : lyricsRenderer}
+              {listeningEmptyState ?? lyricsRenderer}
             </SafeAreaView>
           ) : null}
         </View>
@@ -1590,7 +1760,7 @@ export default function HomeScreen() {
           <AnimatedBridgedArtwork
             staticUri={resolvedArtworkUrl}
             animatedUri={resolvedAnimatedSquareUrl}
-            active={isScreenFocused && !albumArtworkMorphing}
+            active={playerVisible && !albumArtworkMorphing}
             style={styles.animatedAlbumArtwork}
           />
         ) : null}
@@ -1616,8 +1786,12 @@ export default function HomeScreen() {
             exiting={FadeOutUp.duration(260).easing(PLAYER_MODE_EASE)}
           >
             <SafeAreaView
-              edges={_stableEdges6}
-              style={styles.topSafeArea}
+              // On Android the native top inset can stay at its landscape value
+              // after remount. Use the same live inset as the artwork and lyrics.
+              edges={Platform.OS === 'android' ? androidHeaderEdges : _stableEdges6}
+              style={Platform.OS === 'android'
+                ? [styles.topSafeArea, { paddingTop: insets.top }]
+                : styles.topSafeArea}
             >
               <Reanimated.View style={lyricsChromeOpacityStyle}>
                   <TopBar
@@ -1774,26 +1948,7 @@ export default function HomeScreen() {
             }
           >
           <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: Math.max(0, screenHeight - lyricTop) }}>
-          <Reanimated.View
-            entering={FadeInUp.duration(PLAYER_MODE_TRANSITION_MS).easing(
-              PLAYER_MODE_EASE,
-            )}
-            exiting={FadeOut.duration(300).easing(PLAYER_MODE_EASE)}
-            style={[
-              styles.lyricsContentWrap,
-              showEmptyState && {
-                paddingBottom: Math.max(controlsDockHeight + 12, 210),
-              },
-            ]}
-          >
-            <Reanimated.View
-              style={[styles.lyricsContentInner, lyricsChromeOpacityStyle]}
-            >
-              {showEmptyState ? (
-                <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} signedIn={spotifySignedIn} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
-              ) : lyricsRenderer}
-            </Reanimated.View>
-          </Reanimated.View>
+            {portraitLyrics}
           </View>
           </MaskedView>
         </Reanimated.View>
@@ -1857,12 +2012,13 @@ export default function HomeScreen() {
             durationMs={currentTrack?.durationMs ?? 0}
             controlsProgress={controlsStageProgress}
             controlsCoverage={controlsCoverage}
+            timelineClockEnabled={playerVisible && (!dockClockParked || scrubActive)}
             shareSelectionCount={selectedLineKeys.size}
             shareSelectionMode={selectedLineKeys.size > 0}
             shareBusy={shareBusy}
             onScrubPreview={handleScrubPreview}
             showResumeAutoFollow={
-              !autoFollowEnabled && scrubPreviewPositionMs === null
+              !autoFollowEnabled && !scrubActive
             }
             onResumeAutoFollow={handleResumeAutoFollow}
             onOpenShareMenu={openShareMenu}
@@ -1870,7 +2026,7 @@ export default function HomeScreen() {
             onPlayPauseResync={handlePlaybackResync}
             onPrevious={handlePlaybackPrevious}
             onNext={handlePlaybackNext}
-            onSeek={handleSeek}
+            onSeek={handleScrubSeek}
             onRequestTranslate={handleTranslate}
             translationLoading={translationLoading}
             autoHidePlaybackControls={autoHidePlaybackControls}
@@ -1884,7 +2040,7 @@ export default function HomeScreen() {
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open local vault" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/vault")}>
                   <Ionicons name="library-outline" size={20} color="#FFFFFF" />
                 </NativeTouchable>
-                <NativeTouchable accessibilityRole="button" accessibilityLabel="Show lyrics" hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, tour.active && tour.step === 'lyrics' && styles.tourHighlight, pressed && styles.fullscreenBottomButtonPressed]} onPress={handleShowLyrics}>
+                <NativeTouchable accessibilityRole="button" accessibilityLabel={albumWakeID === null ? "Show lyrics" : "Cancel lyrics reveal"} accessibilityState={{ busy: albumWakeID !== null }} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, tour.active && tour.step === 'lyrics' && styles.tourHighlight, pressed && styles.fullscreenBottomButtonPressed]} onPress={handleShowLyrics}>
                   <LyricsTypeIcon mode={lyricsTimingMode === "unknown" ? "interpolated" : lyricsTimingMode} size={17} color="#FFFFFF" />
                 </NativeTouchable>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open settings" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/explore")}>
@@ -1922,6 +2078,7 @@ export default function HomeScreen() {
 
       <SettingsMenu
         open={menuOpen}
+        onScannerCoverageChange={handleScannerCoverageChange}
         landscapeAnchorWidth={isLandscape ? landscapeLeftPaneWidth : undefined}
         onClose={() => setMenuOpen(false)}
         onReconnectBridge={() => {
@@ -2156,6 +2313,7 @@ const _stableStyle4 = [
                 { paddingLeft: LANDSCAPE_LYRICS_PADDING },
               ];
 const _stableEdges5 = ["top", "left", "right"] as const;
+const androidHeaderEdges = ["left", "right"] as const;
 const _stableEdges6 = ["top", "left", "right"] as const;
 const _stableEdges8 = ["bottom", "left", "right"] as const;
 const _stableMaskColors9 = ["rgba(0,0,0,1)", "rgba(0,0,0,0)"] as const;

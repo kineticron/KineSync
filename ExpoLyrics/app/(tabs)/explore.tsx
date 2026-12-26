@@ -2,9 +2,9 @@ import Ionicons from '@react-native-vector-icons/ionicons';
 import { Image } from 'expo-image';
 import { BlurView } from 'expo-blur';
 import { PromotionalBackdrop } from '@/components/ui/promotional-backdrop';
-import { useSpotifySessionStore } from '@/store/spotify-session-store';
+import { cancelSpotifyLogin, useSpotifySessionStore } from '@/store/spotify-session-store';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   KeyboardAvoidingView,
@@ -158,12 +158,19 @@ async function resetOnboardingCompleted(): Promise<void> {
 const RustDiagnosticsSettings = __DEV__ ? function RustDiagnosticsSettings() {
   const showRustDebugOverlay = usePlaybackStore(s => s.showRustDebugOverlay);
   const setShowRustDebugOverlay = usePlaybackStore(s => s.setShowRustDebugOverlay);
+  // Native JSX here lets Loom hoist templates outside the development guard.
   return <>
     <SettingSection title="Rust diagnostics">
-      <View style={styles.sectionToggle}>
-        <Text style={styles.fieldLabel}>Show Rust debug overlay</Text>
-        <Switch accessibilityLabel="Show Rust debug overlay" value={showRustDebugOverlay} onValueChange={setShowRustDebugOverlay} trackColor={_stableTrackColor1} thumbColor="#FFFFFF" />
-      </View>
+      {createElement(View, { style: styles.sectionToggle },
+        createElement(Text, { style: styles.fieldLabel }, 'Show Rust debug overlay'),
+        createElement(Switch, {
+          accessibilityLabel: 'Show Rust debug overlay',
+          value: showRustDebugOverlay,
+          onValueChange: setShowRustDebugOverlay,
+          trackColor: _stableTrackColor1,
+          thumbColor: '#FFFFFF',
+        }),
+      )}
       <Text style={styles.fieldLabel}>Show status, controls, stats and the FPS strip. Errors are also logged when hidden.</Text>
     </SettingSection>
     <View style={styles.divider} />
@@ -212,27 +219,22 @@ const useTimingDiagnostics = __DEV__ ? function useTimingDiagnostics() {
       setLatencyInput(String(latency));
       setDropRateInput(String(dropRate));
     },
-    panel: <View style={timingStyles?.panel}>
-      <Text style={timingStyles?.title}>Bridge timing (live)</Text>
-      <Text style={timingStyles?.line}>
-        Pipeline: {Math.max(0, Number(bridgeTiming.measuredPipelineMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Forward bias: {Math.max(0, Number(bridgeTiming.estimatedForwardBiasMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Native extrapolation: {bridgeTiming.nativeExtrapolationEnabled ? 'yes' : 'no'}
-      </Text>
-      <Text style={timingStyles?.line}>
-        Raw GSMTC position: {Math.max(0, Number(bridgeTiming.lastRawGsmtcPositionMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Bridge projected: {Math.max(0, Number(bridgeTiming.projectedPositionMs || 0))} ms
-      </Text>
-      <Text style={timingStyles?.line}>
-        Phone network latency: {Math.max(0, Number(driftOffset || 0))} ms
-      </Text>
-    </View>,
+    // Keep this native tree inside the guarded function, not a hoisted Loom template.
+    panel: createElement(View, { style: timingStyles?.panel },
+      createElement(Text, { style: timingStyles?.title }, 'Bridge timing (live)'),
+      createElement(Text, { style: timingStyles?.line },
+        'Pipeline: ', Math.max(0, Number(bridgeTiming.measuredPipelineMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Forward bias: ', Math.max(0, Number(bridgeTiming.estimatedForwardBiasMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Native extrapolation: ', bridgeTiming.nativeExtrapolationEnabled ? 'yes' : 'no'),
+      createElement(Text, { style: timingStyles?.line },
+        'Raw GSMTC position: ', Math.max(0, Number(bridgeTiming.lastRawGsmtcPositionMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Bridge projected: ', Math.max(0, Number(bridgeTiming.projectedPositionMs || 0)), ' ms'),
+      createElement(Text, { style: timingStyles?.line },
+        'Phone network latency: ', Math.max(0, Number(driftOffset || 0)), ' ms'),
+    ),
     fields: <>
       <FieldRow
         label="Simulated Latency"
@@ -304,6 +306,7 @@ export default function BridgeSettingsScreen() {
   const [scanError, setScanError] = useState('');
   const [bridgeSaveError, setBridgeSaveError] = useState('');
   const [loginOpen, setLoginOpen] = useState(false);
+  const spotifyLogoutFailed = useSpotifySessionStore(s => s.cleanupFailed);
   const spotifySignedIn = useSpotifySessionStore((s) => s.signedIn);
   const setSpotifySignedIn = useSpotifySessionStore((s) => s.setSignedIn);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -494,16 +497,20 @@ export default function BridgeSettingsScreen() {
   useEffect(() => {
     if (!action) return;
     router.setParams({ action: undefined });
-    if (action === 'login' && !useSpotifySessionStore.getState().signedIn) { useSpotifySessionStore.getState().setLoggedOut(false); setLoginOpen(true); }
+    if (action === 'login' && !useSpotifySessionStore.getState().signedIn) setLoginOpen(true);
     if (action === 'desktop') void selectPlaybackMode('desktop');
     if (action === 'scan') void openScanner();
   }, [action, openScanner, router, selectPlaybackMode]);
 
+  const closeSpotifyLogin = useCallback(() => {
+    if (cancelSpotifyLogin()) setLoginOpen(false);
+  }, []);
   useEffect(() => {
-    if (spotifySignedIn) setLoginOpen(false);
-  }, [spotifySignedIn]);
+    if (spotifySignedIn) closeSpotifyLogin();
+  }, [closeSpotifyLogin, spotifySignedIn]);
 
   const completeSpotifySignIn = useCallback(() => {
+    if (useSpotifySessionStore.getState().loginCommitting) return;
     setSpotifySignedIn(true);
     setLoginOpen(false);
     requestReloadSpotifyBrowser();
@@ -683,10 +690,8 @@ export default function BridgeSettingsScreen() {
                       useSpotifySessionStore.getState().setLoggedOut(true);
                       requestLogoutSpotifyBrowser();
                       if (__DEV__) setSpotifyTokenInput?.('');
-                      void saveMobileLyricsSettings({ spotifyWebToken: '', spotifyWebTokenExpiresAt: 0 });
                       usePlaybackStore.setState({ currentTrack: null, lyrics: [], isPlaying: false });
                     } else {
-                      useSpotifySessionStore.getState().setLoggedOut(false);
                       setLoginOpen(true);
                     }
                   }}>
@@ -696,6 +701,11 @@ export default function BridgeSettingsScreen() {
                   </Text>
                 </Pressable>
                 </View>
+                {spotifyLogoutFailed && (
+                  <Text accessibilityLiveRegion="polite" style={styles.fieldLabel}>
+                    Spotify credentials could not be cleared. Retry from Sign in with Spotify.
+                  </Text>
+                )}
                 <View style={styles.sectionToggle}>
                   <Text style={styles.fieldLabel}>Spotify connection status bar</Text>
                   <Switch
@@ -859,7 +869,7 @@ export default function BridgeSettingsScreen() {
 
       <SpotifyLoginModal
         visible={loginOpen}
-        onClose={() => setLoginOpen(false)}
+        onClose={closeSpotifyLogin}
         onMessage={({ nativeEvent }) => {
           if (!isTrustedSpotifyWebViewMessageUrl(nativeEvent.url || '')) return;
           const event = parseBrowserEvent(nativeEvent.data);

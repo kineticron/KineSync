@@ -20,8 +20,8 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const read = file => fs.readFileSync(path.join(root, file));
 const json = file => JSON.parse(read(file));
 const lockPath = 'ExpoLyrics/package-lock.json';
-assert.equal(json(lockPath).version, '1.3.0');
-assert.equal(json(lockPath).packages[''].version, '1.3.0');
+assert.equal(json(lockPath).version, '1.3.2');
+assert.equal(json(lockPath).packages[''].version, '1.3.2');
 
 const preparationPath = 'ExpoLyrics/lib/rust-lyrics-preparation.ts';
 function loadPreparation(source) {

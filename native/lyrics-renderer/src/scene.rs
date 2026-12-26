@@ -1,4 +1,5 @@
 //! Shape whole lines once. Frames reuse encoded white glyph scenes and byte-range clips.
+use crate::typography::GeometryTuning;
 use crate::{Line, progress};
 use parley::{
     Alignment, AlignmentOptions, FontFamily, FontWeight, LayoutContext, LineHeight,
@@ -17,7 +18,9 @@ type Error = Box<dyn std::error::Error>;
 pub(crate) struct CachedVoice {
     pub(crate) white: Scene,
     pub(crate) plain: Scene,
+    pub(crate) plain_runs: Vec<crate::timed_scene::Glyphs>,
     pub(crate) idle: Option<Scene>,
+    pub(crate) idle_slices: Vec<crate::timed_scene::IdleSlice>,
     pub(crate) translation: Option<crate::auxiliary::Translation>,
     /// Shaped paragraph height, excluding this voice's padding and translation.
     pub(crate) height: f64,
@@ -51,7 +54,9 @@ impl CachedVoice {
         Self {
             white: Scene::new(),
             plain: Scene::new(),
+            plain_runs: Vec::new(),
             idle: None,
+            idle_slices: Vec::new(),
             translation: None,
             height: 0.0,
             atoms: Vec::new(),
@@ -133,6 +138,7 @@ pub struct TrackScene {
     diagnostics_json: Option<Vec<u8>>,
     fonts: Option<crate::typography::Fonts>,
     settings: Option<crate::typography::Settings>,
+    geometry_tuning: GeometryTuning,
     pub(crate) scale: f32,
     #[cfg(any(test, feature = "dev-render-metrics"))]
     pub plain_preparations: usize,
@@ -144,6 +150,7 @@ pub struct TrackScene {
     #[cfg(test)]
     return_timing_misses: usize,
     manual_anchor: Option<ManualAnchor>,
+    atlas_capture: bool,
 }
 
 #[cfg(test)]
@@ -389,6 +396,12 @@ struct ManualAnchor {
     fraction: f64,
 }
 
+pub(crate) struct SavedManualAnchor {
+    text: String,
+    start: f64,
+    fraction: f64,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Static shaping parameters are explicit"
@@ -520,6 +533,7 @@ fn row_voice_boxes(
     scale: f32,
     settings: Option<&crate::typography::Settings>,
     font_size: f32,
+    tuning: GeometryTuning,
 ) -> Vec<crate::typography::VoiceBox> {
     let Some(settings) = settings else {
         let text_width = if width < height {
@@ -552,14 +566,14 @@ fn row_voice_boxes(
     let Some(lead_voice) = line.paint.as_ref() else {
         return Vec::new();
     };
-    let lead = settings.row_voice(width, scale, lead_voice);
+    let lead = settings.tuned_row_voice(width, scale, lead_voice, tuning);
     line.voices()
         .enumerate()
         .map(|(index, source)| {
             if index == 0 {
                 lead.clone()
             } else {
-                settings.background_voice(source, &lead.geometry, scale)
+                settings.tuned_background_voice(source, &lead.geometry, scale, tuning)
             }
         })
         .collect()
@@ -612,6 +626,32 @@ impl TrackScene {
         credits: Option<&crate::live::Credits>,
         fonts: &mut crate::typography::Fonts,
     ) -> Result<Self, Error> {
+        Self::with_fonts_geometry(
+            lines,
+            width,
+            height,
+            scale,
+            settings,
+            credits,
+            fonts,
+            GeometryTuning::default(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit layout geometry and font inputs"
+    )]
+    pub(crate) fn with_fonts_geometry(
+        lines: Vec<Line>,
+        width: u32,
+        height: u32,
+        scale: f32,
+        settings: Option<&crate::typography::Settings>,
+        credits: Option<&crate::live::Credits>,
+        fonts: &mut crate::typography::Fonts,
+        tuning: GeometryTuning,
+    ) -> Result<Self, Error> {
         let Some(settings) = settings else {
             let mut track = Self::with_fonts_eager(
                 lines,
@@ -622,6 +662,8 @@ impl TrackScene {
                 fonts,
                 true,
                 #[cfg(any(test, feature = "dev-render-metrics"))]
+                false,
+                tuning,
                 false,
             )?;
             track.fonts = Some(fonts.clone());
@@ -650,22 +692,17 @@ impl TrackScene {
                 let (start, end) = background.interval();
                 background.validate(start, end)?;
             }
-            let lead = settings.row_voice(width, scale, voice);
+            let lead = settings.tuned_row_voice(width, scale, voice, tuning);
             let mut voices = Vec::with_capacity(line.voice_count());
             for (index, source) in line.voices().enumerate() {
                 let voice_box = if index == 0 {
                     lead.clone()
                 } else {
-                    settings.background_voice(source, &lead.geometry, scale)
+                    settings.tuned_background_voice(source, &lead.geometry, scale, tuning)
                 };
                 voices.push(CachedVoice::placeholder(&voice_box));
             }
-            let height = if settings.style == crate::typography::Style::Spicy {
-                84.0
-            } else {
-                72.0
-            } * settings.font_scale
-                * scale;
+            let height = tuning.min_row_height(settings, scale);
             let mut cached_line = CachedLine {
                 voices,
                 height: height.into(),
@@ -690,10 +727,11 @@ impl TrackScene {
         let footer = credits
             .and_then(|credits| crate::credits::build(credits, settings, width, scale, fonts));
         let primary_size = settings
-            .geometry(
+            .tuned_geometry(
                 width,
                 scale,
                 lines[0].paint.as_ref().expect("validated paint"),
+                tuning,
             )
             .font_size;
         let dot_glyph = (settings.style == crate::typography::Style::Spicy)
@@ -720,6 +758,7 @@ impl TrackScene {
             diagnostics_json: None,
             fonts: Some(fonts.clone()),
             settings: Some(settings.clone()),
+            geometry_tuning: tuning,
             scale,
             #[cfg(any(test, feature = "dev-render-metrics"))]
             plain_preparations: 0,
@@ -731,6 +770,7 @@ impl TrackScene {
             #[cfg(test)]
             return_timing_misses: 0,
             manual_anchor: None,
+            atlas_capture: true,
         })
     }
 
@@ -804,6 +844,8 @@ impl TrackScene {
                     detailed,
                     #[cfg(any(test, feature = "dev-render-metrics"))]
                     false,
+                    self.geometry_tuning,
+                    self.atlas_capture,
                 )?;
                 let measured = prepared.cached.remove(0);
                 if measured.height != self.cached[i].height {
@@ -911,6 +953,8 @@ impl TrackScene {
                     false,
                     #[cfg(any(test, feature = "dev-render-metrics"))]
                     false,
+                    self.geometry_tuning,
+                    self.atlas_capture,
                 )?;
                 let measured = prepared.cached.remove(0);
                 if measured.height != self.cached[i].height {
@@ -961,6 +1005,11 @@ impl TrackScene {
     pub fn lines(&self) -> &[Line] {
         &self.lines
     }
+    /// New tracks retain glyph runs for the live atlas by default.
+    /// Disable capture before lazy row preparation to skip retaining those runs.
+    pub fn set_atlas_capture(&mut self, enabled: bool) {
+        self.atlas_capture = enabled;
+    }
 
     pub(crate) fn row_top(&self, row: usize) -> f64 {
         self.prefix.top(row)
@@ -979,6 +1028,8 @@ impl TrackScene {
         fonts: &mut crate::typography::Fonts,
         detailed: bool,
         #[cfg(any(test, feature = "dev-render-metrics"))] collect_diagnostics: bool,
+        tuning: GeometryTuning,
+        atlas_capture: bool,
     ) -> Result<Self, Error> {
         if lines.is_empty()
             || width == 0
@@ -1004,7 +1055,7 @@ impl TrackScene {
             if settings.is_some() && line.paint.is_none() {
                 return Err("Style packet requires prepared voice metadata".into());
             }
-            let boxes = row_voice_boxes(line, width, height, scale, settings, font_size);
+            let boxes = row_voice_boxes(line, width, height, scale, settings, font_size, tuning);
             let mut voices = Vec::with_capacity(boxes.len());
             #[cfg(any(test, feature = "dev-render-metrics"))]
             let mut voice_diagnostics = Vec::new();
@@ -1111,6 +1162,7 @@ impl TrackScene {
                 );
                 let mut white = Scene::new();
                 let mut plain = Scene::new();
+                let mut plain_runs = Vec::new();
                 let mut atoms = Vec::new();
                 #[cfg(any(test, feature = "dev-render-metrics"))]
                 let mut faces = Vec::new();
@@ -1141,17 +1193,25 @@ impl TrackScene {
                                 })
                                 .collect();
                             if settings.is_some() {
+                                let coords: Vec<i16> = run
+                                    .normalized_coords()
+                                    .iter()
+                                    .map(|c| c.to_bits())
+                                    .collect();
                                 plain
                                     .draw_glyphs(run.font())
                                     .font_size(run.font_size())
-                                    .normalized_coords(
-                                        &run.normalized_coords()
-                                            .iter()
-                                            .map(|c| c.to_bits())
-                                            .collect::<Vec<_>>(),
-                                    )
+                                    .normalized_coords(&coords)
                                     .brush(Color::new([1.0, 0.0, 0.0, 1.0]))
                                     .draw(Fill::NonZero, glyphs.iter().copied());
+                                if atlas_capture {
+                                    plain_runs.push(crate::timed_scene::Glyphs {
+                                        font: run.font().clone(),
+                                        size: run.font_size(),
+                                        coords,
+                                        glyphs: glyphs.clone(),
+                                    });
+                                }
                             }
                             white
                                 .draw_glyphs(run.font())
@@ -1215,21 +1275,32 @@ impl TrackScene {
                 } else {
                     None
                 };
-                let idle = if spicy {
+                let (idle, idle_slices) = if spicy {
                     timed
                         .as_ref()
                         .zip(line.voice(index))
                         .map(|(timed, source)| {
-                            crate::timed_scene::spicy_idle(timed, source, f64::from(voice_box.unit))
+                            let unit = f64::from(voice_box.unit);
+                            (
+                                Some(crate::timed_scene::spicy_idle(timed, source, unit)),
+                                if atlas_capture {
+                                    crate::timed_scene::spicy_idle_slices(timed, source, unit)
+                                } else {
+                                    Vec::new()
+                                },
+                            )
                         })
+                        .unwrap_or((None, Vec::new()))
                 } else {
-                    None
+                    (None, Vec::new())
                 };
                 let timed = if detailed { timed } else { None };
                 let voice = CachedVoice {
                     white,
                     plain,
+                    plain_runs,
                     idle,
+                    idle_slices,
                     translation,
                     height: layout.height() as f64,
                     atoms,
@@ -1264,12 +1335,7 @@ impl TrackScene {
             let lead_right = voices[0].right;
             let (height, top) = if let Some(settings) = settings {
                 let row_padding = f64::from(boxes[0].geometry.row_padding);
-                let min = if settings.style == crate::typography::Style::Spicy {
-                    84.0
-                } else {
-                    72.0
-                } * settings.font_scale
-                    * scale;
+                let min = tuning.min_row_height(settings, scale);
                 let height = (cursor + 2.0 * row_padding).max(f64::from(min));
                 let top = if settings.style == crate::typography::Style::Spicy {
                     (height - cursor) / 2.0
@@ -1342,6 +1408,7 @@ impl TrackScene {
             diagnostics_json: None,
             fonts: None,
             settings: None,
+            geometry_tuning: tuning,
             scale,
             #[cfg(any(test, feature = "dev-render-metrics"))]
             plain_preparations: 0,
@@ -1353,6 +1420,7 @@ impl TrackScene {
             #[cfg(test)]
             return_timing_misses: 0,
             manual_anchor: None,
+            atlas_capture,
         })
     }
 
@@ -1377,6 +1445,8 @@ impl TrackScene {
                     fonts,
                     false,
                     true,
+                    self.geometry_tuning,
+                    false,
                 )?;
                 self.diagnostics[i] = receipt.diagnostics.remove(0);
                 for (index, voice) in self.cached[i].voices.iter_mut().enumerate() {
@@ -1597,23 +1667,127 @@ impl TrackScene {
         time: f64,
     ) -> Result<f64, Error> {
         self.prepare(time)?;
-        let scroll = scroll.clamp(0.0, previous.max_scroll());
-        let row = previous.first_visible(scroll);
-        let old_top = previous.row_top(row);
-        let old_end = if row + 1 < previous.lines.len() {
-            previous.row_top(row + 1)
+        self.manual_anchor = Some(previous.manual_anchor_at(scroll));
+        self.prepare_manual_viewport(scroll)
+    }
+
+    fn manual_anchor_at(&self, scroll: f64) -> ManualAnchor {
+        if let Some(anchor) = self.manual_anchor {
+            return anchor;
+        }
+        let scroll = scroll.clamp(0.0, self.max_scroll());
+        let row = self.first_visible(scroll);
+        let old_top = self.row_top(row);
+        let old_end = if row + 1 < self.lines.len() {
+            self.row_top(row + 1)
         } else {
-            previous.max_scroll()
+            self.max_scroll()
         };
         let fraction = if old_end > old_top {
             ((scroll - old_top) / (old_end - old_top)).clamp(0.0, 1.0)
         } else {
-            f64::from(row + 1 == previous.lines.len())
+            f64::from(row + 1 == self.lines.len())
         };
-        self.manual_anchor = previous
-            .manual_anchor
-            .or(Some(ManualAnchor { row, fraction }));
+        ManualAnchor { row, fraction }
+    }
+
+    /// Provider upgrades may insert or split rows. Prefer corresponding text
+    /// near its old cue and use the cue alone as a fallback for manual browsing.
+    fn closest_replacement_row(
+        &self,
+        text: &str,
+        start: f64,
+        matching_text: bool,
+    ) -> Option<usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                !matching_text
+                    || (line.text.trim() == text.trim() && (line.start - start).abs() <= 1500.0)
+            })
+            .min_by(|(_, a), (_, b)| (a.start - start).abs().total_cmp(&(b.start - start).abs()))
+            .map(|(row, _)| row)
+    }
+
+    pub(crate) fn remap_replacement_manual(
+        &mut self,
+        previous: &Self,
+        scroll: f64,
+        time: f64,
+    ) -> Result<f64, Error> {
+        self.prepare(time)?;
+        let mut anchor = previous.manual_anchor_at(scroll);
+        let old = &previous.lines[anchor.row];
+        anchor.row = self
+            .closest_replacement_row(&old.text, old.start, true)
+            .or_else(|| self.closest_replacement_row(&old.text, old.start, false))
+            .expect("lyric layout has rows");
+        self.manual_anchor = Some(anchor);
         self.prepare_manual_viewport(scroll)
+    }
+
+    pub(crate) fn save_manual_anchor(&self, scroll: f64) -> SavedManualAnchor {
+        let anchor = self.manual_anchor_at(scroll);
+        let line = &self.lines[anchor.row];
+        SavedManualAnchor {
+            text: line.text.clone(),
+            start: line.start,
+            fraction: anchor.fraction,
+        }
+    }
+
+    pub(crate) fn restore_manual_anchor(
+        &mut self,
+        saved: Option<&SavedManualAnchor>,
+        time: f64,
+    ) -> Result<f64, Error> {
+        self.prepare(time)?;
+        self.manual_anchor = saved.and_then(|anchor| {
+            self.closest_replacement_row(&anchor.text, anchor.start, true)
+                .or_else(|| self.closest_replacement_row(&anchor.text, anchor.start, false))
+                .map(|row| ManualAnchor {
+                    row,
+                    fraction: anchor.fraction,
+                })
+        });
+        let target = self.scroll_target(time);
+        if self.manual_anchor.is_some() {
+            self.prepare_manual_viewport(target)
+        } else {
+            self.prepare_viewport(target)?;
+            Ok(self.scroll_target(time))
+        }
+    }
+
+    pub(crate) fn remap_replacement_follow(
+        &mut self,
+        previous: &Self,
+        scroll: f64,
+        time: f64,
+        same_rows: bool,
+    ) -> Result<Option<f64>, Error> {
+        let old_row = previous.first_visible(scroll);
+        let Some(row) = (if same_rows {
+            Some(old_row)
+        } else {
+            let old = &previous.lines[old_row];
+            self.closest_replacement_row(&old.text, old.start, true)
+        }) else {
+            return Ok(None);
+        };
+        self.prepare(time)?;
+        let viewport = f64::from(self.height);
+        if (self.row_top(row) - self.scroll_target(time)).abs() > viewport {
+            return Ok(None);
+        }
+        self.prepare_viewport(self.row_top(row))?;
+        let position = (scroll + self.painted_row_top(time, row)
+            - previous.painted_row_top(time, old_row))
+        .clamp(0.0, self.max_scroll());
+        // A substantially different source starts at the right cue under the
+        // blend. Do not animate a journey through mismatched rows.
+        Ok(((position - self.scroll_target(time)).abs() <= viewport).then_some(position))
     }
 
     fn manual_anchor_offset(&self, anchor: ManualAnchor) -> f64 {
@@ -2225,6 +2399,15 @@ impl LayoutCache {
         ))?;
         Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
     }
+    pub(crate) fn take_tuning(&mut self, key: &str) -> Option<(usize, TrackScene)> {
+        let index = self.entries.iter().position(|(stored, _)| stored == key)?;
+        self.entries.remove(index).map(|(_, scene)| (index, scene))
+    }
+
+    pub(crate) fn restore_tuning(&mut self, index: usize, key: String, scene: TrackScene) {
+        self.entries.insert(index, (key, scene));
+    }
+
     pub fn take(&mut self, key: &str) -> Option<TrackScene> {
         self.entries
             .iter()
@@ -2376,6 +2559,8 @@ mod lazy_tests {
                 Some(&settings),
                 &mut fonts(),
                 true,
+                false,
+                GeometryTuning::default(),
                 false,
             )
             .unwrap();

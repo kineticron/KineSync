@@ -1,0 +1,49 @@
+--- a/packages/react-native-loom/src/React/Fabric/Mounting/RCTComponentViewRegistry.mm
++++ b/packages/react-native-loom/src/React/Fabric/Mounting/RCTComponentViewRegistry.mm
+@@ -46,6 +46,16 @@
+   int wanted;
+   std::vector<RCTComponentViewDescriptor> ready;
+ };
++
++// Only these exact built-in classes support construction without a component factory.
++// Expo and other third-party views can require factory context even when they conform
++// to RCTComponentViewProtocol. Never admit subclasses through this allowlist.
++static bool RCTLoomCanPrewarmViewClass(Class viewClass)
++{
++  return viewClass == [RCTViewComponentView class] ||
++      viewClass == [RCTImageComponentView class] ||
++      viewClass == [RCTParagraphComponentView class];
++}
+ 
+ static NSString *RCTLoomLaunchViewsPath()
+ {
+@@ -141,8 +151,7 @@
+     NSArray *entry = views[name];
+     Class viewClass = NSClassFromString(entry.firstObject);
+     const int count = [entry.lastObject intValue];
+-    if (viewClass != nil && [viewClass isSubclassOfClass:[UIView class]] &&
+-        [viewClass conformsToProtocol:@protocol(RCTComponentViewProtocol)] && count > 0) {
++    if (RCTLoomCanPrewarmViewClass(viewClass) && count > 0) {
+       _launchViews.push_back({name.UTF8String, viewClass, count, {}});
+     }
+   }
+@@ -220,6 +229,10 @@
+ 
+ - (void)_recordLaunchView:(const RCTComponentViewDescriptor &)descriptor componentHandle:(ComponentHandle)componentHandle
+ {
++  Class viewClass = [descriptor.view class];
++  if (!RCTLoomCanPrewarmViewClass(viewClass)) {
++    return;
++  }
+   if (!_launchRecordStarted) {
+     _launchRecordStarted = YES;
+     __weak RCTComponentViewRegistry *weakSelf = self;
+@@ -228,7 +241,7 @@
+     });
+   }
+   auto &entry = _launchRecord[reinterpret_cast<const char *>(componentHandle)];
+-  entry.first = [descriptor.view class];
++  entry.first = viewClass;
+   entry.second++;
+ }
+ 

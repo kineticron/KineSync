@@ -7,9 +7,11 @@ const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'app/(tabs)/index.tsx'), 'utf8');
 const ast = ts.createSourceFile('player.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declarations = {};
+const boundaryReactions = [];
 let screen, dock;
 function visit(node) {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) declarations[node.name.text] = node.initializer;
+  if (ts.isCallExpression(node) && node.expression.getText(ast) === 'useAnimatedReaction') boundaryReactions.push(node.arguments);
   if (ts.isJsxOpeningElement(node)) {
     if (node.attributes.getText(ast).includes('style={styles.screen}')) screen = node;
     if (node.attributes.getText(ast).includes('style={styles.controlsWrap}')) dock = node;
@@ -25,18 +27,31 @@ const { controlsAppIsForeground, controlsShowEdge } = moduleContext.exports;
 const hookSource = source.slice(source.indexOf('  const clearControlsIdleTimer ='), source.indexOf('  const sendSeekToPlaybackSource ='));
 const screenHandler = name => screen.attributes.properties.find(p => p.name?.text === name).initializer.expression.getText(ast);
 const sameDeps = (a, b) => a && a.length === b.length && b.every((value, index) => Object.is(value, a[index]));
+function boundaryReaction(callbackName, context) {
+  const [prepare, react] = boundaryReactions.find(([, callback]) => callback.getText(ast).includes(callbackName));
+  const sample = evaluate(prepare.getText(ast), context);
+  const notify = evaluate(react.getText(ast), context);
+  let previous = null;
+  return () => {
+    const current = sample();
+    notify(current, previous);
+    previous = current;
+  };
+}
 
 // Run the production hook block through dependency-aware effect setup/cleanup
 // and a deterministic JS timer queue. This does not emulate UIKit or Reanimated.
-function mount(initialAppState = 'active', overrides = {}) {
+function mount(initialAppState = 'active', overrides = {}, { queueTargetWrites = false } = {}) {
   const state = {
-    controlsVisible: true, controlsInteractive: true, liveReducedMotion: false, isLandscape: false,
+    controlsVisible: true, controlsInteractive: true, dockClockParked: false, dockRevealGeneration: 0, liveReducedMotion: false, isLandscape: false,
     fullscreenAlbumMode: false, autoHidePlaybackControls: true,
     landscapeArtControlsVisible: false, tourAutoHideDemo: false,
     tour: { active: false }, scrubPreviewPositionMs: null, ...overrides,
   };
   let dirty = false, cursor = 0, pending = [], now = 0, timerId = 0, api;
   let subscriptions = 0, hidden = 0;
+  let visibleTarget = 1;
+  const targetWrites = [];
   const hooks = [], timers = new Map(), listeners = new Set();
   const ref = current => ({ current });
   const foregroundInitializer = declarations.controlsForeground?.arguments[0].getText(ast);
@@ -47,18 +62,34 @@ function mount(initialAppState = 'active', overrides = {}) {
   const context = {
     Math, controlsAppIsForeground, controlsShowEdge,
     controlsForeground: ref(initialForeground),
+    cancelAlbumWake() {},
     controlsTouchActive: ref(false), controlsScrubActive: ref(false),
+    controlsIntent: ref({ shown: true, generation: 0 }),
+    dockHideGeneration: { value: 0, set(value) { this.value = value; } },
+    dockClockParkedRef: ref(false), dockRevealPending: ref(false),
     controlsOpacity: progress,
     controlsStageProgress: { current: 1, get() { return this.current; }, set value(value) { this.current = value; } },
-    controlsTarget: { current: 1, get() { return this.current; }, set(value) { this.current = value; if (!value) hidden++; } },
+    controlsTarget: {
+      get: () => visibleTarget,
+      set(value) {
+        if (!value) hidden++;
+        if (queueTargetWrites) targetWrites.push(value);
+        else visibleTarget = value;
+      },
+    },
     controlsIdleTimerRef: ref(null), scheduleControlsHideRef: ref(() => {}), showControlsRef: ref(() => {}),
     isLandscapeRef: ref(state.isLandscape), fullscreenAlbumModeRef: ref(false),
     autoHidePlaybackControlsRef: ref(true), landscapeArtControlsVisibleRef: ref(false),
     CONTROLS_IDLE_TIMEOUT_MS: 2500, CONTROLS_EASE: 'configured cubic', ReanimatedEasing: { linear: 'linear' },
+    isCurrentScrubScope: () => !state.currentTrack,
     nativePlaybackBlocked: action => action === 'seek' && state.seekRestricted === true,
+    scrubSeekEpoch: undefined,
+    scrubPreview: { fromGesture(value) { set('scrubPreviewPositionMs', value); return true; } },
     setScrubPreviewPositionMs: value => set('scrubPreviewPositionMs', value),
     setControlsVisible: value => set('controlsVisible', value),
     setControlsInteractive: value => set('controlsInteractive', value),
+    setDockRevealGeneration: value => set('dockRevealGeneration', value),
+    setDockClockParked: value => { context.dockClockParkedRef.current = value; set('dockClockParked', value); },
     setLandscapeArtControlsVisible: value => set('landscapeArtControlsVisible', value),
     cancelAnimation: () => {}, withTiming: target => target, withDelay: (_delay, animation) => animation,
     setTimeout: (callback, delay) => { const id = ++timerId; timers.set(id, { callback, time: now + delay }); return id; },
@@ -79,14 +110,17 @@ function mount(initialAppState = 'active', overrides = {}) {
         hooks[index] = { deps };
       }
     },
+    useLayoutEffect(create, deps) { context.useEffect(create, deps); },
   };
+  context.currentScrubPreview = { current: context.scrubPreview };
   function set(key, value) {
     if (!Object.is(state[key], value)) { state[key] = value; dirty = true; }
   }
   const render = evaluate(`props => {
-    const { controlsVisible, liveReducedMotion, isLandscape, fullscreenAlbumMode,
+    const { controlsVisible, dockClockParked, dockRevealGeneration, liveReducedMotion, isLandscape, fullscreenAlbumMode,
       autoHidePlaybackControls, landscapeArtControlsVisible, tourAutoHideDemo,
-      tour, scrubPreviewPositionMs } = props;
+      tour } = props;
+    const scrubActive = props.scrubPreviewPositionMs !== null;
     ${hookSource}
     return { scheduleControlsHide, handleControlsInteraction, showControls, hideControls, clearControlsIdleTimer };
   }`, context);
@@ -108,6 +142,9 @@ function mount(initialAppState = 'active', overrides = {}) {
   flush();
   return {
     state, context, timers,
+    deliverTargetWrites() {
+      for (const value of targetWrites.splice(0)) visibleTarget = value;
+    },
     get hidden() { return hidden; }, get subscriptions() { return subscriptions; },
     get interactionCallback() { return api.handleControlsInteraction; },
     change(patch) { Object.assign(state, patch); flush(); },
@@ -115,7 +152,7 @@ function mount(initialAppState = 'active', overrides = {}) {
       evaluate(screenHandler(name), context)({ nativeEvent: { touches } }); flush();
     },
     scrub(value) {
-      evaluate(declarations.handleScrubPreview.arguments[0].getText(ast), context)(value); flush();
+      evaluate(declarations.handleScrubPreview.arguments[0].getText(ast), context)(value, { token: "gesture", seekEpoch: null, phase: value === null ? "end" : "begin" }); flush();
     },
     interact() { api.handleControlsInteraction(); flush(); },
     app(value) { [...listeners].forEach(listener => listener(value)); flush(); },
@@ -132,16 +169,135 @@ function mount(initialAppState = 'active', overrides = {}) {
   };
 }
 
+const changedTrack = mount();
+changedTrack.change({ currentTrack: { id: 'new-song' } });
+changedTrack.scrub(500);
+assert.equal(changedTrack.state.scrubPreviewPositionMs, null, 'A queued preview from the old track is ignored');
+changedTrack.unmount();
+
 // Visibility requests update touch and accessibility eligibility in the same
 // render, without waiting for either motion clock or an animation completion.
 const immediate = mount();
 immediate.tick(2500);
 assert.equal(immediate.state.controlsVisible, false);
 assert.equal(immediate.state.controlsInteractive, false);
-immediate.interact();
+const parkDockClockIfClipped = evaluate(declarations.parkDockClockIfClipped.arguments[0].getText(ast), immediate.context);
+const observeDock = boundaryReaction('parkDockClockIfClipped', { ...immediate.context, parkDockClockIfClipped, runOnJS: fn => fn });
+immediate.context.controlsOpacity.value = 0.1;
+observeDock();
+assert.equal(immediate.state.dockClockParked, false, 'a partially exposed dock retains its clock');
+immediate.context.controlsOpacity.value = 0;
+observeDock();
+assert.equal(immediate.state.dockClockParked, true, 'fully clipped dock parks its clock');
+immediate.context.handleControlsInteraction();
+assert.equal(immediate.context.controlsOpacity.value, 0, 'show holds the clip until the timeline can commit its wake');
+immediate.change({});
 assert.equal(immediate.state.controlsVisible, true);
 assert.equal(immediate.state.controlsInteractive, true);
+assert.equal(immediate.state.dockClockParked, false, 'show intent resumes the clock');
+parkDockClockIfClipped(immediate.context.dockHideGeneration.value);
+assert.equal(immediate.state.dockClockParked, false, 'a queued clip callback cannot repark a revealed dock');
+immediate.context.controlsOpacity.value = 0;
+immediate.context.hideControls();
+assert.equal(immediate.state.dockClockParked, true, 'hide at zero parks even if clipping never crosses another edge');
 immediate.unmount();
+
+const batched = mount();
+const park = evaluate(declarations.parkDockClockIfClipped.arguments[0].getText(ast), batched.context);
+batched.tick(2500);
+const firstHide = batched.context.dockHideGeneration.value;
+park(firstHide);
+batched.context.showControls();
+assert.equal(batched.context.controlsOpacity.value, 0, 'batched park and wake holds the clip before commit');
+batched.change({});
+assert.equal(batched.context.controlsOpacity.value, 1, 'a wake commits even when the clock state returns to its previous value');
+batched.context.hideControls();
+const secondHide = batched.context.dockHideGeneration.value;
+park(firstHide);
+assert.equal(batched.state.dockClockParked, false, 'a prior hide receipt cannot park the current hide');
+park(secondHide);
+assert.equal(batched.state.dockClockParked, true);
+batched.unmount();
+
+const queued = mount('active', {}, { queueTargetWrites: true });
+queued.tick(2500);
+queued.deliverTargetWrites();
+const parkQueued = evaluate(declarations.parkDockClockIfClipped.arguments[0].getText(ast), queued.context);
+parkQueued(queued.context.dockHideGeneration.value);
+queued.change({});
+assert.equal(queued.state.dockClockParked, true);
+queued.context.showControls();
+assert.equal(queued.context.controlsOpacity.value, 0, 'the clip stays shut until the wake commit');
+queued.change({});
+assert.equal(queued.context.controlsTarget.get(), 0, 'the UI still reports the old hidden target after the wake commit');
+assert.equal(queued.state.controlsInteractive, true);
+queued.deliverTargetWrites(); // The shared value delivery does not trigger a React render.
+assert.equal(queued.context.controlsTarget.get(), 1);
+assert.equal(queued.context.controlsOpacity.value, 1, 'wake reveals even while the shared target write is queued');
+queued.interact();
+queued.change({ fullscreenAlbumMode: true });
+queued.change({ fullscreenAlbumMode: false });
+assert.equal(queued.context.controlsOpacity.value, 1, 'interaction and fullscreen preserve the reveal');
+assert.equal(queued.state.controlsInteractive, true);
+queued.unmount();
+
+{
+  let parked = false;
+  let wakeID = null;
+  const context = {
+    FULLSCREEN_LYRICS_HIDE_PROGRESS: evaluate(declarations.FULLSCREEN_LYRICS_HIDE_PROGRESS.getText(ast), {}),
+    fullscreenAlbumProgress: { value: 0, get() { return this.value; } },
+    fullscreenAlbumModeRef: { current: false }, albumArtworkMorphingRef: { current: false },
+    pendingAlbumWake: { current: null }, nextAlbumWake: { current: 0 },
+    playerVisible: true, isLandscape: false, showLyricsRenderer: true, wakeDrawSupported: true,
+    controlsForeground: { current: true },
+    get albumLyricsParked() { return parked; },
+    setAlbumWakeID(value) { wakeID = value; },
+    setAlbumLyricsParked(value) { parked = value; },
+    usePlayerTourStore: { getState: () => ({ advance() {} }) },
+    setAlbumArtworkMorphing() {}, setFullscreenAlbumMode() {}, setTopBarMounted() {},
+    showControls() {}, setScrubPreviewPositionMs() {},
+  };
+  const callback = name => evaluate(declarations[name].arguments[0].getText(ast), context);
+  context.cancelAlbumWake = callback('cancelAlbumWake');
+  context.revealLyrics = callback('revealLyrics');
+  const call = name => callback(name)();
+  const completeWake = callback('completeAlbumWake');
+  const observeCover = boundaryReaction('parkAlbumLyricsIfCovered', {
+    ...context, runOnJS: fn => fn, parkAlbumLyricsIfCovered: () => call('parkAlbumLyricsIfCovered'),
+  });
+  call('handleShowFullscreenAlbum'); observeCover();
+  assert.equal(parked, false, 'entering while lyrics are visible keeps frames active');
+  context.fullscreenAlbumProgress.value = context.FULLSCREEN_LYRICS_HIDE_PROGRESS;
+  observeCover();
+  assert.equal(parked, true, 'fully concealed lyrics park during the entry animation');
+  call('handleShowLyrics');
+  const firstWake = wakeID;
+  assert.equal(firstWake, 1);
+  assert.equal(context.fullscreenAlbumModeRef.current, true, 'exit intent retains the cover until receipt');
+  call('handleShowLyrics');
+  assert.equal(wakeID, null, 'a second tap cancels the held reveal');
+  call('handleShowLyrics');
+  const secondWake = wakeID;
+  assert.notEqual(secondWake, firstWake);
+  completeWake(firstWake);
+  assert.equal(context.fullscreenAlbumModeRef.current, true, 'a retired wake cannot release the cover');
+  context.controlsForeground.current = false;
+  completeWake(secondWake);
+  assert.equal(context.fullscreenAlbumModeRef.current, true, 'backgrounded completion cannot release the cover');
+  context.controlsForeground.current = true;
+  completeWake(secondWake);
+  call('parkAlbumLyricsIfCovered');
+  assert.equal(parked, false, 'receipt starts reveal and rejects an old queued cover notification');
+  call('handleShowFullscreenAlbum');
+  assert.equal(parked, true, 'reversing while still concealed parks without waiting for another threshold edge');
+  context.wakeDrawSupported = false;
+  call('handleShowLyrics');
+  assert.equal(wakeID, null, 'older clients use the direct reveal');
+  context.fullscreenAlbumProgress.value = 0;
+  call('handleShowFullscreenAlbum'); call('parkAlbumLyricsIfCovered');
+  assert.equal(parked, false, 're-entering after reveal stays active until zero opacity again');
+}
 
 // Hidden lyric interactions retain the renderer's action and reveal callback.
 // The screen's raw touch bookkeeping must not consume or pre-empt that action.
