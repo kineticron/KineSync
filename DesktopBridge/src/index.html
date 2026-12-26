@@ -64,6 +64,11 @@
             </button>
           </li>
         </ul>
+        <!-- Opens its own window (outside .nav-list, so the Lyrics page stays open). -->
+        <button type="button" class="nav-link nav-window-link" id="nav-sync-studio" title="Sync lyrics yourself, word by word, in their own window">
+          <span class="nav-icon" aria-hidden="true">✎</span>
+          Sync Studio
+        </button>
         <div class="nav-footer">
           <div class="status-pill" id="connection-pill">No clients</div>
           <p class="nav-status-line" id="nav-lyrics-status">Waiting for track...</p>
@@ -823,6 +828,10 @@
             section.dataset.pageSubtitle || "Desktop companion";
         }
       };
+
+      document.getElementById("nav-sync-studio")?.addEventListener("click", () => {
+        void window.bridgeSyncStudio?.open();
+      });
 
       navLinks.forEach((link) => {
         link.addEventListener("click", () => {

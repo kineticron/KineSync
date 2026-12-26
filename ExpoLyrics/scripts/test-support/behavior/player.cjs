@@ -52,6 +52,8 @@ function mountPlayer({ playback, commands, tour, bridge, browser, translate, ale
     '@/lib/bridge-client': { bridgeClient: bridge },
     '@/lib/optimistic-playback': commands,
     '@/lib/lyrics-sync': { requestImmediateTranslationForCurrentSource: translate },
+    // Sync Studio's playback controls (lib/sync-studio/playback.ts) load the video module.
+    '@/lib/sync-studio/playback': { registerSyncStudioPlaybackControls: () => noop },
     ...(tour ? { '@/store/player-tour-store': tour } : {}),
   }, { ...timers, performance: { now } });
   const Screen = load('app/(tabs)/index.tsx').exports.default;

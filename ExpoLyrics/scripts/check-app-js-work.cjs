@@ -312,7 +312,7 @@ async function checkVault() {
     '@react-native-vector-icons/ionicons': 'Icon', 'expo-file-system': {}, 'expo-sharing': {}, 'expo-blur': { BlurView: 'BlurView' },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' }, '@/components/ui/motion-pressable': { MotionPressable: 'Button' },
     '@/components/ui/promotional-backdrop': { PromotionalBackdrop: 'Backdrop' }, '@/components/lyrics/bridged-artwork-image': { BridgedArtworkImage: 'Artwork' },
-    '@/components/lyrics/desktop-vault-catalog': { DesktopVaultCatalog: 'Desktop' }, '@/constants/design': { Design: {} },
+    '@/components/lyrics/desktop-vault-catalog': { DesktopVaultCatalog: 'Desktop' }, '@/lib/lyrics-file-export': { exportLyricsFile: async () => {} }, '@/components/lyrics/export-format-sheet': { ExportFormatSheet: 'ExportFormatSheet' }, '@/constants/design': { Design: {} },
     '@/hooks/use-vault-incoming-share': { useVaultIncomingShare: () => ({ resolvedSharedPayloads: [], clearSharedPayloads }) },
     '@/lib/mobile-lyrics-vault': { readVaultCatalog: async () => catalog, saveMobileVaultLyrics: async entry => saved.push(entry), getMobileVaultEntry: async () => null },
     '@/lib/mobile-lyrics-client': { fetchLrcRedExportLyricsForTrack: async () => null },

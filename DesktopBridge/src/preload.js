@@ -86,3 +86,36 @@ contextBridge.exposeInMainWorld('bridgeLyrics', {
   },
 });
 
+// Sync Studio (sync-studio.html): the song as the lyrics view gets it, its
+// playback commands, and saving or exporting a sync.
+contextBridge.exposeInMainWorld('bridgeSyncStudio', {
+  open() {
+    return ipcRenderer.invoke('sync-studio:open');
+  },
+  getCurrent() {
+    return ipcRenderer.invoke('lyrics-view:current');
+  },
+  command(packet) {
+    ipcRenderer.send('lyrics-view:command', packet);
+  },
+  onPlayback(callback) {
+    const listener = (_event, packet) => callback(packet);
+    ipcRenderer.on('lyrics-view:playback', listener);
+    return () => ipcRenderer.off('lyrics-view:playback', listener);
+  },
+  onLyrics(callback) {
+    const listener = (_event, packet) => callback(packet);
+    ipcRenderer.on('lyrics-view:lyrics', listener);
+    return () => ipcRenderer.off('lyrics-view:lyrics', listener);
+  },
+  saveToVault(track, lyrics) {
+    return ipcRenderer.invoke('sync-studio:vault:save', { track, lyrics });
+  },
+  exportFile(options) {
+    return ipcRenderer.invoke('sync-studio:export', options);
+  },
+  // "Ask Gemini": the request goes out from the main process, with the bridge's key.
+  gemini(model, body) {
+    return ipcRenderer.invoke('sync-studio:gemini', { model, body });
+  },
+});

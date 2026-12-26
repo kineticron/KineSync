@@ -1,0 +1,256 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" />
+    <title>Sync Studio · KineSync</title>
+    <link rel="icon" type="image/png" href="assets/R.png" />
+    <link rel="stylesheet" href="sync-studio/sync-studio.css" />
+  </head>
+  <!--
+    Sync Studio in its own window (Sync Studio in the bridge's sidebar). The
+    taps, holds, undo and every edit are the phone app's own code
+    (sync-studio/sync-studio-shared.js, built from ExpoLyrics/lib/sync-studio);
+    this page is the desktop's layout and keyboard around it (sync-studio.js).
+  -->
+  <body>
+    <div id="start" class="screen start">
+      <header class="start-header">
+        <h1>Sync Studio</h1>
+        <p class="muted">Time lyrics line by line, then word by word, with the keyboard. Your syncs save to the vault, and vault sync takes them to your phone.</p>
+      </header>
+
+      <section class="card" id="current-card">
+        <h2>Now playing</h2>
+        <p class="song-name" id="current-song">Waiting for Spotify…</p>
+        <p class="muted" id="current-lyrics"></p>
+        <div class="row">
+          <button type="button" class="button primary" id="start-current" disabled>Sync these lyrics</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Paste lyrics</h2>
+        <p class="muted">One lyric line per line. A whole line in brackets, like (yeah), becomes an ad-lib. A blank line between verses is fine.</p>
+        <div class="fields">
+          <input type="text" id="paste-title" placeholder="Title" aria-label="Title" />
+          <input type="text" id="paste-artist" placeholder="Artist" aria-label="Artist" />
+        </div>
+        <textarea id="paste-text" rows="8" placeholder="Paste the lyrics here" aria-label="Lyrics"></textarea>
+        <div class="row">
+          <button type="button" class="button primary" id="start-paste" disabled>Start syncing</button>
+        </div>
+      </section>
+
+      <section class="card" id="drafts-card" hidden>
+        <h2>Continue</h2>
+        <ul class="drafts" id="drafts"></ul>
+      </section>
+    </div>
+
+    <div id="editor" class="screen editor" hidden>
+      <header class="bar">
+        <button type="button" class="chip" id="back" title="Back to your songs">‹ Songs</button>
+        <div class="song">
+          <p class="song-name" id="song-title"></p>
+          <p class="muted" id="song-match"></p>
+        </div>
+        <div class="tools">
+          <button type="button" class="chip" id="undo" title="Undo (Ctrl+Z)">Undo</button>
+          <button type="button" class="chip" id="redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+          <div class="segment" id="stage" role="group" aria-label="What to sync">
+            <button type="button" data-stage="lines" aria-pressed="false">Lines</button>
+            <button type="button" data-stage="words" aria-pressed="false">Words</button>
+          </div>
+          <button type="button" class="chip" id="advanced" title="Edits for many lines at once (A)">Advanced</button>
+          <button type="button" class="chip" id="preview" aria-pressed="false" title="Play your sync back (P)">Preview</button>
+          <button type="button" class="chip" id="shortcuts" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+          <button type="button" class="chip accent" id="save">Save to vault</button>
+          <select class="chip" id="export" aria-label="Export">
+            <option value="">Export…</option>
+            <option value="ttml">TTML (word by word, ad-libs)</option>
+            <option value="lrc-word">LRC, word by word</option>
+            <option value="lrc-syllable">LRC, syllable by syllable</option>
+            <option value="lrc-line">LRC, lines only</option>
+          </select>
+        </div>
+      </header>
+
+      <div class="settings" id="settings">
+        <button type="button" class="chip" id="set-last-commit" title="Commit (G) on a line's last word: end the line (End), or carry on into the next line">Last G: Carry</button>
+        <button type="button" class="chip" id="set-hold" title="Hold Start (F) or Commit (G) for 0.3 s or more, and letting go ends that word">Hold: Off</button>
+        <button type="button" class="chip" id="set-rewind" title="After a line, rewind to just before the next one">Rewind: On</button>
+        <label class="field">Tap offset <input type="number" id="set-offset" step="10" min="-1000" max="1000" /> ms</label>
+        <label class="field">Lead-in
+          <select id="set-lead-in">
+            <option value="0">0 s</option><option value="250">0.25 s</option><option value="500">0.5 s</option><option value="750">0.75 s</option>
+            <option value="1000">1 s</option><option value="1250">1.25 s</option><option value="1500">1.5 s</option><option value="1750">1.75 s</option><option value="2000">2 s</option>
+          </select>
+        </label>
+        <span class="spacer"></span>
+        <label class="field">Syllables <select id="syllable-language" aria-label="Syllable language"></select></label>
+        <button type="button" class="chip" id="guess-syllables" title="Split every word of the song into syllables (timed words keep their timing)">Guess syllables</button>
+      </div>
+
+      <div class="transport">
+        <button type="button" class="round" id="play" aria-label="Play (K)" title="Play or pause (K)">
+          <svg viewBox="0 0 24 24" id="play-icon"><path d="M8 5v14l11-7z" /></svg>
+        </button>
+        <span class="time" id="elapsed">0:00.0</span>
+        <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Song position" />
+        <span class="time" id="duration">0:00</span>
+        <div class="audio">
+          <span class="muted" id="audio-name">Spotify</span>
+          <select class="chip" id="rate" aria-label="Speed" hidden>
+            <option value="0.5">0.5×</option><option value="0.6">0.6×</option><option value="0.75">0.75×</option><option value="0.9">0.9×</option><option value="1" selected>1×</option>
+          </select>
+          <button type="button" class="chip" id="open-audio" title="Sync against an audio file of the song: exact timing, and it can be slowed down">Audio file…</button>
+          <button type="button" class="chip" id="use-spotify" hidden>Use Spotify</button>
+          <input type="file" id="audio-file" accept="audio/*" hidden />
+        </div>
+      </div>
+
+      <main class="lines" id="lines" aria-label="Lines"></main>
+      <!-- The preview: the app's own lyrics player (lyrics-view/*-frame.html) playing your sync. -->
+      <div class="preview-stage" id="preview-stage" hidden>
+        <iframe id="preview-frame" title="Preview of your sync"></iframe>
+      </div>
+
+      <section class="pad" id="pad">
+        <div class="pad-line" id="pad-line"></div>
+        <p class="hint" id="hint"></p>
+        <div class="keys" id="word-keys">
+          <button type="button" class="key" data-key="f"><b>F</b><span>Start</span></button>
+          <button type="button" class="key" data-key="g"><b>G</b><span>Commit</span></button>
+          <button type="button" class="key" data-key="h"><b>H</b><span>End</span></button>
+        </div>
+        <div class="keys" id="line-keys" hidden>
+          <button type="button" class="key" id="tap-line"><b>F</b><span>Line starts</span></button>
+          <button type="button" class="key" id="tap-pause"><b>H</b><span>Pause</span></button>
+        </div>
+        <div class="keys" id="instrumental-keys" hidden>
+          <button type="button" class="key" id="tap-instrumental"><b>F</b><span>Break starts</span></button>
+        </div>
+        <div class="pad-tools" id="word-tools">
+          <button type="button" class="chip" id="restart-line" title="Sync this line again from its first word (R)">Restart line</button>
+          <button type="button" class="chip" id="edit-line" title="Edit this line: its text, words, timing (E, or right-click a line)">Edit line</button>
+          <button type="button" class="chip" id="split-syllables" title="Split this line's words into syllables (S)">Syllables</button>
+          <button type="button" class="chip" id="previous-line" title="Previous line (↑)">↑ Line</button>
+          <button type="button" class="chip" id="next-line" title="Next line (↓)">↓ Line</button>
+        </div>
+        <div class="pad-tools" id="line-tools" hidden>
+          <button type="button" class="chip" id="copy-line" title="Copy the highlighted line (Ctrl+C)">Copy line</button>
+          <button type="button" class="chip" id="cut-line" title="Cut the highlighted line (Ctrl+X)">Cut line</button>
+          <button type="button" class="chip" id="paste-line" title="Paste below the highlighted line (Ctrl+V)">Paste line</button>
+          <button type="button" class="chip" id="edit-line-lines" title="Edit this line: its text, timing (E, or right-click a line)">Edit line</button>
+        </div>
+        <p class="legend" id="legend"></p>
+      </section>
+
+      <!-- Picking several lines in the list (duet, or copying timing from them), as on the phone. -->
+      <section class="pad batch-pad" id="batch-pad" hidden>
+        <h2 class="batch-title" id="batch-title"></h2>
+        <p class="hint" id="batch-hint"></p>
+        <label class="check batch-include" id="batch-include-row" hidden><input type="checkbox" id="batch-include" /> <span id="batch-include-label">Include lines that are already synced</span></label>
+        <p class="hint" id="batch-result"></p>
+        <div class="pad-tools" id="batch-actions"></div>
+      </section>
+
+      <section class="pad preview-pad" id="preview-pad" hidden>
+        <p class="hint" id="preview-unsynced" hidden></p>
+        <p class="preview-now" id="preview-now"></p>
+        <div class="pad-tools">
+          <button type="button" class="chip" data-nudge="line" data-ms="-50" title="Move the line being sung 50 ms earlier, and hear it again">Line −50</button>
+          <button type="button" class="chip" data-nudge="line" data-ms="50" title="Move the line being sung 50 ms later, and hear it again">Line +50</button>
+          <button type="button" class="chip" data-nudge="first" data-ms="-50">1st word −50</button>
+          <button type="button" class="chip" data-nudge="first" data-ms="50">1st word +50</button>
+          <button type="button" class="chip" id="preview-flag" aria-pressed="false">Mark to fix</button>
+        </div>
+        <div class="pad-tools">
+          <span class="muted">Everything feels</span>
+          <button type="button" class="chip" data-shift-all="50" title="Move every line 50 ms later">Early · +50 ms</button>
+          <button type="button" class="chip" data-shift-all="-50" title="Move every line 50 ms earlier">Late · −50 ms</button>
+          <span class="spacer"></span>
+          <div class="segment" id="preview-style" role="group" aria-label="Lyrics style">
+            <button type="button" data-style="spicy" aria-pressed="false">Spicy</button>
+            <button type="button" data-style="amll" aria-pressed="false">AMLL</button>
+          </div>
+          <button type="button" class="chip accent" id="back-to-edit">Edit (Esc)</button>
+        </div>
+      </section>
+
+      <div class="notice" id="notice" role="status" hidden></div>
+    </div>
+
+    <!-- The line editor (sync-studio/line-editor.js): the line menu, text, timing, words and syllables. -->
+    <dialog id="line-dialog" class="dialog line-dialog" aria-label="Edit line">
+      <div id="line-dialog-body" tabindex="-1"></div>
+    </dialog>
+
+    <!-- The Advanced tools (sync-studio/advanced-panel.js). -->
+    <dialog id="advanced-dialog" class="dialog advanced-dialog" aria-label="Advanced">
+      <div id="command-box" class="command-box">
+        <div class="dialog-head">
+          <label class="tool-title" for="command-input">Command</label>
+          <button type="button" class="icon-chip" id="command-help-open" title="How commands work, with examples" aria-label="How commands work, with examples">ⓘ</button>
+          <span class="grow-title"></span>
+          <button type="button" class="chip pressed" id="command-mode-type">Type</button>
+          <button type="button" class="chip" id="command-mode-ask" title="Say the change in plain words">✦ Ask Gemini</button>
+        </div>
+        <div id="ask-area" class="ask-area" hidden>
+          <textarea id="ask-input" class="wide ask-input" rows="3" spellcheck="true"
+            placeholder="Say what to change, like: make every &quot;yeah&quot; in the chorus an ad-lib, and move the second verse a quarter second later"></textarea>
+          <div class="row-left"><button type="button" class="button primary" id="ask-send">✦ Ask (Ctrl+Enter)</button></div>
+          <div id="ask-result" class="ask-result"></div>
+        </div>
+        <div class="command-field" id="command-field">
+          <textarea id="command-input" class="wide command-input" rows="2" autocomplete="off" spellcheck="false"
+            placeholder="lines 3-7: shift +0.25s   (Shift+Enter for another command)" aria-autocomplete="list" aria-controls="command-suggestions"></textarea>
+          <ul id="command-suggestions" class="command-suggestions" role="listbox" hidden></ul>
+        </div>
+        <div id="command-preview" class="muted small"></div>
+        <div class="row-left"><button type="button" class="button primary" id="command-run" disabled>Run (Enter)</button></div>
+      </div>
+      <div id="advanced-dialog-body" tabindex="-1"></div>
+    </dialog>
+
+    <!-- Every keyboard shortcut (? in the editor). -->
+    <dialog id="shortcuts-dialog" class="dialog shortcuts-dialog" aria-label="Keyboard shortcuts">
+      <div id="shortcuts-body"></div>
+      <div class="row"><button type="button" class="button primary" id="shortcuts-close">Done</button></div>
+    </dialog>
+
+    <!-- How commands work (ⓘ in the command box), with examples to click. -->
+    <dialog id="command-help-dialog" class="dialog command-help-dialog" aria-label="Commands">
+      <div id="command-help-body"></div>
+      <div class="row"><button type="button" class="button primary" id="command-help-close">Done</button></div>
+    </dialog>
+
+    <!-- The first Undo after several commands ran together. -->
+    <dialog id="undo-dialog" class="dialog">
+      <h2>Undo the commands?</h2>
+      <p class="muted" id="undo-dialog-text"></p>
+      <div class="row">
+        <button type="button" class="button" id="undo-cancel">Cancel</button>
+        <button type="button" class="button" id="undo-last">Just the last step</button>
+        <button type="button" class="button primary" id="undo-all">All steps</button>
+      </div>
+    </dialog>
+
+    <dialog id="leave-dialog" class="dialog">
+      <h2>Keep your changes?</h2>
+      <p class="muted">Keep leaves the song in Continue as it is now. Discard puts it back as it was when you opened it (or saved it to the vault).</p>
+      <div class="row">
+        <button type="button" class="button" id="leave-cancel">Cancel</button>
+        <button type="button" class="button" id="leave-discard">Discard</button>
+        <button type="button" class="button primary" id="leave-keep">Keep</button>
+      </div>
+    </dialog>
+
+    <script src="lyrics-view/lyrics-shared.js"></script>
+    <script src="sync-studio/sync-studio-shared.js"></script>
+    <script src="sync-studio/line-editor.js"></script>
+    <script src="sync-studio/advanced-panel.js"></script>
+    <script src="sync-studio/sync-studio.js"></script>
+  </body>
+</html>

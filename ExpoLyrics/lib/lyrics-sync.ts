@@ -62,6 +62,10 @@ function isCurrentTrackRequest(requestId: number, requestedTrack: Track) {
   return requestId === latestLyricsRequestId &&
     isSameRecordingOrEnrichment(requestedTrack, usePlaybackStore.getState().currentTrack);
 }
+// A source chosen for one song (Sync Studio's saved sync) sticks for it:
+// automatic refreshes (enrichment, detector re-emits) reuse it.
+let manualSource: { trackId: string; source: LyricsSourcePreference } | null = null;
+
 export type LyricsSourcePreference =
   | "auto"
   | "local-vault"
@@ -121,6 +125,13 @@ function inferCurrentSourcePreference(
   return "auto";
 }
 
+/** Use this source (or Auto) for the current song only. */
+export function selectLyricsSourceForCurrentTrack(source: LyricsSourcePreference, options: { force?: boolean } = {}) {
+  const trackId = usePlaybackStore.getState().currentTrack?.id ?? "";
+  manualSource = source === "auto" || !trackId ? null : { trackId, source };
+  return refreshLyricsForCurrentTrack(source, options);
+}
+
 export async function refreshLyricsForCurrentTrack(
   preferredSource: LyricsSourcePreference = "auto",
   { force = false }: { force?: boolean } = {},
@@ -130,6 +141,9 @@ export async function refreshLyricsForCurrentTrack(
   if (!currentTrack) {
     clearLyrics();
     return;
+  }
+  if (preferredSource === "auto" && manualSource?.trackId === currentTrack.id) {
+    preferredSource = manualSource.source;
   }
 
   const sourceLabel =

@@ -77,8 +77,12 @@ function withNativePlaybackClock(anchor: PreviewPlaybackAnchor, duration: number
 }
 
 /** No playback-position React subscription and no JS frame/tick loop. */
-export function useNativeLyricsClock({ active, duration, preview, demo, playing, demoPlayback, diagnosticStyle = 'unknown' }: {
+export type NativeClockAnchor = { positionMs: number; monotonicMs: number; playing: boolean };
+
+export function useNativeLyricsClock({ active, duration, preview, demo, playing, demoPlayback, anchor: external, diagnosticStyle = 'unknown' }: {
   active: boolean; duration: number; preview?: number | null; demo: boolean; playing?: boolean; demoPlayback?: PreviewPlaybackAnchor;
+  /** Follow this clock instead of KineSync's playback (Sync Studio's local audio). */
+  anchor?: NativeClockAnchor | null;
   diagnosticStyle?: string;
 }) {
   const position = useSharedValue(0);
@@ -95,8 +99,9 @@ export function useNativeLyricsClock({ active, duration, preview, demo, playing,
     if (__DEV__) setNativeClockStoreReader(usePlaybackStore.getState);
     const capture = __DEV__ && !demo ? beginNativeClockCapture(diagnosticStyle, diagnosticInstance.current) : null;
     const state = usePlaybackStore.getState();
-    const source = demoPlayback ?? state;
-    const isPlaying = demo ? demoPlayback ? demoPlayback.isPlaying && preview == null : (playing ?? true) : state.isPlaying && preview == null;
+    const source = external ? { isPlaying: external.playing, anchorPositionMs: external.positionMs, anchorMonotonicMs: external.monotonicMs }
+      : demoPlayback ?? state;
+    const isPlaying = demo && !external ? demoPlayback ? demoPlayback.isPlaying && preview == null : (playing ?? true) : source.isPlaying && preview == null;
     const now = performance.now();
     const anchor = { anchorPositionMs: preview ?? (demo && !demoPlayback ? 0 : source.anchorPositionMs),
       anchorMonotonicMs: preview != null || demo && !demoPlayback ? now : source.anchorMonotonicMs, isPlaying };
@@ -111,7 +116,7 @@ export function useNativeLyricsClock({ active, duration, preview, demo, playing,
     if (capture) emitNativeClockDiagnostic('js-clock-sync', { anchorPosition: anchor.anchorPositionMs,
       anchorMono: anchor.anchorMonotonicMs, sampledAt: now, projected: current, playing: isPlaying, preview: preview ?? null, seekSerial: serial }, capture);
     position.value = withNativePlaybackClock(anchor, duration, now, capture);
-  }, [active, demo, demoPlayback, diagnosticStyle, duration, playing, position, preview, running, seekVersion]);
+  }, [active, demo, demoPlayback, diagnosticStyle, duration, external, playing, position, preview, running, seekVersion]);
   useFocusEffect(useCallback(() => {
     sync();
     const unsubscribe = demo ? () => {} : usePlaybackStore.subscribe((state, previous) => {

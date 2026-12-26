@@ -1,7 +1,6 @@
 import Ionicons from '@react-native-vector-icons/ionicons';
 import { router, useFocusEffect } from 'expo-router';
-import { File, Paths } from 'expo-file-system';
-import { shareAsync } from 'expo-sharing';
+import { File } from 'expo-file-system';
 import { BlurView } from 'expo-blur';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -18,8 +17,9 @@ import { deleteMobileVaultEntry, readVaultCatalog, getMobileVaultEntry, renameMo
 import { fetchLrcRedExportLyricsForTrack } from '@/lib/mobile-lyrics-client';
 import { LyricsDialogAction, LyricsDialogTitle, LyricsGlassDialog, dialogStyles } from '@/components/lyrics/lyrics-glass-dialog';
 import { extractTtmlMetadata, parseTtmlToLyrics } from '@/lib/lyrics-ttml-import';
-import { buildDefaultTtmlFilename, lyricsToTtml } from '@/lib/lyrics-ttml-export';
 import { assertLyricsExportAllowed, isSpicyLyricsResponse } from '@/lib/lyrics-policy';
+import { exportLyricsFile } from '@/lib/lyrics-file-export';
+import { ExportFormatSheet } from '@/components/lyrics/export-format-sheet';
 import { usePlaybackStore } from '@/store/playback-store';
 import type { LyricLine, LyricsMetadata } from '@/types/bridge';
 
@@ -40,6 +40,8 @@ export default function VaultScreen() {
   const [editing, setEditing] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  /** The song whose TTML / LRC export sheet is open. */
+  const [exportFor, setExportFor] = useState<string | null>(null);
   const [focusedField, setFocusedField] = useState<string | null>(null);
   const [restrictedExport, setRestrictedExport] = useState<{ entry: MobileVaultSummary; full: MobileVaultEntry } | null>(null);
   const [restrictedConfirm, setRestrictedConfirm] = useState(false);
@@ -128,10 +130,7 @@ export default function VaultScreen() {
               return;
             }
             assertLyricsExportAllowed(full);
-            const file = new File(Paths.cache, buildDefaultTtmlFilename(full.track));
-            file.create({ overwrite: true });
-            file.write(lyricsToTtml({ lyrics: full.lyrics, ...full.track, source: full.originalSource, metadata: full.metadata }));
-            await shareAsync(file.uri, { mimeType: 'application/ttml+xml', UTI: 'public.xml' });
+            setExportFor(entry.vaultId);
           })}><Ionicons name="share-outline" size={17} color={Design.text} /><Text style={styles.actionText}>Export</Text></Button>
           <Button accessibilityLabel={`Delete ${entry.track.title}`} disabled={busy} style={[styles.songAction, busy && styles.disabled]} onPress={() => Alert.alert('Delete saved lyrics?', `${entry.track.title} will be removed from this device.`, [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: () => void run(async () => { await deleteMobileVaultEntry(entry.vaultId); }) }])}><Ionicons name="trash-outline" size={17} color="#FF93A4" /><Text style={_stableStyle3}>Delete</Text></Button>
         </View>
@@ -166,11 +165,8 @@ export default function VaultScreen() {
         String(latest.metadata?.fetchOrigin?.isrc || '') === String(bound.full.metadata?.fetchOrigin?.isrc || '');
       if (!sameTrack) throw new VaultInputError('The saved song changed before export. Try again.');
       if (requestId !== restrictedRequest.current) return;
-      const file = new File(Paths.cache, buildDefaultTtmlFilename(bound.full.track));
-      file.create({ overwrite: true });
-      file.write(lyricsToTtml({ lyrics: independent.lyrics, ...bound.full.track, source: independent.source, metadata: independent.metadata }));
-      if (requestId !== restrictedRequest.current) return;
-      await shareAsync(file.uri, { mimeType: 'application/ttml+xml', UTI: 'public.xml' });
+      // Saved (Android) or shared, as the vault's other exports are.
+      await exportLyricsFile({ lyrics: independent.lyrics, ...bound.full.track, source: independent.source, metadata: independent.metadata }, { kind: 'ttml' });
       if (requestId === restrictedRequest.current) closeRestrictedExport();
     } catch (error) {
       if (requestId === restrictedRequest.current) setLrcRedMessage(error instanceof VaultInputError ? error.message : 'Couldn’t export lyrics from lrc.red. Try again.');
@@ -220,6 +216,9 @@ export default function VaultScreen() {
           await saveMobileVaultLyrics({ track, lyrics, originalSource: lyricsSource, metadata: lyricsMetadata });
           setMessage('Saved current lyrics, including translations.');
         })}><Ionicons name="download-outline" size={20} color={Design.text} /><Text style={styles.buttonText}>Save current song</Text></Button>
+        <Button accessibilityLabel="Open Sync Studio" style={styles.secondaryButton} onPress={() => router.push('/sync-studio')}>
+          <Ionicons name="pulse-outline" size={20} color={Design.text} /><Text style={styles.buttonText}>Sync lyrics yourself (Sync Studio)</Text>
+        </Button>
           </View>
           <Text style={styles.hint}>Import a .ttml file, or share one to KineSync from another app.</Text>
         </View>
@@ -283,6 +282,17 @@ export default function VaultScreen() {
         <LyricsDialogAction label="Cancel" onPress={closeRestrictedExport} />
       </LyricsGlassDialog>
     </SafeAreaView>
+    <ExportFormatSheet visible={exportFor != null} busy={busy} onClose={() => setExportFor(null)}
+      onExport={(format) => {
+        const vaultId = exportFor;
+        setExportFor(null);
+        if (vaultId) void run(async () => {
+          const full = await getMobileVaultEntry(vaultId);
+          if (!full) throw new VaultInputError("These lyrics are no longer available. Refresh your vault.");
+          assertLyricsExportAllowed(full);
+          await exportLyricsFile({ lyrics: full.lyrics, ...full.track, source: full.originalSource, metadata: full.metadata }, format);
+        });
+      }} />
   </View>;
 }
 const styles = StyleSheet.create({

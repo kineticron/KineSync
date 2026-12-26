@@ -1,8 +1,10 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, screen, shell } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const { spawn, execSync } = require("node:child_process");
 const { createBridgeSettingsStore } = require("./bridgeSettingsStore");
+/** The models Sync Studio's "Ask Gemini" may ask (ExpoLyrics/lib/sync-studio/ask-gemini.ts ASK_MODELS). */
+const SYNC_STUDIO_GEMINI_MODELS = new Set(["gemini-3.5-flash", "gemini-3.1-flash-lite"]);
 const spicyLyricsConfig = require("./spicyLyricsConfig.json");
 const {
   createMusixmatchTokenManager,
@@ -25,6 +27,8 @@ const {
 } = require("./lyricsTtmlExport");
 const { initLyricsVaultStore, getLyricsVaultStore, defaultExportPath } = require("./lyricsVault");
 const { attachBridgeVault } = require("./bridgeVault");
+const { createLyricsViewTransport } = require("./lyricsViewTransport");
+const { createSyncStudioWindow, studioTrack } = require("./syncStudioWindow");
 
 
 
@@ -170,7 +174,25 @@ app.whenReady().then(() => {
       getBridgeId: () => bridgeSettingsStore.getRelayBridgeId(),
       getBridgeKey: () => bridgeSettingsStore.getBridgeKey(),
     });
-    const bridgeTransports = [bridge, relayBridge];
+  // Sync Studio in its own window (Sync Studio in the sidebar, see syncStudioWindow.js).
+  const syncStudio = createSyncStudioWindow({
+    BrowserWindow,
+    screen,
+    dialog,
+    userDataPath: app.getPath("userData"),
+    preloadPath: path.join(__dirname, "preload.js"),
+    htmlPath: path.join(__dirname, "sync-studio.html"),
+    iconPath: APP_ICON_PATH,
+  });
+  // Sync Studio closes with the main window (its drafts are saved after every change).
+  mainWindow.on("close", () => syncStudio.close());
+  // Sync Studio gets the playback and lyrics packets the phone gets (see lyricsViewTransport.js).
+  const lyricsViewTransport = createLyricsViewTransport({
+    send: (channel, packet) => {
+      syncStudio.webContents()?.send(channel, packet);
+    },
+  });
+    const bridgeTransports = [bridge, relayBridge, lyricsViewTransport];
 
     // ponytail: auto-start removed from main process — the renderer
     // calls bridgeAPI.startNgrokRelay() from saved settings on load,
@@ -1444,6 +1466,83 @@ app.whenReady().then(() => {
     runLyricsSync(packet);
   });
 
+  ipcMain.handle("lyrics-view:current", () => ({
+    // Snapshots carry artwork only when it changes: add the detector's current one.
+    playback: latestSnapshot
+      ? { ...latestSnapshot, artworkUrl: latestSnapshot.artworkUrl || detector.getStatus().artworkUrl || undefined }
+      : null,
+    lyrics: latestLyricsPacket,
+  }));
+  ipcMain.on("lyrics-view:command", (event, packet) => {
+    if (!syncStudio.isStudio(event.sender)) return;
+    lyricsViewTransport.receive(packet);
+  });
+  // ---- Sync Studio ----
+  ipcMain.handle("sync-studio:open", () => {
+    syncStudio.open();
+    return true;
+  });
+  // Save a sync to the desktop vault; the lyrics switch to it when Spotify is playing that very song.
+  ipcMain.handle("sync-studio:vault:save", async (event, { track, lyrics } = {}) => {
+    if (!syncStudio.isStudio(event.sender)) return { ok: false, error: "Not allowed." };
+    if (!Array.isArray(lyrics) || !lyrics.length) return { ok: false, error: "Nothing to save yet: sync at least one line first." };
+    if (lyrics.length > 5000) return { ok: false, error: "Too many lines to save." };
+    const store = getLyricsVaultStore();
+    if (!store) return { ok: false, error: "Lyrics vault is not initialized." };
+    try {
+      const safeTrack = studioTrack(track);
+      const saved = store.save({ track: safeTrack, lyrics, originalSource: "sync-studio" });
+      const playing = latestSnapshot || {};
+      const same = playing.spotifyTrackId && safeTrack.spotifyTrackId
+        ? playing.spotifyTrackId === safeTrack.spotifyTrackId
+        : String(playing.title || "").trim().toLowerCase() === safeTrack.title.toLowerCase();
+      const switched = Boolean(playing.trackId && same);
+      if (switched) runLyricsSync(latestSnapshot, { force: true, preferredSource: "local-vault" });
+      return { ok: true, vaultId: saved.vaultId, lineCount: saved.lineCount, switched };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  // Export a sync: TTML is written here (the vault's own TTML), LRC comes from the page (the app's LRC export).
+  // "Ask Gemini" in Sync Studio's command box: the window builds the request
+  // (ExpoLyrics/lib/sync-studio/ask-gemini.ts) and the call goes out from here,
+  // with the bridge's Gemini key, which never reaches the window.
+  ipcMain.handle("sync-studio:gemini", async (event, { model, body } = {}) => {
+    if (!syncStudio.isStudio(event.sender)) return { ok: false, error: "Not allowed." };
+    if (!SYNC_STUDIO_GEMINI_MODELS.has(String(model))) return { ok: false, error: "Unknown model." };
+    const payload = JSON.stringify(body ?? null);
+    if (!body || typeof body !== "object" || payload.length > 400000) return { ok: false, error: "Request too large." };
+    const key = bridgeSettingsStore.getGeminiApiKey();
+    if (!key) return { ok: false, error: "Needs a Gemini API key: add it in the bridge's Settings (the one used for translations)." };
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: payload, signal: AbortSignal.timeout(30000),
+      });
+      if (!response.ok) return { ok: false, error: `Gemini answered ${response.status}.` };
+      const json = await response.json();
+      return { ok: true, text: json?.candidates?.[0]?.content?.parts?.map((part) => part?.text ?? "").join("") ?? "" };
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
+  });
+
+  ipcMain.handle("sync-studio:export", async (event, { format, lyrics, track, body } = {}) => {
+    if (!syncStudio.isStudio(event.sender)) return { ok: false, error: "Not allowed." };
+    try {
+      const safeTrack = studioTrack(track);
+      let text = body;
+      if (format === "ttml") {
+        if (!Array.isArray(lyrics) || !lyrics.length) return { ok: false, error: "Nothing to export yet: sync at least one line first." };
+        // As the phone exports a sync: a new document, with the Spotify ID that Spicy Lyrics and AMLL match uploads by.
+        text = lyricsToTtml({ lyrics, title: safeTrack.title, artist: safeTrack.artist, album: safeTrack.album,
+          durationMs: safeTrack.durationMs, spotifyTrackId: safeTrack.spotifyTrackId, preserveOriginal: false });
+      }
+      return await syncStudio.exportFile({ format, body: text, track: safeTrack });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
   const wireBridgeTransport = (transport) => {
     transport.on("clientCountChanged", () => pushStatus());
     transport.on("lyricsRefreshRequested", (request = {}) => {
@@ -1710,6 +1809,12 @@ app.whenReady().then(() => {
       ipcMain.removeHandler("ngrok:authenticate");
       ipcMain.removeHandler("ngrok:relay:start");
       ipcMain.removeHandler("ngrok:relay:stop");
+      ipcMain.removeHandler("lyrics-view:current");
+      ipcMain.removeAllListeners("lyrics-view:command");
+      ipcMain.removeHandler("sync-studio:open");
+      ipcMain.removeHandler("sync-studio:vault:save");
+      ipcMain.removeHandler("sync-studio:export");
+      ipcMain.removeHandler("sync-studio:gemini");
       clearInterval(statusTimer);
       detector.stop();
       containerSpotifyTokenWatcher?.stop();
