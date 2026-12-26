@@ -95,6 +95,55 @@ fn render(
     }
 }
 #[test]
+fn themed_active_gradient_matches_inactive_brightness() {
+    for (style, fixture) in [(Style::Amll, 1), (Style::Spicy, 11)] {
+        for landscape in [false, true] {
+            let (mut track, middle) = track(fixture, style, landscape);
+            let start = track.lines()[0].start;
+            let end = track.lines()[0].background_end;
+            for level in [0.4, 0.6, 0.75, 0.9] {
+                // Match album art on SKELETONS, with the slider at each test level.
+                let mut packet = inputs()["packets"][0]["packet"].clone();
+                packet["theme"] = serde_json::json!([255, 206, 123, (level * 100.0) as u8]);
+                let parsed = TrackPacket::parse(&serde_json::to_vec(&packet).unwrap()).unwrap();
+                track.inactive_brightness = parsed.theme.map(|t| f64::from(t[3]) / 100.0);
+                let mut state = AppearanceState::default();
+                for time in [start - 1.0, start, middle, end - 1.0, end, end + 500.0] {
+                    track.prepare(time).unwrap();
+                    state.prepare(&track, time, time);
+                    state.advance(&track, time, time, true, Effect::Glow);
+                    let mut scene = vello::Scene::new();
+                    let (_, atlas) = track.frame_appearance_atlas(
+                        time,
+                        track.scroll_target(time),
+                        &[],
+                        &state,
+                        &mut scene,
+                        Effect::Glow,
+                    );
+                    if (start..end).contains(&time) {
+                        let stops = &scene.encoding().resources.color_stops;
+                        let bright = stops[0].color.components[0];
+                        let dark = stops[1].color.components[0];
+                        assert!((dark - crate::timed_scene::srgb(level)).abs() < 0.0001);
+                        assert_eq!(bright, 1.0);
+                        if atlas.fallback_reason.is_none() {
+                            let glyph = atlas
+                                .glyphs
+                                .iter()
+                                .find(|g| g.group_id == 0)
+                                .expect("timed lead glyph");
+                            assert_eq!(glyph.dark_alpha, level as f32);
+                            assert_eq!(glyph.bright_alpha, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn metadata_input_source_graph_and_source_space_group_are_valid() {
     use sha2::Digest;
     let data = inputs();

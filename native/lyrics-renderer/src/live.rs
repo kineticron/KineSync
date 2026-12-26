@@ -88,7 +88,7 @@ impl TrackPacket {
         // that older binaries reject, so ABI8 (not the schema number) is the
         // client-compatibility gate. Old packets parse with no backgrounds.
         if packet.schema != 6
-            || packet.theme.is_some_and(|t| !(40..=75).contains(&t[3]))
+            || packet.theme.is_some_and(|t| !(40..=90).contains(&t[3]))
             || packet
                 .settings
                 .as_ref()
