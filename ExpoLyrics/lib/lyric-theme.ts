@@ -4,7 +4,9 @@ export type Theme = {
   highlight: string;
   accent: string;
   dynamic: boolean;
+  /** Fallback only when album art is unavailable. */
   tint: string;
+  overlay: string;
   surrounding: number;
 };
 
@@ -14,6 +16,7 @@ export const defaultTheme: Theme = {
   highlight: 'native',
   accent: 'native',
   tint: 'native',
+  overlay: 'native',
   dynamic: true,
   surrounding: 60,
 };
@@ -23,6 +26,7 @@ export const presets: Record<string, Theme> = {
     size: 100,
     highlight: '#7CF5D8',
     accent: '#3FA7FF',
+    overlay: 'native',
     tint: '#06202B',
     dynamic: true,
     surrounding: 60,
@@ -32,6 +36,7 @@ export const presets: Record<string, Theme> = {
     size: 105,
     highlight: '#FFB38A',
     accent: '#FF5E8F',
+    overlay: 'native',
     tint: '#2A0F2E',
     dynamic: false,
     surrounding: 55,
@@ -41,6 +46,7 @@ export const presets: Record<string, Theme> = {
     size: 110,
     highlight: '#C9D6FF',
     accent: '#9D8CFF',
+    overlay: 'native',
     tint: '#0D1030',
     dynamic: false,
     surrounding: 60,
@@ -50,6 +56,7 @@ export const presets: Record<string, Theme> = {
     size: 105,
     highlight: '#FFD36E',
     accent: '#FF6B3D',
+    overlay: 'native',
     tint: '#24100A',
     dynamic: true,
     surrounding: 55,
@@ -59,6 +66,7 @@ export const presets: Record<string, Theme> = {
     size: 100,
     highlight: '#F5A8FF',
     accent: '#7BFFB2',
+    overlay: 'native',
     tint: '#1A0B24',
     dynamic: true,
     surrounding: 65,
@@ -68,6 +76,7 @@ export const presets: Record<string, Theme> = {
     size: 100,
     highlight: '#F4F1EA',
     accent: '#E8C872',
+    overlay: 'native',
     tint: '#111111',
     dynamic: false,
     surrounding: 60,
@@ -96,6 +105,7 @@ export function encodeTheme(t: Theme) {
     'a=' + color(t.accent),
     'd=' + Number(t.dynamic),
     'b=' + color(t.tint),
+    ...(t.overlay === 'native' ? [] : ['o=' + color(t.overlay)]),
     'l=' + t.surrounding,
   ].join(';');
 }
@@ -131,10 +141,17 @@ export function decodeTheme(code: string): Theme {
         break;
       case 'h':
       case 'a':
+      case 'o':
       case 'b': {
         const value = '#' + v.toUpperCase();
-        t[k === 'h' ? 'highlight' : k === 'a' ? 'accent' : 'tint'] =
-          v === '-' ? 'native' : v === '*' && k !== 'b' ? 'album' : isHex(value) ? value : invalid();
+        t[k === 'h' ? 'highlight' : k === 'a' ? 'accent' : k === 'o' ? 'overlay' : 'tint'] =
+          v === '-'
+            ? 'native'
+            : v === '*' && (k === 'h' || k === 'a')
+              ? 'album'
+              : isHex(value)
+                ? value
+                : invalid();
         break;
       }
       default:
@@ -142,7 +159,7 @@ export function decodeTheme(code: string): Theme {
     }
     seen.add(k);
   }
-  if (!seen.size || (t.tint !== 'native' && !Object.values(presets).some((p) => p.tint === t.tint)))
-    invalid();
+  const paletteColor = (v: string) => v === 'native' || Object.values(presets).some((p) => p.tint === v);
+  if (!seen.size || !paletteColor(t.tint) || !paletteColor(t.overlay)) invalid();
   return t;
 }
