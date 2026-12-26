@@ -18,7 +18,13 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import { Gesture, GestureDetector, GestureHandlerRootView, ScrollView } from 'react-native-gesture-handler';
+import {
+  Gesture,
+  GestureDetector,
+  GestureHandlerRootView,
+  // Gesture.Pan uses the legacy API, so its scroll dependency must use it too.
+  LegacyScrollView as ScrollView,
+} from 'react-native-gesture-handler';
 import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
 import Animated, { FadeIn } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -75,7 +81,9 @@ function PercentageSlider({
   min,
   max,
   change,
+  scrollRef,
 }: {
+  scrollRef: React.RefObject<ScrollView | null>;
   label: string;
   value: number;
   min: number;
@@ -93,19 +101,20 @@ function PercentageSlider({
     }
     return Gesture.Race(
       Gesture.Pan()
-        .activeOffsetX([-3, 3])
-        .failOffsetY([-10, 10])
+        .minDistance(0)
+        .blocksExternalGesture(scrollRef)
         .runOnJS(true)
         .onStart(update)
         .onUpdate(update)
         .onEnd(update),
       Gesture.Tap()
+        .blocksExternalGesture(scrollRef)
         .runOnJS(true)
         .onEnd((event, success) => {
           if (success) update(event);
         }),
     );
-  }, [min, max]);
+  }, [min, max, scrollRef]);
   const progress = `${(100 * (value - min)) / (max - min)}%` as const;
   return (
     <GestureDetector gesture={gesture}>
@@ -178,7 +187,9 @@ function ColorSurface({
   y,
   update,
   children,
+  scrollRef,
 }: {
+  scrollRef: React.RefObject<ScrollView | null>;
   x: number;
   y?: number;
   update: (x: number, y: number) => void;
@@ -194,8 +205,15 @@ function ColorSurface({
         Math.min(1, Math.max(0, e.y / bounds.current.height)),
       );
     }
-    return Gesture.Pan().minDistance(0).runOnJS(true).onStart(move).onUpdate(move).onEnd(move);
-  }, []);
+    // Keep the enclosing scroll handler pending for the entire color drag.
+    return Gesture.Pan()
+      .minDistance(0)
+      .blocksExternalGesture(scrollRef)
+      .runOnJS(true)
+      .onStart(move)
+      .onUpdate(move)
+      .onEnd(move);
+  }, [scrollRef]);
   return (
     <GestureDetector gesture={gesture}>
       <View
@@ -242,7 +260,9 @@ function ColorPicker({
   preview,
   confirm,
   cancel,
+  scrollRef,
 }: {
+  scrollRef: React.RefObject<ScrollView | null>;
   initial: string;
   label: string;
   preview: (value: string) => void;
@@ -280,7 +300,7 @@ function ColorPicker({
           }}
         />
       </View>
-      <ColorSurface x={color.s} y={1 - color.v} update={(s, y) => pick({ ...color, s, v: 1 - y })}>
+      <ColorSurface scrollRef={scrollRef} x={color.s} y={1 - color.v} update={(s, y) => pick({ ...color, s, v: 1 - y })}>
         <LinearGradient
           style={StyleSheet.absoluteFill}
           colors={['#FFFFFF', toHex({ ...color, s: 1, v: 1 })]}
@@ -289,7 +309,7 @@ function ColorPicker({
         />
         <LinearGradient style={StyleSheet.absoluteFill} colors={['#00000000', '#000000']} />
       </ColorSurface>
-      <ColorSurface x={color.h} update={(h) => pick({ ...color, h })}>
+      <ColorSurface scrollRef={scrollRef} x={color.h} update={(h) => pick({ ...color, h })}>
         <LinearGradient
           style={StyleSheet.absoluteFill}
           colors={['#f00', '#ff0', '#0f0', '#0ff', '#00f', '#f0f', '#f00']}
@@ -319,6 +339,7 @@ export function ThemeEditor({
   close: () => void;
   apply: (t: Theme) => Promise<void>;
 }) {
+  const scrollRef = useRef<ScrollView>(null);
   const [draft, setDraft] = useState(initial);
   const [entry, setEntry] = useState(initial);
   const [index, setIndex] = useState(0);
@@ -480,6 +501,7 @@ export function ThemeEditor({
                 ]}
               >
                 <ScrollView
+                  ref={scrollRef}
                   key={custom ? 'picker' : index}
                   keyboardShouldPersistTaps="handled"
                   contentContainerStyle={s.content}
@@ -569,6 +591,7 @@ export function ThemeEditor({
                       </>
                     ) : custom && (field === 'highlight' || field === 'accent') ? (
                       <ColorPicker
+                        scrollRef={scrollRef}
                         initial={custom}
                         label={labels[index]}
                         preview={setCustom}
@@ -596,6 +619,7 @@ export function ThemeEditor({
                         )}
                         {(field === 'size' || field === 'surrounding') && (
                           <PercentageSlider
+                            scrollRef={scrollRef}
                             label={labels[index]}
                             value={draft[field]}
                             min={field === 'size' ? 80 : 40}
