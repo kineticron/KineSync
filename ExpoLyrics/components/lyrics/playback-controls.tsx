@@ -1,4 +1,5 @@
 import { controlsRowIsExposed, controlsStage, controlsTouchIsCovered } from '@/lib/controls-motion';
+import { contrast } from '@/lib/lyric-theme';
 import type { ScrubGesture } from '@/lib/scrub-preview';
 import { usePlaybackStore } from '@/store/playback-store';
 import Ionicons from '@react-native-vector-icons/ionicons';
@@ -371,6 +372,11 @@ export const PlaybackControls = memo(function PlaybackControls({
     opacity: fullscreenAlbumProgress.value,
   }));
 
+  const accentFill = accent ? { backgroundColor: accent } : undefined;
+  const activeButton = accentFill ? [styles.utilityButtonActive, accentFill] : styles.utilityButtonActive;
+  const activeIcon = accent && contrast(accent, '#18201E') < 3 ? '#FFFFFF' : '#18201E';
+  const highlight = accent ? [styles.tourHighlight, { borderColor: accent, backgroundColor: accent + '1F' }] : styles.tourHighlight;
+  const pressedButton = accent ? [styles.utilityButtonPressed, { backgroundColor: accent + '20' }] : styles.utilityButtonPressed;
   const utilityButtons = (
     <>
       {!isLandscapeUtilities ? (
@@ -380,8 +386,8 @@ export const PlaybackControls = memo(function PlaybackControls({
           accessibilityState={{ selected: !autoHidePlaybackControls }}
           style={({ pressed }) => [
             styles.utilityButton,
-            tourStep === 'autoHide' && styles.tourHighlight,
-            pressed && styles.utilityButtonPressed,
+            tourStep === 'autoHide' && highlight,
+            pressed && pressedButton,
           ]}
           onPress={() => {
             onUserInteraction?.();
@@ -391,11 +397,11 @@ onPressIn={onUserInteraction}
           onPressOut={onUserInteraction}
           delayLongPress={280}
           hitSlop={8}>
-          <View style={[styles.statusButtonInner, !autoHidePlaybackControls && styles.utilityButtonActive]}>
+          <View style={[styles.statusButtonInner, !autoHidePlaybackControls && activeButton]}>
             <Ionicons
               name={autoHidePlaybackControls ? 'eye-off' : 'eye'}
               size={19}
-              color={autoHidePlaybackControls ? (accent ?? '#FFFFFF') : '#18201E'}
+              color={autoHidePlaybackControls ? (accent ?? '#FFFFFF') : activeIcon}
             />
 
           </View>
@@ -408,9 +414,9 @@ onPressIn={onUserInteraction}
         accessibilityState={{ disabled: !showResumeAutoFollow }}
         style={({ pressed }) => [
           styles.utilityButton,
-          tourStep === 'autoScroll' && styles.tourHighlight,
+          tourStep === 'autoScroll' && highlight,
           !showResumeAutoFollow && styles.utilityButtonDisabled,
-          pressed && showResumeAutoFollow && styles.utilityButtonPressed,
+          pressed && showResumeAutoFollow && pressedButton,
         ]}
         onPress={() => {
           onUserInteraction?.();
@@ -423,7 +429,7 @@ onPressIn={onUserInteraction}
         <Ionicons
           name="navigate-circle"
           size={21}
-          color={showResumeAutoFollow ? (accent ?? '#FFFFFF') : 'rgba(255,255,255,0.36)'}
+          color={showResumeAutoFollow ? (accent ?? '#FFFFFF') : (accent ? accent + '5C' : 'rgba(255,255,255,0.36)')}
         />
       </NativeTouchable>
 
@@ -434,8 +440,8 @@ onPressIn={onUserInteraction}
         style={({ pressed }) => [
           styles.utilityButton,
           translationLoading && styles.utilityButtonDisabled,
-          tourStep === 'translate' && styles.tourHighlight,
-          pressed && !translationLoading && styles.utilityButtonPressed,
+          tourStep === 'translate' && highlight,
+          pressed && !translationLoading && pressedButton,
         ]}
         onPress={() => {
           onUserInteraction?.();
@@ -446,13 +452,13 @@ onPressIn={onUserInteraction}
         delayLongPress={280}
         disabled={translationLoading}
         hitSlop={8}>
-        <View style={[styles.translateButtonInner, translated && !translationLoading && styles.utilityButtonActive]}>
-          <Ionicons name="language" size={18} color={translated && !translationLoading ? "#18201E" : (accent ?? "#FFFFFF")} />
+        <View style={[styles.translateButtonInner, translated && !translationLoading && activeButton]}>
+          <Ionicons name="language" size={18} color={translated && !translationLoading ? activeIcon : (accent ?? "#FFFFFF")} />
           {translationLoading ? (
             <View style={styles.translateLoadingDots}>
-              <View style={styles.translateLoadingDot} />
-              <View style={styles.translateLoadingDot} />
-              <View style={styles.translateLoadingDot} />
+              <View style={[styles.translateLoadingDot, accentFill]} />
+              <View style={[styles.translateLoadingDot, accentFill]} />
+              <View style={[styles.translateLoadingDot, accentFill]} />
             </View>
           ) : null}
         </View>
@@ -470,9 +476,9 @@ onPressIn={onUserInteraction}
             accessibilityState={{ disabled: !showResumeAutoFollow }}
             style={({ pressed }) => [
               styles.landscapeUtilityButton,
-              tourStep === 'autoScroll' && styles.tourHighlight,
+              tourStep === 'autoScroll' && highlight,
               !showResumeAutoFollow && styles.utilityButtonDisabled,
-              pressed && showResumeAutoFollow && styles.utilityButtonPressed,
+              pressed && showResumeAutoFollow && pressedButton,
             ]}
             onPress={() => {
               onUserInteraction?.();
@@ -485,7 +491,7 @@ onPressIn={onUserInteraction}
             <Ionicons
               name="navigate-circle"
               size={20}
-              color={showResumeAutoFollow ? (accent ?? '#FFFFFF') : 'rgba(255,255,255,0.36)'}
+              color={showResumeAutoFollow ? (accent ?? '#FFFFFF') : (accent ? accent + '5C' : 'rgba(255,255,255,0.36)')}
             />
           </NativeTouchable>
         </View>
@@ -498,8 +504,8 @@ onPressIn={onUserInteraction}
             style={({ pressed }) => [
               styles.landscapeUtilityButton,
               translationLoading && styles.utilityButtonDisabled,
-              tourStep === 'translate' && styles.tourHighlight,
-              pressed && !translationLoading && styles.utilityButtonPressed,
+              tourStep === 'translate' && highlight,
+              pressed && !translationLoading && pressedButton,
             ]}
             onPress={() => {
               onUserInteraction?.();
@@ -510,13 +516,13 @@ onPressIn={onUserInteraction}
             delayLongPress={280}
             disabled={translationLoading}
             hitSlop={8}>
-            <View style={[styles.translateButtonInner, translated && !translationLoading && styles.utilityButtonActive]}>
-              <Ionicons name="language" size={18} color={translated && !translationLoading ? "#18201E" : (accent ?? "#FFFFFF")} />
+            <View style={[styles.translateButtonInner, translated && !translationLoading && activeButton]}>
+              <Ionicons name="language" size={18} color={translated && !translationLoading ? activeIcon : (accent ?? "#FFFFFF")} />
               {translationLoading ? (
                 <View style={styles.translateLoadingDots}>
-                  <View style={styles.translateLoadingDot} />
-                  <View style={styles.translateLoadingDot} />
-                  <View style={styles.translateLoadingDot} />
+                  <View style={[styles.translateLoadingDot, accentFill]} />
+                  <View style={[styles.translateLoadingDot, accentFill]} />
+                  <View style={[styles.translateLoadingDot, accentFill]} />
                 </View>
               ) : null}
             </View>
@@ -580,7 +586,7 @@ onPressIn={onUserInteraction}
             isPlaying && onPlayPauseResync ? onPlayPauseResync : undefined
           }
           onUserInteraction={onUserInteraction}
-          style={[isOverlay ? styles.playButtonShellOverlay : styles.playButtonShell, tourStep === 'playback' && styles.tourHighlight]}>
+          style={[isOverlay ? styles.playButtonShellOverlay : styles.playButtonShell, tourStep === 'playback' && highlight]}>
           <View style={isOverlay ? styles.playIconFrameOverlay : styles.playIconFrame}>
             <Reanimated.View
               pointerEvents="none"
