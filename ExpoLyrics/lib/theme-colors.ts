@@ -47,8 +47,9 @@ export function colorCoverage(pixels: Uint8Array | Float32Array) {
     hues[Math.round(rgbToHsv(r,g,b).h*36)%36]++;
   }
   // Require some absolute area too, even on almost entirely black artwork.
-  if (colorful < Math.max(visible*0.15, pixels.length/4*0.01)) return null;
-  return {visible,hues};
+  const minimumArea = (pixels.length / 4) * 0.01;
+  if (colorful < Math.max(visible * 0.15, minimumArea)) return null;
+  return { hues, minimumSupport: Math.max(visible * 0.06, minimumArea) };
 }
 
 export function coverPalette(colors: ImageColorsResult, coverage: ReturnType<typeof colorCoverage>) {
@@ -62,7 +63,7 @@ export function coverPalette(colors: ImageColorsResult, coverage: ReturnType<typ
     const bin = Math.round(h*36);
     let count = 0;
     for(let d=-2;d<=2;d++) count+=coverage.hues[(bin+d+36)%36];
-    return count >= coverage.visible*0.06;
+    return count >= coverage.minimumSupport;
   });
   const highlight = supported[0];
   if(!highlight) return null;

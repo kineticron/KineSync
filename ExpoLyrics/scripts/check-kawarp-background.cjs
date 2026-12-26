@@ -23,6 +23,55 @@ function load(entry, dependencies = {}, contents, globals = {}) {
 
 const { colorCoverage, coverPalette, brightReveal, readableSwatch, staticShade, fromHex, toHex } = load('lib/theme-colors.ts');
 const { presets, contrast } = load('lib/lyric-theme.ts');
+// Offline cover regressions. Each [r,g,b,count] row summarizes a cluster
+// of the actual 40x40 Spotify thumbnail. Swatches were measured separately
+// with react-native-image-colors on KineSync_Customize (Android API 36).
+function coverSamples(histogram) {
+  const pixels = new Uint8Array(40 * 40 * 4);
+  let offset = 0;
+  for (const [r, g, b, count] of histogram) {
+    for (let i = 0; i < count; i++, offset += 4) pixels.set([r, g, b, 255], offset);
+  }
+  assert.equal(offset, pixels.length);
+  return pixels;
+}
+
+// Destroy Lonely, JETLGGD (Spotify 59U7bktlujuNRW7fBq1VDt).
+const jet = coverSamples([
+  [12,10,10,1085], [238,236,241,89], [131,130,129,34], [73,68,66,46], [193,191,194,37],
+  [47,42,42,60], [104,101,99,30], [218,216,221,54], [167,165,166,29], [30,27,27,136],
+]);
+const jetColors = { platform: 'android', dominant: '#181010', vibrant: '#FFFFFF', darkVibrant: '#FFFFFF',
+  lightVibrant: '#FFFFFF', muted: '#888880', darkMuted: '#181010', lightMuted: '#F0E8F0' };
+assert.equal(colorCoverage(jet), null, 'JETLGGD is neutral despite a warm cast in the shadows');
+assert.equal(coverPalette(jetColors, colorCoverage(jet)), null);
+for (let i = 0; i < 5; i++) jet.set([255, 0, 0, 255], i * 4);
+assert.equal(coverPalette({ ...jetColors, vibrant: '#FF0000' }, colorCoverage(jet)), null,
+  'isolated red specks must not tint either the lyrics or the controls');
+
+// Travis Scott, SKELETONS (Spotify 6NMtzpDQBTOfJwMzgMX0zl).
+const skeletons = coverSamples([
+  [57,120,172,135], [191,32,10,26], [239,226,203,52], [67,27,8,165], [222,164,67,129],
+  [135,89,45,246], [150,180,200,471], [166,139,105,185], [209,183,140,163], [45,58,57,28],
+]);
+const skeletonsColors = { platform: 'android', dominant: '#6090B8', vibrant: '#6090B8',
+  darkVibrant: '#582000', lightVibrant: '#E0C888', muted: '#A8B0B8', darkMuted: '#483030', lightMuted: '#88A8C0' };
+const matched = coverPalette(skeletonsColors, colorCoverage(skeletons));
+assert.equal(toHex(matched.highlight), '#6090B8');
+assert.equal(toHex(matched.accent), '#E0C888');
+for (const field of ['highlight', 'accent']) {
+  const color = readableSwatch(matched[field], [147,136,121], true, 'native', field);
+  assert.ok(fromHex(color).s >= 0.33, 'SKELETONS must retain a colorful swatch after lightness adjustment');
+}
+
+const almostBlack = coverSamples([[0,0,0,1584], [0,160,200,15], [255,0,0,1]]);
+const speckColors = { ...jetColors, vibrant: '#FF0000', lightVibrant: '#00A0C8' };
+assert.equal(coverPalette(speckColors, colorCoverage(almostBlack)), null,
+  'no individual hue covers 1% of the image even though red covers 6.25% of visible pixels');
+almostBlack.set([0,160,200,255], 0);
+assert.equal(toHex(coverPalette(speckColors, colorCoverage(almostBlack)).highlight), '#00A0C8',
+  'the populated hue wins over a single vibrant speck');
+
 const gray = new Uint8Array(40 * 40 * 4).fill(126);
 const androidColors = { platform: 'android', vibrant: '#00A0C8', lightVibrant: '#E8601E',
   darkVibrant: '#FF00FF', dominant: '#FFFFFF', muted: '#808080', lightMuted: '#FFFFFF', darkMuted: '#000000' };
