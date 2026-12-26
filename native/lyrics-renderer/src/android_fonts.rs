@@ -37,7 +37,7 @@ pub(crate) fn font_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
                     continue;
                 };
                 let path = Path::new(name);
-                if path.is_absolute() {
+                if path.is_absolute() || name.starts_with('/') {
                     paths.push(path.to_owned());
                 } else {
                     // Vendor configuration can refer to a system or product font.

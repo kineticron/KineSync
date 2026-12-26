@@ -15,15 +15,15 @@
     },
     {
       "path": "ExpoLyrics/lib/rust-lyrics-preparation.ts",
-      "sha256": "e79b26cd38e7fffbcd8d909a4e96388d95b2c5f0f273002af01774295349ebea"
+      "sha256": "78945cf987f219a4d849327997d6af39b98ff28d629d6a096682cab683982bd3"
     },
     {
       "path": "ExpoLyrics/lib/rust-lyrics-protocol.js",
-      "sha256": "a6001f23234e3a415550f5694cc21b31c29929663a6ded6bce5dfa26b685190d"
+      "sha256": "198e0f4a88ee0324039f7d36439bd2992e5ff9b85c72b5633a4cdc311d247087"
     },
     {
       "path": "ExpoLyrics/package-lock.json",
-      "sha256": "d5419ff1f35fb62abae2c58974372fbf25ff004dff67ef21b7f8366df640042e"
+      "sha256": "6b9f8e033acc82cb581be70e512ad13838a3cc7d7109552050102cbb970dee84"
     }
   ],
   "cases": [

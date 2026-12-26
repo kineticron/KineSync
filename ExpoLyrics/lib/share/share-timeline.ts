@@ -34,21 +34,31 @@ export const VIDEO_FPS = 30;
 const finite = (value: unknown, fallback: number) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
 
 export function shareLineFrom(line: LyricLine, { translation = false }: { translation?: boolean } = {}): ShareLine | null {
-  const { text, ranges } = lyricTextWithRanges(line.syllables || []);
+  // A row of only background vocals shares them as its line, with their own
+  // translation and timing (as the player's GIF export did).
+  const lead = line.syllables || [];
+  const backgroundOnly = !lyricTextWithRanges(lead).text && !!line.backgroundSyllables?.length;
+  const syllables = backgroundOnly ? line.backgroundSyllables! : lead;
+  const { text, ranges } = lyricTextWithRanges(syllables);
   if (!text) return null;
-  const start = finite(line.lineStartTime, 0);
-  const end = Math.max(start + 1, finite(line.lineEndTime, start + 3000));
-  const words = (line.syllables || []).map((syllable, i) => ({
+  const start = backgroundOnly
+    ? Math.min(...syllables.map((syllable) => finite(syllable.startTime, Infinity)))
+    : finite(line.lineStartTime, 0);
+  const end = backgroundOnly
+    ? Math.max(start + 1, ...syllables.map((syllable) => finite(syllable.endTime, start)))
+    : Math.max(start + 1, finite(line.lineEndTime, start + 3000));
+  const words = syllables.map((syllable, i) => ({
     start: finite(syllable.startTime, start), end: Math.max(finite(syllable.startTime, start) + 1, finite(syllable.endTime, end)),
     from: ranges[i][0], to: ranges[i][1],
   })).filter((word) => word.to > word.from);
-  const adLib = lyricTextWithRanges(line.backgroundSyllables || []).text.replace(/^\(+|\)+$/g, '').trim();
+  const adLib = backgroundOnly ? '' : lyricTextWithRanges(line.backgroundSyllables || []).text.replace(/^\(+|\)+$/g, '').trim();
+  const translated = (backgroundOnly ? line.backgroundTranslatedText : line.translatedText)?.trim();
   return {
     text, words, start, end,
     wordSynced: words.length > 1,
-    syllables: line.syllables || [],
+    syllables,
     ...(adLib ? { adLib: `(${adLib})`, adLibSyllables: line.backgroundSyllables } : {}),
-    ...(translation && line.translatedText?.trim() ? { translation: line.translatedText.trim() } : {}),
+    ...(translation && translated ? { translation: translated } : {}),
   };
 }
 

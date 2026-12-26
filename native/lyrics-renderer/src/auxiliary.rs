@@ -1575,6 +1575,9 @@ mod tests {
                 );
                 scene.encoding().resources.color_stops.len()
             };
+            // Any color stops emitted once all words are settled (t=2900.0, all sung) come from
+            // platform COLR emoji fonts (e.g. Segoe UI Emoji on Windows), not reveal gradients.
+            let emoji_baseline = draw(2900.0);
             draw(1350.0);
             let gap = words.history.lock().unwrap().gradients.clone();
             assert_eq!(gap[0], 100.0);
@@ -1590,7 +1593,7 @@ mod tests {
                     .zip(expected)
                     .all(|(actual, expected)| (actual - expected).abs() < 1e-9)
             );
-            assert_eq!(stops > 0, !smooth);
+            assert_eq!(stops > emoji_baseline, !smooth);
             draw(2900.0);
             draw(1100.0);
             assert_eq!(words.history.lock().unwrap().gradients.last(), Some(&-20.0));

@@ -37,7 +37,10 @@ test('iOS Release registers Rust lyrics and verifies the packaged app linkage', 
   assert.match(proof, /Swift or Objective-C identity/);
   assert.match(proof, /for \(const symbol of releaseSymbols\)/);
   const { symbols, releaseSymbols } = require('../ios-dev-ci/rust-device.cjs');
-  const debugOnlySymbols = ['kr_copy_layout_json', 'kr_copy_error'];
+  const debugOnlySymbols = ['kr_copy_layout_json'];
+  for (const symbol of ['kr_copy_error', 'kr_dev_tuning_available', 'kr_apply_dev_tuning']) {
+    assert.ok(releaseSymbols.includes(symbol), symbol);
+  }
   assert.ok(debugOnlySymbols.every(symbol => symbols.includes(symbol)));
   assert.deepEqual(releaseSymbols, symbols.filter(symbol => !debugOnlySymbols.includes(symbol)));
   assert.match(proof, /\['otool', [^\n]*'-l', loader\]/);
@@ -121,6 +124,7 @@ test('Podfile.lock and native/SDK identities invalidate native caches without JS
   assert.equal(keys().pods, '');
   assert.equal(keys().derived, '');
 });
+// Workflow text contracts run in the dependency-free repository CI job.
 test('workflow restore/save paths and identities match exactly, all are resolved once', () => {
   const steps = workflow.split(/^      - name: /m).slice(1);
   const find = name => steps.find(step => step.startsWith(name + '\n'));
@@ -266,6 +270,7 @@ test('independent executable validator rejects equal 0644 source and archive, re
   fs.chmodSync(path.join(app, 'Bad'), 0o644);
   fs.chmodSync(path.join(app, 'Frameworks/Foo.framework/Foo'), 0o644);
   put(app, 'resource.txt', 'not code');
+  fs.chmodSync(path.join(app, 'resource.txt'), 0o644);
   const validator = path.join(repo, 'scripts/ios-dev-ci/validate_ipa.py');
   const source = spawnSync('python3', [validator, '--app', app]);
   assert.equal(source.status, 1);
@@ -324,7 +329,12 @@ test('live Rust track protocol preserves source atoms and sends anchors only for
   assert.throws(() => buildRustTrack('current-song', 9, lyrics, { ...prepared,
     backgrounds: [[{ start: 20, end: 10, text: 'bg', words: [] }], []] }), /background vocal timing/);
 });
-test('native lifecycle source harness flushes inactive updates and bounds paused surface retries', () => {
+function withoutSwiftDebug(source) {
+  return source.replace(/^[ \t]*#if DEBUG\r?\n([\s\S]*?)^[ \t]*#endif\r?\n/gm,
+    (_, branches) => branches.split(/^[ \t]*#else\r?\n/m)[1] ?? '');
+}
+
+test('native lifecycle source harness flushes inactive updates and paces surface recovery', () => {
   // Explicit source-level harness: executes the simple Swift activation body after
   // syntax translation, and checks asynchronous scheduling contracts. Not an iOS runtime test.
   const swift = fs.readFileSync(path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
@@ -334,7 +344,7 @@ test('native lifecycle source harness flushes inactive updates and bounds paused
     while (depth && at < swift.length) { if (swift[at] === '{') depth++; if (swift[at] === '}') depth--; at++; }
     return swift.slice(open + 1, at - 1);
   }
-  const activation = body('setActive').replace(/if value \{/g, 'if (value) {');
+  const activation = withoutSwiftDebug(body('setActive')).replace(/if value \{/g, 'if (value) {');
   for (const firstAttach of [false, true]) {
     const calls = [];
     const state = { enabled: false, dirty: false, viewGeneration: 9, nativeGeneration: firstAttach ? 0 : 8, nativeAnchor: null,
@@ -348,13 +358,13 @@ test('native lifecycle source harness flushes inactive updates and bounds paused
     assert.equal(state.dirty, true); assert.deepEqual(calls, ['dirty', 'refresh', 'lifecycle']);
   }
   const tick = body('tick'), retry = body('scheduleRetry'), mark = body('markDirty'), lifecycle = body('lifecycle');
-  assert.match(tick, /owner\.draw\(targetMs: display\.targetTimestamp \* 1000, resumeStepMs: resumeStepMs, request: request\) \{ \[weak self\] result, renderedGeneration, settling, nextCue/);
-  assert.match(tick, /#if DEBUG\s+let request = recordTrace\(display, start, \.request\)\s+#else\s+let request: FrameRequest\? = nil\s+#endif/);
-  assert.match(swift, /#if DEBUG\s+private struct FrameRequest: Sendable \{[^}]+\}\s+private struct TraceCapture: Sendable \{[^}]+\}\s+#else\s+private typealias FrameRequest = Void\s+#endif/);
+  assert.match(tick, /owner\.draw\(targetMs: display\.targetTimestamp \* 1000, resumeStepMs: resumeStepMs, trace: trace, request: request, revision: requestedRevision\) \{ \[weak self\] result, renderedGeneration, settling, nextCue/);
+  assert.match(swift, /#if DEBUG\s+private struct TraceFrameRequest: Sendable \{[^}]+\}\s+#else\s+private typealias TraceFrameRequest = Void\s+#endif\s+#if DEBUG\s+private struct TraceCapture/);
+  assert.match(tick, /#if DEBUG\s+let trace = recordTrace\(display, start, \.request\)[^#]+#else\s+let trace: TraceFrameRequest\? = nil\s+let request: UInt64 = 0\s+#endif/);
   assert.match(swift, /#if DEBUG\s+Prop\("traceSession"\)[^\n]+\s+Prop\("tracePanelVisible"\)/);
-  assert.match(swift, /#if DEBUG\s+if let request, let capture = self\.traceCapture, capture\.token == request\.token,\s+capture\.generation == self\.currentGeneration \{\s+result = kr_frame_trace_render\(self\.handle, frameTarget, sampled, resumeStepMs, request\.id, request\.segment\)\s+\} else \{\s+result = kr_render\(self\.handle, frameTarget, sampled, resumeStepMs\)\s+\}\s+#else\s+result = kr_render\(self\.handle, frameTarget, sampled, resumeStepMs\)\s+#endif/);
+  assert.match(swift, /#if DEBUG\s+enteredRender = true\s+self\.workerPhase\("render", job, sampled: true\)\s+if let trace, let capture = self\.traceCapture, capture\.token == trace\.token,\s+capture\.generation == self\.currentGeneration \{\s+result = kr_frame_trace_render/);
   assert.match(body('syncTraceTimer'), /if tracePanelVisible, frameTrace != nil[\s\S]*?traceTimer\?\.invalidate\(\)/);
-  assert.match(swift, /#if DEBUG\s+Events\("onStatus", "onFrameTrace", "onFrameTraceReset"\)\s+#else\s+Events\("onStatus"\)/);
+  assert.match(swift, /#if DEBUG\s+Events\("onStatus", "onFrameTrace", "onFrameTraceReset", "onDevTuningOwner"\)\s+#else\s+Events\("onStatus", "onDevTuningOwner"\)/);
   const attach = swift.slice(swift.indexOf('  override func didMoveToWindow()'), swift.indexOf('  override func layoutSubviews()'));
   assert.match(attach, /if window == nil \{[\s\S]*?owner\?\.dispose\(\); owner = nil[\s\S]*?syncFrameTrace\(\)/);
   const syncTrace = body('syncFrameTrace');
@@ -364,18 +374,21 @@ test('native lifecycle source harness flushes inactive updates and bounds paused
   assert.match(tick, /self\.frameRevision == requestedRevision, renderedGeneration == self\.generation/);
   assert.match(tick, /if result == 2 \{\s*self\.scheduleRetry/);
   assert.match(tick, /else if result == 1[\s\S]*?self\.retryBlocked = true/);
-  assert.match(retry, /guard retryCount < Self\.retryDelays\.count else/);
-  assert.match(retry, /retryBlocked = true/);
-  assert.match(retry, /DispatchQueue\.main\.asyncAfter/);
+  assert.match(retry, /guard surfaceVisible, retryWork == nil else \{ return \}/);
+  assert.match(retry, /let recovering = retryCount >= Self\.retryDelays\.count\s+let delay = recovering \? Self\.recoveryDelay : Self\.retryDelays\[retryCount\]/);
+  assert.doesNotMatch(retry, /retryBlocked/);
   assert.match(retry, /self\.session == epoch, self\.frameRevision == revision/);
-  assert.match(retry, /self\.window != nil, self\.foreground, self\.enabled, !self\.failed/);
-  assert.match(mark, /retryWork\?\.cancel\(\)/);
+  assert.match(retry, /self\.surfaceVisible, self\.retryWork != nil else \{ return \}\s+self\.retryWork = nil\s+self\.lifecycle\(\)/);
+  assert.match(retry, /retryWork = work\s+DispatchQueue\.main\.asyncAfter\(deadline: \.now\(\) \+ delay, execute: work\)/);
+  assert.match(swift, /private var surfaceVisible: Bool \{\s*window != nil && foreground && enabled && !failed && bounds\.width > 0 && bounds\.height > 0/);
+  assert.match(mark, /cancelRetry\(\)/);
+  assert.match(body('cancelRetry'), /retryWork\?\.cancel\(\); retryWork = nil/);
+  assert.match(lifecycle, /if !visible \{ cancelRetry\(\)/);
   assert.match(lifecycle, /retryWork == nil && !retryBlocked/);
   const delays = JSON.parse(swift.match(/retryDelays: \[TimeInterval\] = (\[[^\n]+\])/)[1]);
   assert.equal(delays.length, 4); assert.ok(delays.every(delay => delay >= 0.1 && delay <= 0.8));
-  // One initial attempt + four delayed retries, then no scheduling until a new input/lifecycle event.
-  const attempts = [0, ...delays.reduce((times, delay) => [...times, (times.at(-1) || 0) + delay], [])];
-  assert.equal(attempts.length, 5); assert.ok(attempts.at(-1) >= 1.5);
+  const recoveryDelay = Number(swift.match(/recoveryDelay: TimeInterval = ([\d.]+)/)[1]);
+  assert.ok(recoveryDelay > Math.max(...delays), 'recovery continues on a slower cadence after the fast retries');
   const rust = fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src/ffi.rs'), 'utf8');
   assert.match(rust, /surface\.acquire\(\)[\s\S]*?else \{\s*return Ok\(2\);/);
 });
@@ -639,7 +652,7 @@ test('native frame source contract uses display targets, one draw and asynchrono
   assert.equal(needsFrame(false, false), false);
   assert.equal(needsFrame(false, true), true);
   assert.equal(needsFrame(true, false), true);
-  const busy = swift.search(/if busy \{\s+#if DEBUG\s+_ = recordTrace\(display, start, \.busy\)\s+#endif\s+return\s+\}/);
+  const busy = swift.search(/if busy \{\s+#if DEBUG\s+_ = recordTrace\(display, start, \.busy\)\s+rotationEvent\("busyTick", sampled: true\)[^\n]+\s+#endif\s+return\s+\}/);
   const draw = swift.indexOf('owner.draw(targetMs:');
   assert.ok(busy >= 0 && draw > busy);
   assert.match(swift, /busy = true; dirty = false\s+let epoch = session\s+let requestedRevision = frameRevision/);
@@ -649,47 +662,78 @@ test('native frame source contract uses display targets, one draw and asynchrono
   assert.match(swift, /min\(120, window\?\.screen.maximumFramesPerSecond \?\? 60\)/);
   assert.ok(!swift.includes('queue.sync'));
   assert.match(swift, /private static let worker = DispatchQueue/);
-  assert.match(swift, /if kr_metrics\(self\.handle, &m\) < 0 \{ self\.failure\(\); return \}\s+animating = m\.animating != 0\s+nextCue = m\.next_cue_native_ms/);
-  assert.match(swift, /queue.async \{\s*if self.handle != 0 \{ _ = kr_destroy/);
+  const releaseSwift = withoutSwiftDebug(swift);
+  assert.match(releaseSwift, /let status = kr_metrics\(self\.handle, &m\)\s+if status < 0 \{ self\.failure\(\); return \}\s+if result == 0 \{ renderedGeneration = m\.generation \}\s+animating = m\.animating != 0\s+nextCue = m\.next_cue_native_ms/,
+    'metrics failure returns before reading metrics, and only a successful present takes its generation from Rust');
+  assert.match(releaseSwift, /let generation = renderedGeneration\s+let settling = animating\s+let wakeup = nextCue\s+let acceptedWake = wakeAnchor\s+DispatchQueue\.main\.async \{ completion\(status, generation, settling, wakeup, acceptedWake\) \}/);
+  assert.match(releaseSwift, /queue\.async \{\s*self\.destroyHandle\(batch: 0\)\s*\}[\s\S]*?private func destroyHandle\(batch: UInt64\) \{\s*let result = handle == 0 \? 0 : kr_destroy\(handle\)/);
   // Execute the actual coalescing body with only Swift syntax/queue primitives
   // translated. 10,000 input bursts must occupy one pending worker task.
-  const enqueue = swift.slice(swift.indexOf('    gate.lock()', swift.indexOf('private func enqueue(')), swift.indexOf('  private func drainInput()'))
+  const enqueue = releaseSwift.slice(releaseSwift.indexOf('    gate.lock()', releaseSwift.indexOf('private func enqueue(')), releaseSwift.indexOf('  private func drainInput('))
     .replace(/\n  \}\n$/, '')
     .replaceAll('gate.lock()', '').replaceAll('gate.unlock()', '')
     .replace('guard !retired else { ; return }', 'if (retired) { return }')
-    .replace('if let update {', 'if (update) {').replace('if let anchor {', 'if (anchor) {')
+    .replace('if let update {', 'if (update) {')
+    .replace('if let anchor, anchor.sequence > (pendingAnchor?.sequence ?? 0) {',
+      'if (anchor && anchor.sequence > (pendingAnchor?.sequence ?? 0)) {')
     .replace('let schedule =', 'const schedule =')
     .replace('guard schedule else { return }', 'if (!schedule) { return }')
-    .replace('queue.async { self.drainInput() }', 'tasks.push(() => self.drainInput())');
+    .replace('let batch: UInt64 = 0', 'const batch = 0')
+    .replace('queue.async { self.drainInput(batch: batch) }', 'tasks.push(() => self.drainInput(batch))');
   const pending = { retired: false, inputScheduled: false, pendingUpdate: null, pendingAnchor: null, pendingSnap: false, tasks: [], self: { drainInput() {} } };
   const offer = new Function('state', 'update', 'anchor', `with (state) { ${enqueue} }`);
-  for (let i = 0; i < 10000; i++) offer(pending, { generation: i }, { sequence: i, snap: i === 1 });
+  for (let i = 1; i <= 10000; i++) offer(pending, { generation: 7, frame: i }, { generation: 7, sequence: i, snap: i === 1 });
   assert.equal(pending.tasks.length, 1);
-  assert.equal(pending.pendingUpdate.generation, 9999); assert.equal(pending.pendingAnchor.sequence, 9999);
-  assert.equal(pending.pendingSnap, true); // coalescing must retain an explicit seek's snap intent
-  pending.retired = true; offer(pending, { generation: 10000 }, null);
-  assert.equal(pending.pendingUpdate.generation, 9999);
+  assert.equal(pending.pendingUpdate.frame, 10000);
+  assert.equal(pending.pendingAnchor.sequence, 10000);
+  assert.equal(pending.pendingSnap, true, 'coalescing retains explicit seek intent within one generation');
+  offer(pending, { generation: 8 }, { generation: 8, sequence: 10001, snap: false });
+  offer(pending, null, { generation: 7, sequence: 10000, snap: true });
+  assert.equal(pending.tasks.length, 1);
+  assert.equal(pending.pendingAnchor.generation, 8);
+  assert.equal(pending.pendingSnap, false, 'a snap from an earlier generation cannot reach the new packet');
+  pending.retired = true; offer(pending, { generation: 9 }, null);
+  assert.equal(pending.pendingUpdate.generation, 8);
   assert.doesNotMatch(swift, /onMetrics|lastMetrics|windowCallbacks|"state": "metrics"/);
   assert.match(swift, /guard foreground, tracePanelVisible, let owner, let trace = frameTrace[\s\S]*?now - trace\.lastSummaryDeliveryMs >= 500 else \{ return \}/);
   assert.match(swift, /guard self\.foreground, self\.tracePanelVisible, self\.traceSummaryRevision == summaryRevision/);
   const gpu = fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src/gpu.rs'), 'utf8');
-  assert.match(gpu, /render_frame_with_overlay\(scene, overlay, band, blur, false, appearance, glow\)/);
+  assert.match(
+    gpu,
+    /render_frame_with_overlay_reusable_atlas\(\s*scene,\s*atlas_frame,\s*overlay,\s*band,\s*blur,\s*false,\s*appearance,\s*glow,\s*allow_reuse,?\s*\)/
+  );
+  assert.match(gpu, /let timestamps = self.timestamps.as_ref\(\).filter\(\|_\| profile\)/);
   const metricsOnly = String.raw`#\[cfg\(any\(test, feature = "dev-render-metrics"\)\)\]\s+`;
   assert.match(gpu, new RegExp(metricsOnly + String.raw`timestamps: Option<Timestamps>,`));
   assert.match(gpu, new RegExp(metricsOnly + String.raw`let \(adapter_name, capabilities, required_features\) = \{\s+let adapter_name = [^\n]+;\s+println!\([^\n]+\);\s+let wanted = Features::TIMESTAMP_QUERY \| Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;`));
   assert.match(gpu, /#\[cfg\(not\(any\(test, feature = "dev-render-metrics"\)\)\)\]\s+let \(adapter_name, capabilities, required_features\) = \(String::new\(\), 3, Features::empty\(\)\);/);
   assert.match(gpu, /\.request_device\(&DeviceDescriptor \{\s+label: Some\("lyrics-renderer"\),\s+required_features,/);
   assert.match(gpu, new RegExp(metricsOnly + String.raw`let timestamps = \(!required_features\.is_empty\(\) && surface\.is_none\(\)\)\.then\(\|\| Timestamps \{\s+queries: device\.create_query_set\(`));
-  assert.match(gpu, new RegExp(metricsOnly + String.raw`let timestamps = self\.timestamps\.as_ref\(\)\.filter\(\|_\| wait_for_completion\);`));
+  assert.match(gpu, new RegExp(metricsOnly + String.raw`let timestamps = self\.timestamps\.as_ref\(\)\.filter\(\|_\| profile\);`));
   const gatedTimestampWrite = String.raw`if let Some\(ts\) = timestamps \{[^}]*?encoder\.write_timestamp\(&ts\.queries, [01]\);`;
+  const atlasProbe = gpu.slice(gpu.indexOf('    pub fn render_appearance_atlas('), gpu.indexOf('    pub fn atlas_stats('));
+  assert.match(gpu, new RegExp(metricsOnly + 'pub fn render_appearance_atlas'));
+  assert.equal((atlasProbe.match(/\.write_timestamp\(/g) ?? []).length, 2);
   const timestampWrites = gpu.match(/\.write_timestamp\(/g) ?? [];
-  assert.equal(timestampWrites.length, 2);
-  assert.equal(gpu.match(new RegExp(metricsOnly + gatedTimestampWrite, 'g'))?.length, timestampWrites.length);
+  assert.equal(timestampWrites.length, 4);
+  assert.equal(gpu.match(new RegExp(metricsOnly + gatedTimestampWrite, 'g'))?.length, 2);
   assert.match(gpu, new RegExp(metricsOnly + String.raw`let gpu_interval_ms = if let Some\(ts\) = timestamps \{\s+let data = read_buffer\(&self\.device, &ts\.readback\)\?;`));
   assert.match(gpu, /device.poll\(PollType::Poll\)/);
   assert.match(gpu, /on_submitted_work_done/);
   assert.match(swift, /frameTarget = max\(targetMs, sampled\)/);
   assert.match(swift, /if result == 3 \{ self.dirty = true/);
+});
+
+test('live glyph atlas defaults, opt-out and whole-scene fallback stay wired', () => {
+  const source = name => fs.readFileSync(path.join(repo, 'native/lyrics-renderer/src', name), 'utf8');
+  const gpu = source('gpu.rs');
+  const scene = source('scene.rs');
+  assert.match(scene, /atlas_capture: true,/);
+  assert.match(scene, /fn set_atlas_capture\([^)]*\) \{\s*self\.atlas_capture = enabled;/);
+  assert.match(gpu, /Gpu::create\([^;]+Some\(&surface\)[^;]+;\s*gpu\.set_frame_reuse_enabled\(true\);\s*gpu\.set_atlas_enabled\(true\);/);
+  assert.match(gpu, /fn set_atlas_enabled\([^)]*\) \{\s*self\.atlas_enabled = enabled;\s*self\.retained\.invalidate\(\);/);
+  assert.match(gpu, /if let Some\(atlas_data\) = prepared_atlas \{[^}]+\.encode_instances\([^}]+\} else \{\s*self\.renderer\.render_to_texture\(\s*&self\.device,\s*&self\.queue,\s*scene,/);
+  assert.match(gpu, /used_atlas == atlas_requested \{\s*self\.retained\.commit\(candidate_key\)/);
 });
 
 test('visual anchor clock preserves rate/pause/resume and snaps scrub/track/discontinuities', () => {
@@ -761,7 +805,7 @@ test('Rust lyric surface keeps a full-size viewport, soft moving edge and real d
   assert.ok(diagnostics, 'The diagnostics implementation and its dependencies must live in a development-only branch');
   assert.match(diagnostics, /const \{ RustFpsOverlay \} = require\('\.\/rust-fps-overlay'\)/);
   assert.match(diagnostics, /require\('@\/lib\/rust-frame-trace'\)/);
-  assert.match(diagnostics, /overlay: showRustDebugOverlay && !unavailable \? <RustFpsOverlay/);
+  assert.match(diagnostics, /overlay: showRustDebugOverlay && \(\(!showStaticLyrics && !unavailable\) \|\| rotationTrace\) \? <RustFpsOverlay/);
   assert.doesNotMatch(view, /^import\s+(?!type\b)[^\n]+from ['"][^'"]*(?:rust-fps-overlay|rust-frame-trace)['"]/m);
   for (const module of ["require('./rust-fps-overlay')", "require('@/lib/rust-frame-trace')"]) {
     assert.equal(view.split(module).length, 2, `${module} must appear only inside the guarded implementation`);
@@ -778,6 +822,38 @@ test('Rust lyric surface keeps a full-size viewport, soft moving edge and real d
   assert.match(view, /root: \{ flex: 1, minHeight: 0, overflow: 'hidden' \}/);
   assert.ok(!view.includes("position: 'absolute'"));
   assert.ok(!view.includes('GPU Vello+blur'));
+});
+
+test('portrait rotation releases the timed iOS Metal surface without retaining it for an exit', () => {
+  const player = fs.readFileSync(path.join(repo, 'ExpoLyrics/app/(tabs)/index.tsx'), 'utf8');
+  const view = fs.readFileSync(path.join(repo, 'ExpoLyrics/components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
+  const portrait = player.slice(player.indexOf('      {lyricsMounted && ('), player.indexOf('      {!fullscreenAlbumMode && ('));
+  assert.doesNotMatch(portrait, /\bexiting=/, 'the masked viewport ancestors cannot retain the native surface');
+  assert.match(portrait, /<MaskedView[\s\S]*?\{portraitLyrics\}/);
+  assert.match(player, /const portraitLyrics = Platform\.OS === "ios"\s*\? cloneElement\(rustLyricsView, \{\s*renderContainer: renderPortraitLyrics,\s*fallbackContent: showLyricsRenderer \? undefined : listeningEmptyState,\s*\}\)\s*: renderPortraitLyrics\(listeningEmptyState \?\? lyricsRenderer\)/,
+    'the iOS portrait renderer stays at one position through fallback transitions');
+  const wrapper = player.slice(player.indexOf('  const renderPortraitLyrics ='), player.indexOf('  const fullscreenChromeOpacityStyle'));
+  assert.match(player, /const PORTRAIT_LYRICS_ENTRANCE = FadeInUp\.duration\(PLAYER_MODE_TRANSITION_MS\)\.easing\(PLAYER_MODE_EASE\);/);
+  assert.match(player, /const PORTRAIT_LYRICS_EXIT = FadeOut\.duration\(300\)\.easing\(PLAYER_MODE_EASE\);/);
+  assert.match(wrapper, /hasTimedNativeSurface = false[\s\S]*?entering=\{PORTRAIT_LYRICS_ENTRANCE\}[\s\S]*?lyricsChromeOpacityStyle/);
+  const exitExpression = wrapper.match(/exiting=\{([^}]+)\}/)[1];
+  const getExit = new Function('hasTimedNativeSurface', 'PORTRAIT_LYRICS_EXIT', `return ${exitExpression};`);
+  const normalExit = Symbol('portrait exit');
+  assert.equal(getExit(true, normalExit), undefined);
+  assert.equal(getExit(false, normalExit), normalExit, 'fallbacks retain the same exit');
+
+  const native = view.match(/const renderNative = ([^;]+);/)[1];
+  const timed = view.match(/return renderContainer \? renderContainer\(content, ([^\n]+)\) : content;/g).at(-1)
+    .match(/renderContainer\(content, (.+)\) : content;/)[1];
+  const hasTimedMetal = new Function('payload', 'unavailable', 'failed', 'NativeView', 'lyrics', `const renderNative = ${native}; return ${timed};`);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', false, {}, [{}]), true);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', false, {}, []), false, 'native empty scene');
+  assert.equal(hasTimedMetal({ json: '' }, '', false, {}, [{}]), false, 'no packet');
+  assert.equal(hasTimedMetal({ json: '{}' }, 'unavailable', false, {}, [{}]), false);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', true, {}, [{}]), false);
+  assert.equal(hasTimedMetal({ json: '{}' }, '', false, null, [{}]), false);
+  assert.match(view, /if \(showStaticLyrics\) \{[\s\S]*?return renderContainer \? renderContainer\(content, false\) : content;/);
+  assert.match(view, /\{renderNative \? <NativeView\b/);
 });
 
 test('generated, built and packaged app ProMotion key must be Boolean true', t => {

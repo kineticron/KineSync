@@ -1,5 +1,5 @@
 import { AppState, Platform } from 'react-native';
-import { usePlaybackStore } from '@/store/playback-store';
+import { getLivePlaybackPosition, usePlaybackStore } from '@/store/playback-store';
 import { usePlayerTourStore } from '@/store/player-tour-store';
 import { useSpotifySessionStore } from '@/store/spotify-session-store';
 import {
@@ -89,9 +89,9 @@ export function submitPlaybackCommand(command: PlaybackCommand | 'toggle', expec
   return command === 'toggle' ? playbackCommands.toggle() : playbackCommands.enqueue(command, expectedSeekEpoch);
 }
 
-export function playbackControlPosition(positionMs: number, commandView = playbackCommands.getSnapshot()) {
+export function playbackControlPosition(_positionSnapshot: number, commandView = playbackCommands.getSnapshot()) {
   const anchor = commandView.anchor;
-  return anchor ? anchor.anchorPositionMs + (anchor.isPlaying ? Math.max(0, now() - anchor.anchorMonotonicMs) : 0) : positionMs;
+  return anchor ? anchor.anchorPositionMs + (anchor.isPlaying ? Math.max(0, now() - anchor.anchorMonotonicMs) : 0) : getLivePlaybackPosition();
 }
 
 export function nativePlaybackBlocked(action?: PlaybackOperation) {

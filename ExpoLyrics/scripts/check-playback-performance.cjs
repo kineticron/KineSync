@@ -11,7 +11,7 @@ const root = path.resolve(__dirname, '..');
 const cache = new Map();
 const effects = [], focusEffects = [], timings = [], jsQueue = [], styles = [];
 const listeners = new Set(), appListeners = new Set();
-let state = { playbackPosition: 2000, anchorPositionMs: 2000, anchorMonotonicMs: 2000, isPlaying: true };
+let state = { lyrics: [], playbackPosition: 2000, anchorPositionMs: 2000, anchorMonotonicMs: 2000, isPlaying: true };
 let gesture;
 let playbackTime = 3000;
 const clock = { now: () => playbackTime };
@@ -55,6 +55,8 @@ function worklet(fn) {
   const names = arrayClosure ? /(?:var|let|const)\s*\[([^\]]*)\]\s*=\s*this\.__closure/.exec(fn.__initData.code)?.[1].split(',') ?? [] : [];
   const closure = arrayClosure ? [] : {};
   for (const [key, value] of Object.entries(fn.__closure ?? {})) {
+    assert.ok(!React.isValidElement(value) && !(Array.isArray(value) && value.some(React.isValidElement)),
+      'Worklets must not capture React elements or their Fiber owners');
     const name = arrayClosure ? names[Number(key)]?.trim() : key;
     // Non-worklet functions cross as opaque remote references; only runOnJS
     // can call them. Direct invocation on the UI runtime would fail this test.
@@ -73,10 +75,10 @@ const mocks = {
   'expo-router': { useFocusEffect: (effect) => focusEffects.push(effect) },
   'expo-haptics': { selectionAsync: async () => {} },
   '@react-native-vector-icons/ionicons': Primitive,
-  '@/store/playback-store': { usePlaybackStore: {
+  '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), {
     getState: () => state,
     subscribe: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
-  } },
+  }) },
   '@/components/ui/native-touchable': { NativeTouchable: Primitive },
   'react-native-gesture-handler': { GestureDetector: Primitive, Gesture: { Pan: () => {
     gesture = {};
@@ -90,6 +92,7 @@ const mocks = {
     __esModule: true,
     default: { View: Primitive, createAnimatedComponent: () => Primitive },
     Easing: { linear: (x) => x },
+    useReducedMotion: () => true,
     useSharedValue: (value) => React.useRef(sharedValue(value)).current,
     useDerivedValue: (cb) => ({ get value() { return worklet(cb)(); } }),
     useAnimatedStyle: (cb) => { const compute = worklet(cb); styles.push(compute); return compute(); },
@@ -124,25 +127,10 @@ function beginGesture(event) {
 function load(relative) {
   const filename = path.resolve(root, relative);
   if (cache.has(filename)) return cache.get(filename).exports;
-  let source = fs.readFileSync(filename, 'utf8');
-  if (relative.endsWith('playback-controls.tsx')) source += '\nexport { PlaybackTimeline };';
-  const transformed = babel.transformSync(source, {
-    ast: true,
+  const code = babel.transformSync(fs.readFileSync(filename, 'utf8'), {
     filename, babelrc: false, configFile: false, presets: ['babel-preset-expo'],
     caller: { name: 'metro', platform: 'ios', supportsStaticESM: false }, envName: 'production',
-  });
-  if (relative.endsWith('playback-controls.tsx')) {
-    babel.traverse(transformed.ast, {
-      AssignmentExpression({ node }) {
-        if (node.left.type !== 'MemberExpression' || node.left.property.name !== '__closure') return;
-        const captures = node.right.type === 'ObjectExpression' ? node.right.properties : node.right.type === 'ArrayExpression' ? node.right.elements : [];
-        for (const property of captures) {
-          assert.notEqual(property?.key?.name ?? property?.name, 'fullscreenActions', 'UI worklets must not serialize React elements or their Fiber owners');
-        }
-      },
-    });
-  }
-  const code = transformed.code;
+  }).code;
   const module = { exports: {} };
   cache.set(filename, module);
   const localRequire = (name) => {
@@ -175,7 +163,76 @@ assert.equal(timings.at(-1).options.duration, 94000, 'foreground projects the la
 stopClock();
 assert.equal(listeners.size + appListeners.size, 0, 'unfocused/unmounted timeline releases subscriptions');
 
-const { PlaybackTimeline } = load('components/lyrics/playback-controls.tsx');
+const beforeParkedClock = timings.length;
+renderToStaticMarkup(React.createElement(() => { usePlaybackTimelineClock(100000, undefined, false); return null; }));
+const stopParkedClock = focusEffects.pop()();
+assert.equal(listeners.size + appListeners.size, 0, 'a clipped clock subscribes to neither playback nor AppState');
+update({ isPlaying: false, anchorPositionMs: 7500 });
+assert.equal(timings.length, beforeParkedClock, 'a clipped clock schedules no tween');
+stopParkedClock();
+renderToStaticMarkup(React.createElement(() => { ({ position } = usePlaybackTimelineClock(100000)); return null; }));
+const stopResumedClock = focusEffects.pop()();
+assert.equal(position.value, 7500, 'showing again reads the latest paused position');
+assert.equal(timings.length, beforeParkedClock, 'resuming a paused clock does not animate');
+stopResumedClock();
+update({ isPlaying: true, anchorPositionMs: 5000 });
+
+{
+  const reactMock = mocks.react;
+  const animationMock = mocks['react-native-reanimated'];
+  const originalRef = reactMock.useRef, originalLayout = reactMock.useLayoutEffect;
+  const originalShared = animationMock.useSharedValue;
+  const refs = [], layout = [];
+  let index = 0;
+  const shared = sharedValue(0);
+  reactMock.useRef = current => refs[index++] ??= { current };
+  reactMock.useLayoutEffect = effect => layout.push(effect);
+  animationMock.useSharedValue = () => shared;
+  const renderWake = enabled => {
+    index = 0;
+    renderToStaticMarkup(React.createElement(() => { usePlaybackTimelineClock(100000, undefined, enabled); return null; }));
+    layout.splice(0).forEach(effect => effect());
+    return focusEffects.pop();
+  };
+  update({ isPlaying: false, anchorPositionMs: 1000 });
+  const closeParked = renderWake(false)();
+  const attach = renderWake(true);
+  assert.equal(shared.value, 1000, 'same-instance wake samples in layout');
+  assert.equal(listeners.size, 0, 'passive subscription has deliberately not run');
+  update({ anchorPositionMs: 9000 });
+  closeParked();
+  const closeActive = attach();
+  assert.equal(shared.value, 9000, 'attach reconciles a paused seek between layout and passive setup');
+  closeActive();
+  reactMock.useRef = originalRef;
+  reactMock.useLayoutEffect = originalLayout;
+  animationMock.useSharedValue = originalShared;
+  update({ isPlaying: true, anchorPositionMs: 5000 });
+}
+
+const { PlaybackControls } = load('components/lyrics/playback-controls.tsx');
+// Find the timeline through the actual controls tree. The fullscreen action
+// is also passed through the real render so the worklet boundary sees any
+// accidental JSX capture.
+const fullscreenActions = React.createElement('button', null, 'Show lyrics');
+function findTimeline(node) {
+  if (!React.isValidElement(node)) return undefined;
+  if (node.props.interactionAllowed && Object.hasOwn(node.props, 'seekEpoch') && node.props.durationMs) return node.type;
+  for (const child of React.Children.toArray(node.props.children)) {
+    const found = findTimeline(child);
+    if (found) return found;
+  }
+}
+let PlaybackTimeline;
+function ObserveControls(props) {
+  const tree = PlaybackControls.type(props);
+  PlaybackTimeline = findTimeline(tree);
+  return tree;
+}
+assert.match(renderToStaticMarkup(React.createElement(ObserveControls, {
+  durationMs: 100000, fullscreenAlbumMode: true, fullscreenAlbumProgress: { value: 1 }, fullscreenActions,
+})), /Show lyrics/);
+assert.ok(PlaybackTimeline, 'Playback controls render the scrub timeline');
 let sought = null, preview = null;
 let previewAnchor;
 const previewListeners = new Set();
@@ -195,7 +252,7 @@ renderToStaticMarkup(React.createElement(PlaybackTimeline, {
     assert.equal(epoch, 4, 'the transformed release carries the starting playback epoch');
     previewAnchor = { anchorPositionMs: value, anchorMonotonicMs: clock.now(), isPlaying: true };
     previewListeners.forEach(listener => listener());
-  }, onScrubPreview: (value) => { preview = value; },
+  }, onScrubPreview: (value, gesture) => { preview = value; assert.equal(gesture.seekEpoch, 4); },
 }));
 const stopGestureClock = focusEffects.pop()();
 let gestureTime = 0;
@@ -253,6 +310,24 @@ gesture.onFinalize({ x: .3, absoluteY: 50 }, true); flushJS();
 assert.equal(sought, null, 'losing row eligibility cancels a native success instead of seeking invisibly');
 assert.equal(preview, null);
 interactionAllowed.value = true;
+for (const success of [false, true]) {
+  assert.equal(beginGesture({ x: .2, absoluteY: 50 }), true); flushJS();
+  gestureTime += 220;
+  gesture.onUpdate({ x: .25 });
+  gesture.onFinalize({ x: .3 }, success);
+  assert.equal(jsQueue.length, 2);
+  const delayedUpdate = jsQueue.shift();
+  const delayedFinal = jsQueue.shift();
+  assert.equal(beginGesture({ x: .4, absoluteY: 50 }), true); flushJS();
+  delayedUpdate();
+  delayedFinal();
+  assert.equal(preview, 40000, 'Old callbacks cannot change or clear the newer preview');
+  assert.equal(sought, null, 'An old release cannot dispatch a seek');
+  gesture.onFinalize({ x: .5 }, true); flushJS();
+  assert.equal(sought, 50_000, 'Only the current drag seeks, at its exact release coordinate');
+  assert.equal(preview, null);
+  sought = null;
+}
 stopGestureClock();
 assert.equal(previewListeners.size, 0, 'the timeline unsubscribes from optimistic anchors on blur');
 // Exercise production-transformed disabled timeline callbacks as well as the
@@ -279,7 +354,7 @@ assert.ok(generated.includes('super.onWindowFocusChanged(hasFocus)'));
 assert.ok(generated.includes('attributes.preferredRefreshRate = 0f'));
 
 // Exercise the actual Zustand packet handler with deterministic wall/monotonic
-// clocks. Only platform/persistence services and the interval scheduler are stubbed.
+// clocks. Only platform/persistence services and the timeout scheduler are stubbed.
 const packetTime = { wall: 100000, mono: 1000 };
 const storeFilename = path.join(root, 'store/playback-store.ts');
 const storeCode = babel.transformSync(fs.readFileSync(storeFilename, 'utf8'), {
@@ -287,9 +362,7 @@ const storeCode = babel.transformSync(fs.readFileSync(storeFilename, 'utf8'), {
   caller: { name: 'metro', platform: 'ios', supportsStaticESM: false }, envName: 'production',
 }).code;
 const storeModule = { exports: {} };
-let scheduledClockIntervals = 0;
-let lastClockIntervalMs = 0;
-let lastClockTick;
+let scheduledClock;
 const storeRequire = (name) => {
   if (name === 'react-native') return { AppState: { currentState: 'active' }, Platform: { OS: 'web' } };
   if (name === '@/lib/lyrics-enrich') return { enrichLyrics: (lines) => lines };
@@ -297,14 +370,12 @@ const storeRequire = (name) => {
   if (name.startsWith('@/lib/')) return load(name.replace('@/', '') + '.ts');
   return require(name);
 };
-vm.runInThisContext(`(function(require,module,exports,Date,performance,setInterval,clearInterval,__DEV__){${storeCode}\n})`)(
+vm.runInThisContext(`(function(require,module,exports,Date,performance,setTimeout,clearTimeout,__DEV__){${storeCode}\n})`)(
   storeRequire, storeModule, storeModule.exports, { now: () => packetTime.wall },
-  { now: () => packetTime.mono }, (callback, intervalMs) => {
-    lastClockTick = callback;
-    scheduledClockIntervals++;
-    lastClockIntervalMs = intervalMs;
-    return 1;
-  }, () => {}, false,
+  { now: () => packetTime.mono }, (callback, delay) => {
+    scheduledClock = { callback, delay };
+    return scheduledClock;
+  }, handle => { if (scheduledClock === handle) scheduledClock = undefined; }, false,
 );
 const actualStore = storeModule.exports.usePlaybackStore;
 const ingest = (patch = {}) => actualStore.getState().ingestPacket({
@@ -333,25 +404,107 @@ assert.equal(ingest({ trackId: 'song-b', positionMs: 60040 }).trackChanged, true
 assert.equal(actualStore.getState().anchorPositionMs, 60040, 'new tracks bypass the old clock deadband');
 storeModule.exports.stopPlaybackClock();
 storeModule.exports.startPlaybackClock();
-assert.equal(lastClockIntervalMs, 1000, 'diagnostic snapshots do not drive visible frame-rate clocks');
+assert.equal(scheduledClock, undefined, 'A track past the previous cutoff needs no timer');
 storeModule.exports.stopPlaybackClock();
-ingest({ positionMs: 180000 });
-const intervalsAtEnd = scheduledClockIntervals;
-storeModule.exports.startPlaybackClock();
-assert.equal(scheduledClockIntervals, intervalsAtEnd, 'starting an ended track does not leave an idle interval');
-storeModule.exports.stopPlaybackClock();
+const startedAt = packetTime.mono;
 actualStore.setState({ isPlaying: true, anchorPositionMs: 0, playbackPosition: 0,
-  anchorMonotonicMs: packetTime.mono, currentTrack: { id: 'long-song', durationMs: 720000 } });
+  anchorMonotonicMs: startedAt, currentTrack: { id: 'long-song', durationMs: 720000 } });
 let clockNotifications = 0;
 const unsubscribeClock = actualStore.subscribe(() => clockNotifications++);
 storeModule.exports.startPlaybackClock();
-for (let i = 0; i < 600; i++) {
-  packetTime.mono += lastClockIntervalMs;
-  lastClockTick();
-}
-assert.equal(clockNotifications, 600, 'ten virtual minutes produce 600 diagnostic store updates instead of 6000');
-assert.equal(actualStore.getState().playbackPosition, 600000, 'lower notification cadence preserves projected time');
+assert.equal(scheduledClock.delay, 3001);
+storeModule.exports.stopPlaybackClock();
+assert.equal(scheduledClock, undefined, 'Background clears the threshold timer');
+storeModule.exports.startPlaybackClock();
+packetTime.mono = startedAt + 3000;
+assert.equal(storeModule.exports.getLivePlaybackPosition(), 3000);
+assert.equal(clockNotifications, 0);
+packetTime.mono = startedAt + 3001;
+assert.equal(storeModule.exports.getLivePlaybackPosition(), 3001, 'Actions project even before the scheduled update');
+scheduledClock.callback();
+assert.equal(actualStore.getState().playbackPosition, 3001);
+assert.equal(scheduledClock, undefined, 'Cutoff publication does not schedule recurring work');
+packetTime.mono = startedAt + 600000;
+assert.equal(clockNotifications, 1, 'Ten virtual minutes have one cutoff notification and zero diagnostic ticks');
+assert.equal(storeModule.exports.getLivePlaybackPosition(), 600000, 'Fresh time remains available on demand');
 unsubscribeClock();
 storeModule.exports.stopPlaybackClock();
-console.log('Measured virtual-time budget: 600 diagnostic timer callbacks/store updates per 10 minutes (legacy 100ms cadence: 6000).');
+assert.equal(ingest({ trackId: 'long-song', durationMs: 720000, positionMs: 1000 }).seekDetected, true);
+storeModule.exports.startPlaybackClock();
+assert.equal(scheduledClock.delay, 2001, 'Backward seek rearms the cutoff');
+storeModule.exports.stopPlaybackClock();
+packetTime.mono += 2001;
+storeModule.exports.startPlaybackClock();
+assert.equal(actualStore.getState().playbackPosition, 3001, 'Foreground reconciliation publishes a crossed cutoff immediately');
+assert.equal(scheduledClock, undefined);
+storeModule.exports.stopPlaybackClock();
+console.log('Measured virtual-time budget: one previous-track cutoff publication and zero diagnostic clock updates per ten minutes.');
+const scrub = load('lib/scrub-preview.ts').createScrubPreview();
+let shellUpdates = 0;
+let rendererUpdates = 0;
+const stopShell = scrub.subscribeToActivity(() => shellUpdates++);
+const stopRenderer = scrub.subscribe(() => rendererUpdates++);
+const previewInterval = 220;
+scrub.setPosition(0);
+assert.equal(scrub.isActive(), true, 'Zero is a valid drag position');
+for (let elapsed = previewInterval; elapsed <= 10000; elapsed += previewInterval) {
+  scrub.setPosition(elapsed);
+}
+scrub.setPosition(9900);
+assert.equal(scrub.getSnapshot(), 9900);
+scrub.setPosition(null);
+assert.equal(scrub.isActive(), false);
+assert.equal(scrub.getSnapshot(), null);
+assert.equal(rendererUpdates, 47);
+assert.equal(shellUpdates, 2);
+stopShell();
+stopRenderer();
+scrub.setPosition(1);
+assert.equal(shellUpdates, 2, 'Unmounted controls receive no more drag events');
+assert.equal(rendererUpdates, 47);
+let epoch = 1;
+let pendingSeek;
+const pendingSeekListeners = new Set();
+const scoped = load('lib/scrub-preview.ts').createScrubPreview(() => epoch === 1, {
+  getSnapshot: () => pendingSeek,
+  subscribe(listener) {
+    pendingSeekListeners.add(listener);
+    return () => pendingSeekListeners.delete(listener);
+  },
+});
+const snapshots = [];
+let latest = scoped.getSnapshot();
+const unsubscribeScoped = scoped.subscribe(() => {
+  const next = scoped.getSnapshot();
+  if (next !== latest) snapshots.push(next);
+  latest = next;
+});
+scoped.setPosition(10_000);
+pendingSeek = 12_000;
+pendingSeekListeners.forEach(listener => listener());
+scoped.setPosition(null);
+assert.deepEqual(snapshots, [10_000, 12_000],
+  'A release exposes the pending seek directly without publishing a real-clock gap');
+pendingSeek = undefined;
+pendingSeekListeners.forEach(listener => listener());
+assert.deepEqual(snapshots, [10_000, 12_000, null], 'Confirmation or rejection releases the preview');
+scoped.setPosition(20_000);
+epoch++;
+assert.equal(scoped.getSnapshot(), null, 'An old same-track seek epoch cannot expose its drag before an effect');
+scoped.setPosition(25_000);
+assert.equal(scoped.getSnapshot(), null, 'A queued old-epoch callback cannot publish');
+unsubscribeScoped();
+assert.equal(pendingSeekListeners.size, 0);
+const sameEpoch = load('lib/scrub-preview.ts').createScrubPreview();
+const event = (token, phase) => ({ token, phase, seekEpoch: 4 });
+assert.equal(sameEpoch.fromGesture(10_000, event('one', 'begin')), true);
+assert.equal(sameEpoch.fromGesture(20_000, event('two', 'begin')), true);
+assert.equal(sameEpoch.fromGesture(null, event('one', 'end')), false);
+assert.equal(sameEpoch.fromGesture(15_000, event('one', 'update')), false);
+assert.equal(sameEpoch.owns('one'), false);
+assert.equal(sameEpoch.getSnapshot(), 20_000);
+assert.equal(sameEpoch.owns('two'), true);
+assert.equal(sameEpoch.fromGesture(null, event('two', 'end')), true);
+assert.equal(sameEpoch.getSnapshot(), null);
+console.log('Synthetic 10-second scrub: 47 renderer position notifications and two player-shell activity notifications (prior value-per-sample state: 47 updates).');
 console.log('Playback performance checks passed: anchor-only clock, focus/background cleanup, immediate scrub feedback, exact release seek, cancellation, transform fill, Android prebuild, and real packet jitter/seek/track changes.');

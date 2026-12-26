@@ -6,17 +6,22 @@ mod android_fonts;
 pub mod appearance;
 mod auxiliary;
 mod credits;
+mod dev_tuning;
 pub mod ffi;
 #[cfg(test)]
 mod fps_budget;
+mod frame_reuse;
 #[cfg(feature = "dev-frame-trace")]
 mod frame_trace;
+pub mod glyph_atlas;
 pub mod gpu;
 mod interlude;
 #[cfg(any(target_os = "ios", test))]
 mod ios_fonts;
 pub mod live;
 pub mod motion;
+#[cfg(any(test, feature = "dev-render-metrics"))]
+pub mod replay;
 pub mod scene;
 mod scheduling;
 pub mod style_timing;

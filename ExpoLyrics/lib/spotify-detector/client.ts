@@ -6,14 +6,22 @@ import { connectionIdFrom, decodeDealer, decodeStateBody, observerBody, observer
   sampleFrom, sampleWithContext, projectedPosition, type SelectedPlayerContext, spotifyHost, stateFingerprint, trackHex, metadataFrom, type TrackMetadata, type Sample } from './protocol';
 import { timingNow, type TimingContext } from './timing-clock';
 import { DealerDeliveryBaseline, type DeliveryIdentity } from './dealer-delivery-baseline';
+import {
+  reconnectBackoffMs,
+  reconnectTimeoutMs,
+  VPN_SESSION_DEADLINE_MS,
+  VPN_TRANSPORT_DEADLINE_MS,
+} from './reconnect';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const nativeClockDiagnostics = typeof __DEV__ !== 'undefined' && __DEV__ ? require('../native-clock-diagnostics') as typeof import('../native-clock-diagnostics') : null;
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const deliveryDiagnostics = typeof __DEV__ !== 'undefined' && __DEV__ ? require('./dealer-delivery-experiment-log') as typeof import('./dealer-delivery-experiment-log') : null;
 const nativeDiagnosticsEnabled = typeof __DEV__ !== 'undefined' && __DEV__;
 let nextSourceClockScope = 0;
-const TRANSPORT_DEADLINE_MS = 5000;
 const CACHED_CONNECT_DEADLINE_MS = 1500;
+const CACHED_SOCKET_FAILURE_LIMIT = 3;
+const COMMAND_DEADLINE_MS = 5000;
+const TRANSPORT_DEADLINE_MS = 5000;
 const SESSION_DEADLINE_MS = 20000;
 const HEARTBEAT_INTERVAL_MS = 10000;
 const PONG_DEADLINE_MS = 5000;
@@ -31,10 +39,12 @@ const timingDiagnostics = typeof __DEV__ !== 'undefined' && __DEV__ ? require('.
 const developmentTimingLog = typeof __DEV__ !== 'undefined' && __DEV__ ? require('./development-timing-log') as typeof import('./development-timing-log') : null;
 
 type Callbacks = {
+  httpSession?: boolean;
   sample: (sample: Sample) => void;
   status: (message: string) => void;
-  sessionNeeded: (captureId: number) => void;
+  sessionNeeded: (captureId: number, bypassCachedBearer?: boolean) => void;
   sessionFinished?: (captureId: number) => void;
+  bearerRejected?: () => void;
   authenticated: (token: string, expiresAt: number) => void;
   ready: () => void;
   health?: (health: SpotifyHealth) => void;
@@ -57,6 +67,7 @@ type PendingSession = {
   soft: boolean;
   resetOrdering: boolean;
   credentials?: Credentials;
+  fromCache?: boolean;
   route?: string;
   dealer?: string;
 };
@@ -147,12 +158,20 @@ export class SpotifyDetector {
   private reconnectSession: ReconnectSession | null = null;
   private connectingWithCachedSession = false;
   private cachedFallbackPending = false;
+  private cachedSocketFailures: { token: string; count: number } | null = null;
+  private transportCacheBypassUsed = false;
   private readonly deviceId: string;
   private connectionId = '';
   private socket: WebSocket | null = null;
   private enabled = false;
   private generation = 0;
   private reconnects = 0;
+  private deadline(base: number) {
+    if (!this.callbacks.httpSession) return base;
+    const vpnBase = base === TRANSPORT_DEADLINE_MS ? VPN_TRANSPORT_DEADLINE_MS
+      : base === SESSION_DEADLINE_MS ? VPN_SESSION_DEADLINE_MS : base;
+    return reconnectTimeoutMs(vpnBase, this.reconnects);
+  }
   private controller: AbortController | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private reconnect: ReturnType<typeof setTimeout> | null = null;
@@ -164,6 +183,7 @@ export class SpotifyDetector {
   private orderingSessionId: string | undefined;
   private lastDealerConnection = '';
   private dealerStateRevision = 0;
+  private replacementRegistration: { older?: { uri: string; timestamp: number } } | null = null;
   private registered = false;
   private observed = false;
   private currentTarget: string | undefined;
@@ -359,6 +379,9 @@ export class SpotifyDetector {
       route: this.route, dealer: this.dealer };
     this.connectingWithCachedSession = false;
     this.cachedFallbackPending = false;
+    this.cachedSocketFailures = null;
+    this.transportCacheBypassUsed = false;
+    this.replacementRegistration = null;
     if (this.phaseDeadline) this.runtime.clearTimeout(this.phaseDeadline); this.phaseDeadline = null;
     if (this.healthySince === null) this.healthySince = this.runtime.mono();
     if ((positive || this.reconciling) && this.commandPhase !== 'sending' &&
@@ -419,6 +442,26 @@ export class SpotifyDetector {
     } catch { /* Ignore untrusted/malformed bridge data. */ }
     return false;
   }
+  completeHttpSession(id: number, result: { token: string; expiresAt: number; spclient: string; dealer: string; fromCache?: boolean } | null) {
+    const pending = this.pendingSession;
+    if (!pending || pending.id !== id || !this.enabled) return;
+    if (!result) { this.requireSignIn('sessionChallenge'); return; }
+    // Spotify prefixes the hidden observer ID and truncates it to 40 characters.
+    const observerId = `hobs_${this.deviceId.slice(0, 35)}`;
+    const route = `${result.spclient}/connect-state/v1/devices/${observerId}`;
+    if (!spotifyHost(route) || !spotifyHost(result.dealer, true)) { this.captureFailed(pending); return; }
+    pending.route = route;
+    pending.dealer = result.dealer;
+    pending.fromCache = result.fromCache;
+    pending.credentials = { token: result.token, expiresAt: result.expiresAt, clientToken: '' };
+    this.finishCapture(pending);
+  }
+  failHttpSession(id: number, rateLimit?: { headers: { get(name: string): string | null } }) {
+    const pending = this.pendingSession;
+    if (!pending || pending.id !== id) return;
+    if (rateLimit) this.rateLimited(rateLimit);
+    else this.captureFailed(pending);
+  }
   private finishCapture(pending: PendingSession) {
     const { credentials, route, dealer } = pending;
     if (!credentials || !route || !dealer || this.activity !== 'active') return;
@@ -456,6 +499,7 @@ export class SpotifyDetector {
     // ordinary snapshot polling can resume.
     this.reconciling = this.lastSourceTimestamp > 0;
     this.installSession({ ...credentials, route, dealer });
+    this.connectingWithCachedSession = pending.fromCache === true;
     this.callbacks.authenticated(this.token, this.expiresAt);
     if (run === this.generation) this.connectIfReady();
   }
@@ -481,20 +525,30 @@ export class SpotifyDetector {
   }
   refresh(explicit = false) {
     if (this.startingConnection || !this.enabled || this.activity !== 'active' || this.reachability === 'offline') return;
-    if (this.cooldownRemaining() > 0 || this.reconnect || this.onlineTimer) { this.connectIfReady(); return; }
+    const replaceAcquisition = explicit && this.callbacks.httpSession;
+    if (this.cooldownRemaining() > 0) { this.connectIfReady(); return; }
+    if (replaceAcquisition && (this.blocked || this.signInReason)) { this.connectIfReady(); return; }
+    if (!replaceAcquisition && (this.reconnect || this.onlineTimer)) { this.connectIfReady(); return; }
     if (!explicit && (!this.socket || !this.observed)) { this.connectIfReady(); return; }
-    if (this.pendingSession || this.runtime.mono() < this.observationRetryAt) return;
+    if (!replaceAcquisition && (this.pendingSession || this.runtime.mono() < this.observationRetryAt)) return;
     if (explicit) {
       if (this.runtime.mono() - this.manualAt < 2000) return;
-      this.manualAt = this.runtime.mono(); this.rejectedFreshToken = false; this.signInReason = null;
-      this.cachedFallbackPending = false;
-      this.blocked = false;
+      this.manualAt = this.runtime.mono();
+      if (!replaceAcquisition) {
+        this.rejectedFreshToken = false; this.signInReason = null;
+        this.cachedFallbackPending = false;
+        this.blocked = false;
+      }
     }
+    if (replaceAcquisition) this.observationRetryAt = 0;
     if (nativeDiagnosticsEnabled && nativeClockDiagnostics?.nativeClockCaptureActive()) nativeClockDiagnostics?.emitNativeClockDiagnostic('detector-refresh-before', {
       generation: this.generation, reason: 'explicit-refresh', registered: this.registered,
       ...this.deliveryBaseline.diagnosticSummary() });
-    if (this.canRenewLive()) this.startCapture(true, true);
-    else {
+    if (this.canRenewLive()) {
+      const run = this.generation;
+      if (replaceAcquisition) this.cancelCapture();
+      if (run === this.generation) this.startCapture(true, true);
+    } else {
       this.reconnectSession = null;
       this.resetOrdering(); this.disconnect(); this.connectIfReady();
     }
@@ -507,10 +561,34 @@ export class SpotifyDetector {
     this.cachedFallbackPending = false;
     this.needSession('Refreshing Spotify session…');
   }
+  restartAfterLogin() {
+    // A validated new login supersedes an old capture or observation backoff.
+    // Keep any server-provided 429 cooldown.
+    this.reconnectSession = null;
+    this.cachedFallbackPending = false;
+    this.cachedSocketFailures = null;
+    this.transportCacheBypassUsed = false;
+    this.rejectedFreshToken = false;
+    this.blocked = false;
+    this.signInReason = null;
+    this.reconnects = 0;
+    this.observationRetryAt = 0;
+    this.commandAccountKnown = false;
+    this.commandAccountSubject = undefined;
+    this.commandAccountVersion++;
+    this.lastSample = null;
+    this.metadataCache.clear();
+    this.metadataPending.clear();
+    this.resetOrdering();
+    this.disconnect();
+    this.connectIfReady();
+  }
   clear() {
     const retiredCaptureId = this.detachCapture();
     this.reconnectSession = null;
     this.cachedFallbackPending = false;
+    this.cachedSocketFailures = null;
+    this.transportCacheBypassUsed = false;
     this.commandAccountKnown = false; this.commandAccountSubject = undefined; this.commandAccountVersion++;
     this.enabled = false; this.lastSample = null; this.disconnect();
     this.resetOrdering();
@@ -627,7 +705,7 @@ export class SpotifyDetector {
     const run = this.generation; const requestConnection = this.connectionId;
     const started = nativeDiagnosticsEnabled ? this.runtime.mono() : 0;
     const controller = new AbortController(); this.requests.add(controller);
-    const timeout = this.runtime.setTimeout(() => controller.abort(), TRANSPORT_DEADLINE_MS);
+    const timeout = this.runtime.setTimeout(() => controller.abort(), method === 'POST' ? COMMAND_DEADLINE_MS : this.deadline(TRANSPORT_DEADLINE_MS));
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}`, accept: 'application/json',
       'x-spotify-connection-id': this.connectionId };
     if (this.clientToken) headers['client-token'] = this.clientToken;
@@ -651,6 +729,7 @@ export class SpotifyDetector {
   }
   private disconnect() {
     this.generation++; this.reconciling = false; this.commandConfirmed = null;
+    this.replacementRegistration = null;
     this.token = ''; this.clientToken = ''; this.expiresAt = 0; this.route = ''; this.dealer = '';
     this.connectingWithCachedSession = false;
     this.deliveryAuthEpoch++;
@@ -688,13 +767,26 @@ export class SpotifyDetector {
     this.disconnect();
     if (run === this.generation && this.enabled) this.transition('signInRequired', reason);
   }
+  private denyObservation(httpStatus: number) {
+    this.reconnectSession = null;
+    this.cachedFallbackPending = false;
+    this.blocked = true;
+    const run = this.generation + 1;
+    this.disconnect();
+    if (run === this.generation && this.enabled) {
+      this.lastError = { category: 'denied', httpStatus, occurredAtWall: this.runtime.wall() };
+      this.transition('denied');
+    }
+  }
   private needSession(message: string, unauthorized = false) {
     if (unauthorized) {
+      this.callbacks.bearerRejected?.();
       const error = { category: 'authentication' as const, httpStatus: 401, occurredAtWall: this.runtime.wall() };
       if (this.connectingWithCachedSession) { this.retryObservation(error); return; }
       this.lastError = error;
       if (this.cachedFallbackPending || this.rejectedFreshToken) {
-        this.requireSignIn('freshTokenRejected');
+        if (this.callbacks.httpSession) this.denyObservation(401);
+        else this.requireSignIn('freshTokenRejected');
         return;
       }
       this.rejectedFreshToken = true;
@@ -716,12 +808,20 @@ export class SpotifyDetector {
     this.pendingSession = pending;
     this.renewalTimer = this.runtime.setTimeout(() => {
       if (this.pendingSession === pending) this.captureFailed(pending, 'timeout');
-    }, SESSION_DEADLINE_MS);
+    }, this.deadline(SESSION_DEADLINE_MS));
     if (!soft) {
       this.transition('renewingSession');
       if (this.pendingSession === pending) this.callbacks.status(message);
     }
-    if (this.pendingSession === pending) this.callbacks.sessionNeeded(pending.id);
+    if (this.pendingSession === pending) {
+      const bypassCachedBearer = !this.transportCacheBypassUsed &&
+        (this.cachedSocketFailures?.count ?? 0) >= CACHED_SOCKET_FAILURE_LIMIT;
+      if (bypassCachedBearer) {
+        this.cachedSocketFailures = null;
+        this.transportCacheBypassUsed = true;
+      }
+      this.callbacks.sessionNeeded(pending.id, bypassCachedBearer);
+    }
   }
   private cancelCapture() {
     const captureId = this.detachCapture();
@@ -762,7 +862,7 @@ export class SpotifyDetector {
     this.orderingDeviceId = undefined; this.orderingSessionId = undefined; this.lastDealerConnection = '';
   }
   private emit(payload: unknown, receivedAt = this.runtime.wall(), timing: TimingContext = {}, authorityScope = this.sourceClockScope,
-      { allowRegistrationHandoff = false, bufferedDuringRegistration = false } = {}) {
+      { allowRegistrationHandoff = false, bufferedDuringRegistration = false, allowOrderingRebase = false } = {}) {
     const selected = sampleWithContext(payload, 0, timing);
     const s = selected?.sample;
     if (!s || !/^spotify:track:[a-zA-Z0-9]{22}$/.test(s.uri)) {
@@ -806,13 +906,25 @@ export class SpotifyDetector {
       if (typeof __DEV__ !== 'undefined' && __DEV__) timingDiagnostics?.recordTiming('stale', s.timingProvenance);
       return true;
     }
-    // A stale packet cannot establish authority or close a registration
-    // deadline, regardless of how the registration was started.
+    // During replacement registration, two corroborating PUTs can establish
+    // a lower clock. The first still goes through the ordinary stale path.
     if (!identityChanged && s.positionTimestampMs && s.positionTimestampMs < this.lastSourceTimestamp) {
-      if (typeof __DEV__ !== 'undefined' && __DEV__) this.logDeliveryRejection(s, timing.origin, 'source-timestamp-older-than-watermark');
-      if (typeof __DEV__ !== 'undefined' && __DEV__) developmentTimingLog?.logDevelopmentTiming('stale', s);
-      if (typeof __DEV__ !== 'undefined' && __DEV__) timingDiagnostics?.recordTiming('stale', s.timingProvenance);
-      return true;
+      const replacement = allowOrderingRebase ? this.replacementRegistration : null;
+      const older = replacement?.older;
+      const corroborates = replacement && device && device === this.orderingDeviceId && session === this.orderingSessionId &&
+        Number.isFinite(s.positionTimestampMs) &&
+        !this.commandPending && this.commandPhase !== 'sending' && this.commandPhase !== 'awaitingConfirmation';
+      const rebase = corroborates && older && older.uri === s.uri && s.positionTimestampMs >= older.timestamp;
+      if (!rebase) {
+        if (corroborates) replacement.older = { uri: s.uri, timestamp: s.positionTimestampMs };
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          this.logDeliveryRejection(s, timing.origin, 'source-timestamp-older-than-watermark');
+          developmentTimingLog?.logDevelopmentTiming('stale', s);
+          timingDiagnostics?.recordTiming('stale', s.timingProvenance);
+        }
+        return true;
+      }
+      this.fingerprint = '';
     }
     if (this.currentTarget !== (device ?? this.orderingDeviceId) || this.lastSample?.uri !== s.uri || this.lastSample?.playbackSessionId !== s.playbackSessionId) this.targetVersion++;
     if (identityChanged) {
@@ -955,11 +1067,12 @@ export class SpotifyDetector {
     let ws: WebSocket;
     try { ws = this.runtime.socket(url.toString()); }
     catch {
-      if (run === this.generation) this.retryObservation();
+      if (run === this.generation) this.retrySocket();
       return;
     }
     if (!this.enabled || run !== this.generation || sourceClockScope !== this.sourceClockScope) { try { ws.close(); } catch {} return; }
     this.socket = ws;
+    if (this.callbacks.httpSession && this.lastSourceTimestamp > 0) this.replacementRegistration = {};
     this.armPhaseDeadline();
     const alive = () => this.enabled && run === this.generation && this.socket === ws;
     const ping = () => {
@@ -972,10 +1085,10 @@ export class SpotifyDetector {
           this.missedPongs = 0;
           return;
         }
-        if (++this.missedPongs >= 2) this.retryObservation();
+        if (++this.missedPongs >= 2) this.retrySocket();
       }, PONG_DEADLINE_MS);
       this.pongDeadline = deadline;
-      try { ws.send(JSON.stringify({ type: 'ping' })); } catch { if (alive()) this.retryObservation(); }
+      try { ws.send(JSON.stringify({ type: 'ping' })); } catch { if (alive()) this.retrySocket(); }
     };
     this.scheduleRenewal(this.expiresAt - this.runtime.wall() <= SESSION_RENEWAL_MARGIN_MS
       ? CONTROL_EXPIRY_MARGIN_MS : SESSION_RENEWAL_MARGIN_MS);
@@ -1001,6 +1114,8 @@ export class SpotifyDetector {
         if (this.healthySince !== null && this.lastContact - this.healthySince >= 60000) { this.reconnects = 0; this.rateLimits = 0; this.rejectedFreshToken = false; }
         if (payload.type === 'pong') return;
         if (id && id !== this.connectionId) {
+          if (this.connectionId) this.replacementRegistration = null;
+          this.cachedSocketFailures = null;
           this.reconciling ||= Boolean(this.connectionId);
           this.registered = false; this.observed = false; this.commandObserved = false; this.currentTarget = undefined; this.pendingState = null;
           this.blockedOperations.clear();
@@ -1015,14 +1130,17 @@ export class SpotifyDetector {
           if (!alive() || this.connectionId !== id || this.activity !== 'active') return;
           if (enteringRegistration || !this.phaseDeadline) this.armPhaseDeadline();
           void this.register(run, ws, sourceClockScope); }
-        if (sampleFrom(decoded) || idleState(decoded)) this.dealerStateRevision++;
+        if (sampleFrom(decoded) || idleState(decoded)) {
+          this.dealerStateRevision++;
+          this.replacementRegistration = null;
+        }
         const timing: TimingContext = { receipt, origin: 'dealer', connectionId: this.connectionId, generation: run };
         if (this.registered) this.emit(decoded, receivedAt, timing, sourceClockScope);
         else if (sampleFrom(decoded) || idleState(decoded)) this.pendingState = { payload: decoded, receivedAt, timing, sourceClockScope };
       } catch { this.callbacks.status('A Spotify update could not be decoded; awaiting the next update.'); }
     };
-    ws.onerror = () => { if (alive()) this.retryObservation(); };
-    ws.onclose = () => { if (alive()) this.retryObservation(); };
+    ws.onerror = () => { if (alive()) this.retrySocket(); };
+    ws.onclose = () => { if (alive()) this.retrySocket(); };
     // Publish only after local ownership, handlers and deadlines are installed.
     this.transition('connecting');
     if (alive()) this.callbacks.status('Connecting to Spotify playback…');
@@ -1059,6 +1177,7 @@ export class SpotifyDetector {
   private reconcileObservation() {
     const ws = this.socket;
     if (!this.enabled || this.activity !== 'active' || !ws || !this.connectionId || this.cooldownRemaining() > 0) return;
+    this.replacementRegistration = null;
     // Resume and ambiguous commands require current state on this socket.
     // Retire outstanding command authority before asking for a new snapshot.
     const run = this.generation; const connection = this.connectionId;
@@ -1076,21 +1195,34 @@ export class SpotifyDetector {
     const deadline = this.runtime.setTimeout(() => {
       if (this.phaseDeadline !== deadline) return;
       this.phaseDeadline = null;
-      if (this.activity === 'active') this.retryObservation({ category: 'timeout', occurredAtWall: this.runtime.wall() });
-    }, this.connectingWithCachedSession && !this.connectionId ? CACHED_CONNECT_DEADLINE_MS : TRANSPORT_DEADLINE_MS);
+      if (this.activity === 'active') this.retrySocket({ category: 'timeout', occurredAtWall: this.runtime.wall() });
+    }, !this.callbacks.httpSession && this.connectingWithCachedSession && !this.connectionId
+      ? CACHED_CONNECT_DEADLINE_MS
+      : this.deadline(TRANSPORT_DEADLINE_MS));
     this.phaseDeadline = deadline;
+  }
+  private retrySocket(error?: SpotifyHealth['lastError']) {
+    // No Dealer ID means there was no registration verdict. Give a failing
+    // cached bearer one fresh acquisition without invalidating it as auth.
+    if (this.callbacks.httpSession && !this.connectionId && this.activity === 'active' && !this.transportCacheBypassUsed) {
+      if (this.connectingWithCachedSession) {
+        const previous = this.cachedSocketFailures;
+        this.cachedSocketFailures = { token: this.token, count: previous?.token === this.token ? previous.count + 1 : 1 };
+      } else this.cachedSocketFailures = null;
+    }
+    this.retryObservation(error);
   }
   private retryObservation(error: SpotifyHealth['lastError'] = { category: 'transport', occurredAtWall: this.runtime.wall() }, reuseSession = false) {
     this.lastError = error;
-    // A 401 before fallback confirmation ends this recovery. Once confirmed,
-    // live 401s use the existing authentication retry budget.
-    if (this.connectingWithCachedSession) this.cachedFallbackPending = true;
+    if (this.connectingWithCachedSession && (!this.callbacks.httpSession || error?.category === 'authentication')) this.cachedFallbackPending = true;
     if (!reuseSession || this.connectingWithCachedSession) this.reconnectSession = null;
     if (this.enabled && !this.blocked && !this.signInReason && this.reachability !== 'offline') {
       // Reserve backoff before sessionFinished can request another connection.
       const attempt = this.reconnects++;
-      const delay = attempt === 0 ? 0 : attempt <= 5
-        ? Math.min(30000, 2000 * 2 ** (attempt - 1) * (0.8 + this.runtime.random() * 0.4)) : 60000;
+      const delay = this.callbacks.httpSession
+        ? reconnectBackoffMs(attempt, this.runtime.random)
+        : attempt === 0 ? 0 : attempt <= 5
+          ? Math.min(30000, 2000 * 2 ** (attempt - 1) * (0.8 + this.runtime.random() * 0.4)) : 60000;
       this.observationRetryAt = this.runtime.mono() + delay;
     }
     const run = this.generation + 1;
@@ -1111,7 +1243,7 @@ export class SpotifyDetector {
     this.transition('retryWait');
     return true;
   }
-  private rateLimited(response: Response) {
+  private rateLimited(response: { headers: { get(name: string): string | null } }) {
     const value = response.headers?.get('retry-after');
     const seconds = value && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Math.min(Number.MAX_SAFE_INTEGER, Number(value) * 1000) : NaN;
     const serverDate = Date.parse(response.headers?.get('date') || '');
@@ -1126,13 +1258,14 @@ export class SpotifyDetector {
     this.connectIfReady();
   }
   private bounded<T>(work: Promise<T>, controller: AbortController): Promise<T> {
+    // The caller owns one deadline across headers and body. Abort settles
+    // even when the native operation ignores its signal.
     let cleanup = () => {};
     return new Promise<T>((resolve, reject) => {
       const abort = () => reject(new Error('Spotify request interrupted; playback outcome may be unknown.'));
-      const timer = this.runtime.setTimeout(() => { controller.abort(); abort(); }, TRANSPORT_DEADLINE_MS);
       controller.signal.addEventListener('abort', abort, { once: true });
       if (controller.signal.aborted) abort();
-      cleanup = () => { this.runtime.clearTimeout(timer); controller.signal.removeEventListener('abort', abort); };
+      cleanup = () => controller.signal.removeEventListener('abort', abort);
       work.then(resolve, reject);
     }).finally(() => cleanup());
   }
@@ -1148,7 +1281,7 @@ export class SpotifyDetector {
       registered: this.registered, cacheProvenance: 'network-request' });
     if (this.snapshotTimer) this.runtime.clearTimeout(this.snapshotTimer); this.snapshotTimer = null;
     const controller = new AbortController(); this.controller?.abort(); this.controller = controller;
-    const timeout = this.runtime.setTimeout(() => controller.abort(), TRANSPORT_DEADLINE_MS);
+    const timeout = this.runtime.setTimeout(() => controller.abort(), this.deadline(TRANSPORT_DEADLINE_MS));
     const alive = () => this.enabled && this.activity === 'active' && run === this.generation &&
       this.socket === ws && this.connectionId === connectionId && this.controller === controller;
     try {
@@ -1158,21 +1291,15 @@ export class SpotifyDetector {
       const response = await this.bounded(this.runtime.fetch(this.route, { method: 'PUT', headers, body: JSON.stringify(observerBody()), signal: controller.signal }), controller);
       if (!alive()) return;
       if (this.connectingWithCachedSession && response.status === 403) {
+        this.callbacks.bearerRejected?.();
         this.retryObservation({ category: 'authentication', httpStatus: response.status, occurredAtWall: this.runtime.wall() });
         return;
       }
       if (response.status === 401) { this.needSession('Spotify session expired. Refreshing login…', true); return; }
       if (response.status === 429) { this.rateLimited(response); return; }
       if (response.status === 403) {
-        this.reconnectSession = null;
-        this.cachedFallbackPending = false;
-        this.blocked = true;
-        const deniedRun = this.generation + 1;
-        this.disconnect();
-        if (deniedRun === this.generation && this.enabled) {
-          this.lastError = { category: 'denied', httpStatus: 403, occurredAtWall: this.runtime.wall() };
-          this.transition('denied');
-        }
+        if (this.callbacks.httpSession) this.callbacks.bearerRejected?.();
+        this.denyObservation(403);
         return;
       }
       const headersAt = nativeDiagnosticsEnabled ? this.runtime.mono() : 0;
@@ -1213,7 +1340,8 @@ export class SpotifyDetector {
         { bufferedDuringRegistration: true });
       if (alive() && bytes.length && !(reconcile && this.commandObserved)) this.emit(decoded, undefined,
         { receipt, origin: 'registration', connectionId: this.connectionId, generation: run }, sourceClockScope,
-        { allowRegistrationHandoff: reconcile || (snapshot && dealerRevision === this.dealerStateRevision) });
+        { allowRegistrationHandoff: reconcile || (snapshot && dealerRevision === this.dealerStateRevision),
+          allowOrderingRebase: !snapshot && dealerRevision === this.dealerStateRevision });
     } catch { if (nativeDiagnosticsEnabled) nativeClockDiagnostics?.emitNativeClockDiagnostic('registration-error', { endpoint: 'connect-state-registration',
       requestGeneration: run, currentGeneration: this.generation, alive: alive(), elapsedMs: this.runtime.mono() - requestStarted,
       cacheProvenance: 'no-state-emitted' }); if (alive()) this.retryObservation(); }

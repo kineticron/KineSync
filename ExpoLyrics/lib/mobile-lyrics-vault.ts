@@ -168,7 +168,7 @@ function withVault<T>(operation: (db: SQLiteDatabase) => Promise<T>): Promise<T>
     await purgeExpired(db);
     const value = await operation(db);
     await purgeExpired(db);
-    if (refreshLyrics) await scheduleRefresh(db);
+    if (refreshSession && !refreshSession.running) await scheduleRefresh(db, refreshSession);
     return value;
   });
   operationQueue = result.catch(() => {});
@@ -176,9 +176,16 @@ function withVault<T>(operation: (db: SQLiteDatabase) => Promise<T>): Promise<T>
 }
 
 type RefreshResult = { lyrics: LyricLine[]; source?: string; metadata?: LyricsMetadata } | null;
-let refreshLyrics: ((track: Track) => Promise<RefreshResult>) | undefined;
-let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-let refreshRunning = false;
+type RefreshSession = {
+  fetch: (track: Track) => Promise<RefreshResult>;
+  timer?: ReturnType<typeof setTimeout>;
+  retryAt?: number;
+  running: boolean;
+  replay: boolean;
+};
+let refreshSession: RefreshSession | undefined;
+const REFRESH_RETRY_MS = 60_000;
+const MAX_TIMER_MS = 2_147_483_647;
 
 async function purgeExpired(db: SQLiteDatabase) {
   const rows = await db.getAllAsync<{ vault_id: string; track: string }>("SELECT vault_id, track FROM vault_entries WHERE expires_at IS NOT NULL AND expires_at <= ?", Date.now());
@@ -193,42 +200,99 @@ async function purgeExpired(db: SQLiteDatabase) {
   await db.execAsync("PRAGMA wal_checkpoint(TRUNCATE)");
 }
 
-async function scheduleRefresh(db: SQLiteDatabase) {
-  clearTimeout(refreshTimer);
-  if (!refreshLyrics) return;
-  const row = await db.getFirstAsync<{ expiry: number | null }>("SELECT min(expires_at) AS expiry FROM vault_entries WHERE expires_at IS NOT NULL");
-  refreshTimer = setTimeout(() => { void refreshMobileVault().catch(() => {}); }, Math.max(1, Math.min(60_000, row?.expiry == null ? 60_000 : row.expiry - Date.now())));
+function clearRefreshTimer(session: RefreshSession) {
+  clearTimeout(session.timer);
+  session.timer = undefined;
 }
 
-export function startMobileVaultRefresh(refresh: (track: Track) => Promise<RefreshResult>) {
-  refreshLyrics = refresh;
+function armRefreshTimer(session: RefreshSession, delay: number) {
+  clearRefreshTimer(session);
+  const timer = setTimeout(() => {
+    if (session !== refreshSession || session.timer !== timer) return;
+    session.timer = undefined;
+    void refreshMobileVault().catch(() => {});
+  }, delay);
+  session.timer = timer;
+}
+
+function retryMaintenance(session: RefreshSession) {
+  if (session === refreshSession && !session.running && session.timer === undefined) {
+    armRefreshTimer(session, REFRESH_RETRY_MS);
+  }
+}
+
+async function scheduleRefresh(db: SQLiteDatabase, session: RefreshSession) {
+  let row;
+  try {
+    row = await db.getFirstAsync<{ expiry: number | null; pending: number }>(
+      "SELECT min(expires_at) AS expiry, EXISTS(SELECT 1 FROM vault_refresh) AS pending FROM vault_entries WHERE expires_at IS NOT NULL",
+    );
+  } catch {
+    retryMaintenance(session);
+    return;
+  }
+  if (session !== refreshSession || session.running) return;
+  const now = Date.now();
+  session.retryAt = row?.pending ? session.retryAt ?? now + REFRESH_RETRY_MS : undefined;
+  const deadline = Math.min(row?.expiry ?? Infinity, session.retryAt ?? Infinity);
+  if (Number.isFinite(deadline)) {
+    armRefreshTimer(session, Math.max(1, Math.min(MAX_TIMER_MS, deadline - now)));
+  } else {
+    clearRefreshTimer(session);
+  }
+}
+
+export function startMobileVaultRefresh(fetch: (track: Track) => Promise<RefreshResult>) {
+  if (refreshSession) clearRefreshTimer(refreshSession);
+  const session: RefreshSession = { fetch, running: false, replay: false };
+  refreshSession = session;
   void refreshMobileVault().catch(() => {});
-  return () => { refreshLyrics = undefined; clearTimeout(refreshTimer); };
+  return () => {
+    if (refreshSession !== session) return;
+    refreshSession = undefined;
+    clearRefreshTimer(session);
+  };
 }
 
 export async function refreshMobileVault() {
-  if (!refreshLyrics) return;
-  if (refreshRunning) { await withVault(async () => {}); return; }
-  refreshRunning = true;
+  const session = refreshSession;
+  if (!session) return;
+  if (session.running) {
+    session.replay = true;
+    return;
+  }
+  clearRefreshTimer(session);
+  // Activation and a nearer expiry may retry failed jobs immediately.
+  session.retryAt = undefined;
+  session.running = true;
   try {
-    const jobs = await withVault(db => db.getAllAsync<{ vault_id: string; track: string }>("SELECT * FROM vault_refresh"));
-    for (const job of jobs) {
-      if (!refreshLyrics) break;
-      try {
-        const track: Track = JSON.parse(job.track);
-        const result = await refreshLyrics(track);
-        await withVault(db => transaction(db, async () => {
-          // A delete or a new save during the request supersedes this refresh.
-          if (!await db.getFirstAsync("SELECT 1 FROM vault_refresh WHERE vault_id = ?", job.vault_id)) return;
-          if (result?.lyrics.length) await putEntry(db, { vaultId: job.vault_id, savedAt: Date.now(), track,
-            lyrics: result.lyrics, metadata: result.metadata, sourceLabel: "local-vault", originalSource: result.source });
-          else await db.runAsync("DELETE FROM vault_refresh WHERE vault_id = ?", job.vault_id);
-        }));
-      } catch { /* Retry identifiers later. The expired content has already been removed. */ }
-    }
+    do {
+      session.replay = false;
+      const jobs = await withVault(db => db.getAllAsync<{ vault_id: string; track: string }>("SELECT * FROM vault_refresh"));
+      for (const job of jobs) {
+        if (refreshSession !== session) break;
+        try {
+          const track: Track = JSON.parse(job.track);
+          const result = await session.fetch(track);
+          if (refreshSession !== session) break;
+          await withVault(db => transaction(db, async () => {
+            // A delete or a new save during the request supersedes this refresh.
+            const pending = await db.getFirstAsync("SELECT 1 FROM vault_refresh WHERE vault_id = ?", job.vault_id);
+            if (!pending || refreshSession !== session) return;
+            if (result?.lyrics.length) await putEntry(db, { vaultId: job.vault_id, savedAt: Date.now(), track,
+              lyrics: result.lyrics, metadata: result.metadata, sourceLabel: "local-vault", originalSource: result.source });
+            else await db.runAsync("DELETE FROM vault_refresh WHERE vault_id = ?", job.vault_id);
+            if (refreshSession !== session) throw new Error("Vault refresh session changed");
+          }));
+        } catch { /* Retry identifiers later. The expired content has already been removed. */ }
+      }
+    } while (refreshSession === session && session.replay);
   } finally {
-    refreshRunning = false;
-    await withVault(scheduleRefresh);
+    session.running = false;
+    if (refreshSession === session) {
+      try { await withVault(async () => {}); }
+      catch { retryMaintenance(session); }
+    }
   }
 }
 function summary(row: VaultRow): MobileVaultSummary {

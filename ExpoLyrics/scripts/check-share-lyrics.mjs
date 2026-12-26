@@ -39,6 +39,18 @@ assert.equal(picked[0].translation, 'Hola');
 assert.equal(T.shareLines(lyrics, 0, 0)[0].translation, undefined, 'translations only when shown');
 assert.equal(picked[1].wordSynced, false, 'a line-synced line lights at once');
 assert.equal(T.shareLines(lyrics, 2, 0).length, 2, 'the range can be picked either way round');
+// A background-only row (as the lrc.red import makes it) shares its background
+// text, translation and timing (DesktopBridge/test/lrc-red-background.test.js had this for the GIF export).
+const backing = { lineStartTime: 1000, lineEndTime: 6000, syllables: [],
+  backgroundSyllables: [{ ...word('A', 2000, 3000), isPartOfWord: true }, word('side', 3000, 4000)], backgroundTranslatedText: 'Backing translation' };
+const [aside] = T.shareLines([backing], 0, 0, { translation: true });
+assert.equal(aside.text, 'Aside');
+assert.equal(aside.translation, 'Backing translation');
+assert.deepEqual([aside.start, aside.end], [2000, 4000]);
+assert.deepEqual(aside.syllables.map((atom) => [atom.text, atom.startTime, atom.endTime]), [['A', 2000, 3000], ['side', 3000, 4000]]);
+assert.equal(aside.adLib, undefined, 'the background is the line, not an ad-lib under it');
+assert.equal(T.shareLines([backing], 0, 0)[0].translation, undefined);
+assert.equal(T.shareLines([{ ...backing, backgroundSyllables: [] }], 0, 0).length, 0);
 
 // Video timing: a lead-in, a tail, frames, and motion as a pure function of time.
 const win = T.videoWindow(picked);

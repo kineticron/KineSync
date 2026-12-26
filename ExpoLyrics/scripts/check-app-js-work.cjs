@@ -321,6 +321,7 @@ async function checkVault() {
   }, h.globals);
   h.run(VaultScreen); await new Promise(setImmediate);
   let list = nodes(h.run(VaultScreen), 'FlashList')[0];
+  assert.equal(list.props.renderScrollComponent, 'GestureScrollView', 'Vault list delegates scrolling to RNGH');
   assert.equal(list.props.data.length, 1000); assert.equal(rowReads, 0, 'Catalog loading must not construct all row subtrees');
   for (const item of list.props.data.slice(0, 6)) list.props.renderItem({ item });
   assert.equal(rowReads, 12, 'Six requested visible rows construct only six subtrees (two line-count reads per row)');
@@ -375,78 +376,102 @@ function checkTranslationSelector() {
   console.log('Translation selector: 1,000 reads once, zero rescans over 600 playback updates, new/translated background packets passed.');
 }
 
-function checkPlayerSharingAndCatalogMerge() {
-  const source = fs.readFileSync(path.join(root, 'app/(tabs)/index.tsx'), 'utf8');
-  const ast = ts.createSourceFile('index.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const callbacks = {};
-  function visit(node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'openShareLyrics')
-      callbacks[node.name.getText(ast)] = node.initializer.arguments[0].getText(ast);
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
+async function checkPlayerSharingAndCatalogMerge() {
+  const { mountPlayer } = require('./test-support/behavior/player.cjs');
+  const { createLoader } = require('./test-support/behavior/module.cjs');
+  const { createComponentHost, jsxRuntime, nodes: walk } = require('./test-support/behavior/component.cjs');
   const lyrics = Array.from({ length: 20 }, (_, id) => ({
-    id, lineStartTime: id * 1000, lineEndTime: (id + 1) * 1000, syllables: [],
+    lineStartTime: id * 1000, lineEndTime: (id + 1) * 1000,
+    syllables: [{ text: 'Line ' + id, startTime: id * 1000, endTime: (id + 1) * 1000 }],
   }));
-  const layout = load('lib/lyrics-layout.ts', {});
+  // Share lyrics opens its own screen (app/share-lyrics.tsx) on the line playing now.
   const pushed = [];
-  const context = { result: {}, selectedLineKeys: new Set(), getLineKey: line => line.id,
-    resolvedArtworkUrl: 'art', router: { push: route => pushed.push(route) }, clearSelection: () => {},
-    usePlayerTourStore: { getState: () => ({ active: false }) },
-    getPlaybackWindowState: layout.getPlaybackWindowState, performance: { now: () => 1500 },
-    projectPosition: require('../lib/rust-lyrics-protocol').projectPosition,
-    usePlaybackStore: { getState: () => ({ lyrics, anchorPositionMs: 7000, anchorMonotonicMs: 1000, isPlaying: true }) } };
-  for (const [name, callback] of Object.entries(callbacks)) vm.runInNewContext(ts.transpileModule(`result.${name} = ${callback}`, {}).outputText, context);
-  context.result.openShareLyrics();
+  const player = mountPlayer({
+    now: () => 1500,
+    playback: { lyrics, playbackMode: 'desktop', connectionStatus: 'connected',
+      currentTrack: { id: 'fixture' }, anchorPositionMs: 7000, anchorMonotonicMs: 1000, isPlaying: true },
+    commands: { playbackCommands: { getSnapshot: () => ({}) } },
+    router: { push: route => pushed.push(route) },
+  });
+  player.find(node => node.props.onOpenShareMenu).props.onOpenShareMenu();
+  assert.equal(pushed[0].pathname, '/share-lyrics');
   assert.equal(pushed[0].params.line, '7', 'Sharing derives the current line without renderer notifications');
-  context.selectedLineKeys.add(2); context.selectedLineKeys.add(4); context.result.openShareLyrics();
+  player.find(node => node.type === 'RustLyricsView').props.onLineLongPress(lyrics[2]);
+  player.find(node => node.type === 'RustLyricsView').props.onLineLongPress(lyrics[4]);
+  player.find(node => node.props.onOpenShareMenu).props.onOpenShareMenu();
   assert.deepEqual([pushed[1].params.line, pushed[1].params.to], ['2', '4'], 'Picked lines open as the share range');
 
-  const catalog = fs.readFileSync(path.join(root, 'components/lyrics/desktop-vault-catalog.tsx'), 'utf8');
-  const catalogAst = ts.createSourceFile('desktop.tsx', catalog, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let mergeSource;
-  function findMerge(node) {
-    if (ts.isCallExpression(node) && node.expression.getText(catalogAst) === 'setEntries' && ts.isArrowFunction(node.arguments[0])) mergeSource = node.arguments[0].getText(catalogAst);
-    ts.forEachChild(node, findMerge);
-  }
-  findMerge(catalogAst);
   let reads = 0;
-  const entry = id => ({ get vaultId() { reads++; return String(id); } });
-  const previous = Array.from({ length: 1000 }, (_, i) => entry(i));
-  const incoming = Array.from({ length: 200 }, (_, i) => entry(i + 900));
-  const mergeContext = { offset: 1000, result: { entries: incoming }, merge: null };
-  vm.runInNewContext(ts.transpileModule(`merge = ${mergeSource}`, {}).outputText, mergeContext);
-  const merged = mergeContext.merge(previous);
-  assert.equal(merged.length, 1100); assert.equal(merged[900], previous[900], 'Overlapping pages retain the first version');
-  assert.ok(reads <= (previous.length + incoming.length) * 2, 'Catalog pagination cannot perform quadratic duplicate scans');
-  console.log('Player sharing uses the live position without renderer notifications. Desktop pagination: linear duplicate checks over 1,200 entries passed.');
+  const entry = (id, title) => ({ title, get vaultId() { reads++; return String(id); } });
+  const previous = Array.from({ length: 1000 }, (_, i) => entry(i, 'Initial ' + i));
+  const incoming = Array.from({ length: 200 }, (_, i) => entry(i + 900, 'Next ' + (i + 900)));
+  const offsets = [];
+  const host = createComponentHost({ effects: true });
+  let focus, scheduled;
+  const { DesktopVaultCatalog } = createLoader({
+    react: host.react, 'react/jsx-runtime': jsxRuntime,
+    'expo-router': { useFocusEffect: fn => { focus = fn; } },
+    '@react-native-vector-icons/ionicons': 'Ionicons',
+    'react-native': { View: 'View', Text: 'Text', StyleSheet: { create: value => value } },
+    '@/components/ui/motion-pressable': { MotionPressable: 'Button' },
+    '@/lib/desktop-vault-transfer': {},
+    '@/store/playback-store': { usePlaybackStore: select => select({ playbackMode: 'desktop', connectionStatus: 'connected' }) },
+    '@/lib/bridge-client': { bridgeClient: { async browseDesktopVault(query, offset) {
+      assert.equal(query, '');
+      offsets.push(offset);
+      return offset ? { entries: incoming, total: 1100 } : { entries: previous, total: 1100, nextOffset: 1000 };
+    } } },
+  }, {
+    setTimeout(fn, ms) { assert.equal(ms, 300); scheduled = fn; return fn; },
+    clearTimeout(fn) { if (scheduled === fn) scheduled = undefined; },
+  })('components/lyrics/desktop-vault-catalog.tsx').exports;
+  const render = () => walk(host.render(DesktopVaultCatalog, {}));
+  render();
+  const blur = focus();
+  render();
+  scheduled();
+  await new Promise(resolve => setImmediate(resolve));
+  const button = render().find(node => node.type === 'Button' && node.props.children?.props?.children === 'Load more songs');
+  assert.ok(button);
+  reads = 0;
+  button.props.onPress();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(reads <= (previous.length + incoming.length) * 2, 'Merge performs a linear number of ID reads');
+  const rows = render().filter(node => node.type === 'View' && typeof node.key === 'string');
+  assert.equal(rows.length, 1100);
+  assert.equal(rows.find(row => row.key === '900').props.children[0].props.children, 'Initial 900');
+  assert.deepEqual(offsets, [0, 1000]);
+  blur();
+  host.unmount();
+  console.log('Player sharing and desktop vault pagination passed through rendered controls.');
 }
 
 function checkCanvasPresentation() {
-  const source = fs.readFileSync(path.join(root, 'components/lyrics/native/native-lyrics-view.tsx'), 'utf8');
-  const ast = ts.createSourceFile('native.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let callback;
-  function visit(node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'updateWindow') callback = node.initializer.arguments[0].getText(ast);
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  let renders = 0, scrolls = 0, notifications = 0;
-  const lyrics = [{}];
-  const context = { __DEV__: false, update: null, mounted: { current: true }, generation: { current: 1 }, latestLyrics: { current: lyrics }, lyrics,
-    active: true, AppState: { currentState: 'active' }, currentPosition: { current: 0 }, latestBackgrounds: { current: [] }, latestTiming: { current: {} }, reveal: 'canvas',
-    latestWindow: { current: { activeLineStartIndex: 0 } },
-    sharedBlurEnabled: false, blurReadyKeyRef: { current: '' }, blurGeometryKeyRef: { current: '' }, blurRows: { value: [] },
-    hasBlurGeometry: () => false, setBlurReadyKey: () => {},
-    activeIndex: { current: -1 }, lastScrollTarget: { current: '' }, getPlaybackWindowState: time => ({ activeLineStartIndex: time }),
-    getAutoScrollTargetRange: () => ({ startIndex: 0 }), setWindow: () => renders++, scrollTo: () => scrolls++, onActiveLineChange: () => notifications++ };
-  vm.runInNewContext(ts.transpileModule(`update = ${callback}`, {}).outputText, context);
-  for (let cue = 0; cue < 100; cue++) context.update(cue, 1);
-  assert.equal(renders, 0); assert.equal(scrolls, 100); assert.equal(notifications, 100);
-  context.reveal = 'clip'; context.update(100, 1); assert.equal(renders, 1, 'Experimental React presentation still receives its required state');
-  context.update(101, 0); assert.equal(renders, 1, 'Old packet callbacks stay invalidated');
-  console.log('Native canvas: 100 line cues issue scroll/active notifications with zero React presentation updates; clip fallback and stale packets passed.');
+  const { mountNativeLyrics, lyric } = require('./test-support/behavior/native-lyrics.cjs');
+  const notifications = [];
+  const lyrics = Array.from({ length: 101 }, (_, index) => lyric(index * 1000, index * 1000 + 950));
+  const view = mountNativeLyrics({ lyrics, onActiveLineChange: index => notifications.push(index) });
+  view.viewport();
+  const before = view.commands.length;
+  const writes = view.host.writes;
+  for (let index = 1; index <= 100; index++) view.cue(index * 1000 + 100);
+  assert.equal(view.commands.length - before, 100);
+  assert.deepEqual(notifications, Array.from({ length: 100 }, (_, index) => index + 1));
+  assert.equal(view.host.writes, writes, 'Canvas queues zero React presentation updates across 100 cues');
+
+  view.draw({ reveal: 'clip' });
+  const clipWrites = view.host.writes;
+  view.cue(1500);
+  assert.equal(view.host.writes, clipWrites + 1, 'Clip still queues a React presentation update');
+  view.cue(2500, { defer: true });
+  view.state.lyrics = [lyric(0, 4000, 'replacement')];
+  view.draw();
+  const replacement = [view.host.writes, view.commands.length, notifications.length];
+  view.flush();
+  assert.deepEqual([view.host.writes, view.commands.length, notifications.length], replacement,
+    'Queued cue from the previous packet cannot write presentation or scroll state');
+  console.log('Native canvas and clip cue publication passed through the live list.');
 }
 
-(async () => { checkDemoClocks(); await checkLyricsStylePersistence(); checkRendererLabGate(); checkNativeClock(); checkCueTimeline(); await checkVault(); checkClosedMenu(); checkTranslationSelector(); checkPlayerSharingAndCatalogMerge(); checkCanvasPresentation(); })()
+(async () => { checkDemoClocks(); await checkLyricsStylePersistence(); checkRendererLabGate(); checkNativeClock(); checkCueTimeline(); await checkVault(); checkClosedMenu(); checkTranslationSelector(); await checkPlayerSharingAndCatalogMerge(); checkCanvasPresentation(); })()
   .catch(error => { console.error(error); process.exitCode = 1; });

@@ -67,8 +67,12 @@ for (const webView of [fallback]) {
   );
 }
 assert(login.includes('isAllowedSpotifyLoginNavigation(url, isTopFrame)'), 'Login must retain its exact challenge host filter');
-assert(login.includes('if (url && isTrustedSpotifyWebViewMessageUrl(url)) onMessage?.(event);'),
-  'Login must validate the message URL before forwarding auth events');
+assert.match(login, /if \(!url \|\| !isTrustedSpotifyWebViewMessageUrl\(url\)\) return;/,
+  'Browser login must reject an absent or untrusted message URL before forwarding auth events');
+assert.match(login, /if \(native\) return;[\s\S]*?isTrustedSpotifyWebViewMessageUrl\(url\)/,
+  'Native login must reject WebView auth messages');
+assert.match(login, /event\.nativeEvent\.url !== SPOTIFY_COOKIE_CHECK_URL[\s\S]*?await fetchSpotifyBearer[\s\S]*?await finishSpotifyLogin/,
+  'Native login must validate the redirect and bearer before updating authentication');
 assert.match(loginModal, /import \{ SpotifyLoginWebView \} from ['"]\.\/spotify-login-webview['"]/,
   'The shared modal must import the guarded login WebView');
 assert.match(loginModal, /<SpotifyLoginWebView\s+onMessage=\{onMessage\}\s*\/>/,

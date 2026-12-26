@@ -16,7 +16,10 @@ function fastHost(enabled=true,dev=true){
  return {...api,render(props){cursor=0;return api.NativeFastVoice(props);},tick(){slots.forEach(cell=>cell?.value?.tick?.());},flush(){queue.splice(0).forEach(fn=>fn());}};
 }
 const fs=require('node:fs');
-const lazyCode=bundle(fs.readFileSync(path.join(__dirname,'../components/lyrics/native/native-lazy-skia-voice.tsx'),'utf8').replaceAll('NativeLazySkiaVoice','NativeSkiaVoice'));
+// Adapt the export name expected by the existing exact-voice harness after
+// compiling the complete lazy voice module.
+const lazyCode = bundle(fs.readFileSync(path.join(__dirname, '../components/lyrics/native/native-lazy-skia-voice.tsx'), 'utf8'))
+  + '\nmodule.exports = { NativeSkiaVoice: module.exports.NativeLazySkiaVoice };';
 const baseline=bundle(execFileSync('git',['show','b8342083c617a56cebe18822ce589ce12a34d515:ExpoLyrics/components/lyrics/native/native-skia-voice.tsx'],{encoding:'utf8'}));
 const trace={arrivalCounter(){},arrivalNow(){},arrivalEvent(){},arrivalProduced:(_h,_g,value)=>value,arrivalSpan:(_h,_g,_name,fn)=>fn()};
 const voice={start:100000,end:101000,words:[{text:'क्‍ष ffi 👩‍🚀',starts:[100000],ends:[101000],weights:[3]}],paintText:'क्‍ष ffi 👩‍🚀',paintWords:[{text:'क्‍ष ffi 👩‍🚀',offset:0,start:100000,end:101000,letters:['क्‍ष',' ','ffi',' ','👩‍🚀'],emphasized:true,joined:false}],translation:'translation'};
@@ -179,31 +182,40 @@ replacement.presentationWindow.value={...window,visualActiveLineStartIndex:20,vi
  assert.equal(outerBlur(tree),false,'experimental exact Skia owner omits outer blur');
  console.log('Dormant shared blur prototype hook checks PASS: 1000 rows/120 frames one scan; approach/geometry updates; missing geometry/track reset/rotation; exact Skia outer blur disabled.');
 }
+const { mountNativeLyrics, lyric } = require('./test-support/behavior/native-lyrics.cjs');
+const overlay = tree => tree.find(node => node.props.deadlines && node.props.rows);
 {
- const ts=require('typescript'),source=fs.readFileSync(path.join(__dirname,'../components/lyrics/native/native-lyrics-view.tsx'),'utf8');
- const ast=ts.createSourceFile('view.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);let callback;
- let deadlineFactory;
- function deadlineVisit(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='blurDeadlines')deadlineFactory=node.initializer.arguments[0].getText(ast);ts.forEachChild(node,deadlineVisit);}deadlineVisit(ast);
- const makeDeadlines=new Function('rows','sharedBlurEnabled','measuredBlurEnabled',`return (${deadlineFactory})();`);
- assert.deepEqual(makeDeadlines([{lead:{start:2000,end:4000},backgrounds:[{start:2500,end:4500}]}],true),[500,1000,2000,2500,4000.001,4500.001],'actual lead/background starts join protection deadlines');
-
- function visit(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='refreshBlurGeometry')callback=node.initializer.getText(ast);ts.forEachChild(node,visit);}visit(ast);
- let measured;const cell={lead:{start:10000,end:11000},backgrounds:[{start:8000,end:12000}]};
- const context={useCallback:fn=>fn,sharedBlurEnabled:true,measuredBlurEnabled:false,blurGeometryKey:'song:portrait',setBlurReadyKey:value=>{context.ready=value;},hasBlurGeometry:rows=>rows.length>0&&rows.every(row=>Number.isFinite(row.y)&&Number.isFinite(row.height)&&row.height>0),blurRows:{value:[]},rows:[cell],flashRef:{current:{getLayout:()=>measured,getFirstItemOffset:()=>150}},currentPosition:{current:0},latestWindow:{current:undefined},latestLyrics:{current:[cell]},latestBackgrounds:{current:[]},latestTiming:{current:{}},getPlaybackWindowState:()=>undefined};
- const refresh=vm.runInNewContext(callback,context);refresh();
- assert.equal(context.blurRows.value[0].height,0,'unmeasured rows stay explicitly unknown');assert.equal(context.ready,'','no safe geometry restores original per-voice blur');
- measured={y:300,height:80};refresh();assert.equal(context.blurRows.value[0].y,450);assert.equal(context.ready,'song:portrait');assert.equal(context.blurRows.value[0].start,8000);
- measured={y:600,height:160};refresh();assert.equal(context.blurRows.value[0].y,750);assert.equal(context.blurRows.value[0].height,160);
- context.rows=[{lead:{start:40000,end:41000},backgrounds:[]}];measured=undefined;refresh();
- assert.equal(context.blurRows.value[0].height,0,'reused content cannot retain old measured height');assert.equal(context.ready,'');
- context.sharedBlurEnabled=true;
- measured={y:600,height:160,isHeightMeasured:false};refresh();assert.equal(context.blurRows.value[0].height,0,'FlashList estimate cannot set protected edge');
- measured.isHeightMeasured=true;refresh();assert.equal(context.blurRows.value[0].height,160);
- context.flashRef.current.getFirstItemOffset=()=>undefined;refresh();assert.equal(context.blurRows.value[0].height,0,'Unknown content origin protects rows');
- const rowSource=fs.readFileSync(path.join(__dirname,'../components/lyrics/native/native-lyric-row.tsx'),'utf8');
- assert(rowSource.includes('onLayout={refreshGeometry}'));assert(rowSource.includes('[refreshGeometry, row]'));
- assert(source.includes('blurRows.value = []'));assert(source.includes('const sharedBlurEnabled = __DEV__ && fastLoading'));
- console.log('Shared geometry refresh PASS: missing/rotation/reuse snapshots, row layout+identity wiring, dormant production gate and invalidation wiring.');
+ const line = { ...lyric(2000, 4000), backgroundSyllables: [lyric(2500, 4500).syllables[0]] };
+ const view = mountNativeLyrics({ lyrics: [line], dev: true, fast: true });
+ view.viewport();
+ view.content();
+ const initial = overlay(view.draw());
+ assert.ok(initial);
+ assert.deepEqual(Array.from(initial.props.deadlines), [500, 1000, 2000, 2500, 4000.001, 4500.001]);
+ const rows = initial.props.rows;
+ assert.equal(rows.value[0].end, 4500);
+ for (const [geometry, origin, height] of [
+  [undefined, 150, 0],
+  [{ y: 300, height: 80 }, 150, 80],
+  [{ y: 600, height: 160 }, 150, 160],
+  [{ y: 600, height: 160, isHeightMeasured: false }, 150, 0],
+  [{ y: 600, height: 160, isHeightMeasured: true }, 150, 160],
+  [{ y: 600, height: 160 }, undefined, 0],
+ ]) {
+  view.surface.getLayout = () => geometry;
+  view.surface.getFirstItemOffset = () => origin;
+  view.content();
+  assert.equal(rows.value[0].height, height);
+  assert.equal(rows.value[0].y, (geometry?.y ?? 0) + (origin ?? 0));
+  assert.equal(Boolean(overlay(view.draw())), height > 0, 'Only measured geometry enables the overlay');
+ }
+ view.state.lyrics = [lyric(40000, 41000, 'replacement')];
+ assert.equal(overlay(view.draw()), undefined);
+ assert.equal(rows.value.length, 0, 'Replacing row identity clears the old snapshot');
+ const release = mountNativeLyrics({ lyrics: [line], dev: false, fast: true });
+ release.viewport();
+ release.content();
+ assert.equal(overlay(release.draw()), undefined, 'Release keeps the shared blur prototype dormant');
 }
 // Execute onTextLayout with matching strings and independently altered native
 // measurements. These mock coordinates exercise rejection, not phone parity.
@@ -247,176 +259,79 @@ replacement.presentationWindow.value={...window,visualActiveLineStartIndex:20,vi
  console.log('Review regressions PASS: actual metric callback rejects width/x/y/height/baseline differences; tolerance; fixed fallback height; partial missing-lookahead preserves safe blur; no geometry restores fallback; left duet excluded.');
 }
 
-// Exact independent-review counterexample, plus actual readiness expression,
-// geometry callback and source/layout invalidation guards across transitions.
+// Drive measurement, track replacement, rotation and cue readiness through the list.
 {
- const api=load('components/lyrics/native/native-shared-blur.tsx',{
- react:{createContext:value=>({value})},'react-native':{StyleSheet:{},View:'View'},'expo-blur':{},
- '@react-native-masked-view/masked-view':{},'expo-linear-gradient':{},'react-native-reanimated':{},'react/jsx-runtime':{}});
- const ts=require('typescript'),source=fs.readFileSync(path.join(__dirname,'../components/lyrics/native/native-lyrics-view.tsx'),'utf8');
- const ast=ts.createSourceFile('view.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
- let callback,readiness,trackGuard,layoutGuard;
- function visit(node){
-  if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='refreshBlurGeometry')callback=node.initializer.getText(ast);
-  if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='sharedBlurReady')readiness=node.initializer.getText(ast);
-  if(ts.isIfStatement(node)&&node.expression.getText(ast)==='previousScrollSourceKey.current !== scrollSourceKey')trackGuard=node.getText(ast);
-  if(ts.isIfStatement(node)&&node.expression.getText(ast)==='previousLayoutConfiguration.current !== layoutConfiguration')layoutGuard=node.getText(ast);
-  ts.forEachChild(node,visit);
- }visit(ast);
- let layouts=[undefined,{y:100,height:100},undefined];
- const rows=[{lead:{start:0,end:9000},backgrounds:[]},{lead:{start:1000,end:9000},backgrounds:[]},{lead:{start:20000,end:21000},backgrounds:[]}];
- const context={useCallback:fn=>fn,sharedBlurEnabled:true,measuredBlurEnabled:false,blurGeometryKey:'A:portrait',blurReadyKey:'',setBlurReadyKey:value=>{context.blurReadyKey=value;},hasBlurGeometry:api.hasBlurGeometry,blurRows:{value:[]},motionRegistry:{value:{}},batchedMotion:false,baselineMotionRegistry:{value:{}},batchRows:{value:{}},rows,flashRef:{current:{getLayout:i=>layouts[i],getFirstItemOffset:()=>0}},currentPosition:{current:0},latestWindow:{current:undefined},latestLyrics:{current:rows},latestBackgrounds:{current:[]},latestTiming:{current:{}},lyrics:[],backgrounds:[],timing:{},getPlaybackWindowState:()=>undefined};
- const refresh=vm.runInNewContext(callback,context),ready=()=>vm.runInNewContext(readiness,context);
- refresh();const w={visualActiveLineStartIndex:1,visualActiveLineEndIndex:1,focusLineIndex:1};
- const unsafe=api.sharedBlurRegion(context.blurRows.value,w,1000,0);
- assert.equal(unsafe.top,-Infinity);assert.equal(unsafe.bottom,Infinity,'unmeasured next row opens safe zone to Infinity');
- assert.equal(ready(),false,'two-sided unknown geometry restores original blur, no shared overlay');
- // Cue/seek changes cannot accidentally activate partial geometry.
- for(const index of [0,1,2,1]){api.sharedBlurRegion(context.blurRows.value,{...w,visualActiveLineStartIndex:index,visualActiveLineEndIndex:index,focusLineIndex:index},index*1000,0);assert.equal(ready(),false);}
- layouts=[{y:0,height:100},{y:100,height:100},{y:200,height:100}];refresh();assert.equal(ready(),true);
- for(const index of [0,1,2]){const region=api.sharedBlurRegion(context.blurRows.value,{...w,visualActiveLineStartIndex:index,visualActiveLineEndIndex:index,focusLineIndex:index},index*1000,0);assert(Number.isFinite(region.top)&&Number.isFinite(region.bottom),'all-valid geometry bounds every cue');}
- layouts[2]=undefined;refresh();assert.equal(ready(),false,'losing any geometry restores original blur');
- layouts[2]={y:200,height:100};refresh();assert.equal(ready(),true);
- Object.assign(context,{previousScrollSourceKey:{current:'A'},scrollSourceKey:'B',translationOnlyLayout:{current:true},previousRows:{current:null}});
- vm.runInNewContext(trackGuard,context);context.blurGeometryKey='B:portrait';assert.equal(ready(),false);assert.equal(context.blurRows.value.length,0);
- layouts=[undefined,{y:100,height:100},undefined];refresh();assert.equal(ready(),false,'new track partial geometry stays baseline');
- layouts=[{y:0,height:100},{y:100,height:100},{y:200,height:100}];refresh();assert.equal(ready(),true);
- Object.assign(context,{previousLayoutConfiguration:{current:'portrait'},layoutConfiguration:'landscape'});
- vm.runInNewContext(layoutGuard,context);context.blurGeometryKey='B:landscape';assert.equal(ready(),false);assert.equal(context.blurRows.value.length,0);
- layouts=layouts.map(r=>({y:r.y*2,height:200}));refresh();assert.equal(ready(),true,'complete rotated snapshot re-enables prototype');
- layouts[1]={y:NaN,height:200};refresh();assert.equal(ready(),false,'nonfinite geometry rejected');
- console.log('Two-sided geometry regression PASS: exact three-row counterexample, cue/seek invariance, completeness gain/loss, actual source/layout reset and recovery.');
+ const lyrics = [lyric(0, 1900), lyric(1000, 1950), lyric(2000, 2950)];
+ const view = mountNativeLyrics({ lyrics, dev: true, fast: true });
+ view.viewport();
+ view.cue(1100);
+ view.content();
+ const rows = overlay(view.draw()).props.rows;
+ const measured = view.surface.getLayout;
+ view.surface.getLayout = index => index === 1 ? measured(index) : undefined;
+ view.content();
+ assert.equal(overlay(view.draw()), undefined);
+ const window = { visualActiveLineStartIndex: 1, visualActiveLineEndIndex: 1, focusLineIndex: 1 };
+ const region = view.blur.sharedBlurRegion(rows.value, window, 1100, 0);
+ assert.equal(region.top, -Infinity);
+ assert.equal(region.bottom, Infinity);
+ for (const [time, seek] of [[100, false], [1100, true], [2100, false], [1100, true]]) {
+  view.cue(time, { seek });
+  assert.equal(overlay(view.draw()), undefined, 'Cue and seek cannot bypass missing geometry');
+ }
+ view.surface.getLayout = measured;
+ view.content();
+ for (const index of [0, 1, 2]) {
+  view.cue(index * 1000 + 100);
+  const layer = overlay(view.draw());
+  const bounds = view.blur.sharedBlurRegion(rows.value, layer.props.window.value, index * 1000 + 100, 0);
+  assert.ok(Number.isFinite(bounds.top) && Number.isFinite(bounds.bottom));
+ }
+ view.draw({ landscapeMode: true });
+ view.viewport(800);
+ assert.equal(overlay(view.draw()), undefined);
+ assert.equal(rows.value.length, 0, 'Rotation invalidates the old snapshot');
+ view.surface.getLayout = index => ({ y: index * 200, height: 200 });
+ view.content();
+ assert.ok(overlay(view.draw()));
+ view.surface.getLayout = () => ({ y: NaN, height: 200 });
+ view.content();
+ assert.equal(overlay(view.draw()), undefined, 'Nonfinite geometry cannot enable the overlay');
 }
 
-// Component lifecycle regressions: long song line 42 -> new song line 0, distant unmeasured, cue advance, seek, same geometry pending readiness
-{
-  const prog=load('components/lyrics/native/native-progressive-blur.ts',{
-   react:{createContext:value=>({value}),useMemo:fn=>fn()},'react-native-reanimated':{}});
-  const api=load('components/lyrics/native/native-shared-blur.tsx',{
-   react:{createContext:value=>({value})},'react-native':{StyleSheet:{},View:'View'},'expo-blur':{},
-   '@react-native-masked-view/masked-view':{},'expo-linear-gradient':{},'react-native-reanimated':{},'./native-progressive-blur':prog,'react/jsx-runtime':{}});
-  const ts=require('typescript'),source=fs.readFileSync(path.join(__dirname,'../components/lyrics/native/native-lyrics-view.tsx'),'utf8');
-  const ast=ts.createSourceFile('view.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-  let refreshCode, trackGuardCode, updateCode;
-  function visit(node){
-    if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='refreshBlurGeometry')refreshCode=node.initializer.getText(ast);
-    if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='updateWindow')updateCode=node.initializer.arguments[0].getText(ast);
-    if(ts.isIfStatement(node)&&node.expression.getText(ast)==='previousScrollSourceKey.current !== scrollSourceKey')trackGuardCode=node.getText(ast);
-    ts.forEachChild(node,visit);
-  }
-  visit(ast);
-
-  // Setup Song 1 (50 lines, currently at line 42, t=150000)
-  const song1Rows = Array.from({ length: 50 }, (_, i) => ({
-    lead: { start: i * 3000, end: (i + 1) * 3000 },
-    backgrounds: [],
-  }));
-  const song1Layouts = Array.from({ length: 50 }, (_, i) => i >= 40 && i <= 44 ? { y: i * 80, height: 80 } : undefined);
-  const song1Window = { visualActiveLineStartIndex: 42, visualActiveLineEndIndex: 42, focusLineIndex: 42 };
-
-  const ctx = {
-    __DEV__: false,
-    style: 'spicy',
-    useCallback: fn => fn,
-    sharedBlurEnabled: true,
-    blurGeometryKey: 'Song1:cfg',
-    blurReadyKey: 'Song1:cfg',
-    setBlurReadyKey: val => { ctx.blurReadyKey = val; },
-    blurReadyKeyRef: { current: 'Song1:cfg' },
-    blurGeometryKeyRef: { current: 'Song1:cfg' },
-    hasBlurGeometry: api.hasBlurGeometry,
-    blurRows: { value: [] },
-    motionRegistry: { value: {} }, batchedMotion: false, baselineMotionRegistry: { value: {} }, batchRows: { value: {} },
-    rows: song1Rows,
-    flashRef: { current: { getLayout: i => song1Layouts[i], getFirstItemOffset: () => 0 } },
-    previousScrollSourceKey: { current: 'Song1' },
-    scrollSourceKey: 'Song2',
-    translationOnlyLayout: { current: false },
-    currentPosition: { current: 150000 },
-    latestWindow: { current: song1Window },
-    lyrics: Array.from({ length: 20 }, (_, i) => ({ lineStartTime: i * 3000, lineEndTime: (i + 1) * 3000 })),
-    backgrounds: [],
-    timing: {},
-    getPlaybackWindowState: (time) => {
-      const idx = Math.floor(time / 3000);
-      return { visualActiveLineStartIndex: idx, visualActiveLineEndIndex: idx, focusLineIndex: idx };
-    },
-    latestLyrics: { current: [] },
-    latestBackgrounds: { current: [] },
-    latestTiming: { current: {} },
-    mounted: { current: true },
-    generation: { current: 1 },
-    active: true,
-    AppState: { currentState: 'active' },
-    reveal: 'canvas',
-    activeIndex: { current: 42 },
-    lastScrollTarget: { current: '' },
-    getAutoScrollTargetRange: () => ({ startIndex: 0 }),
-    setWindow: () => {},
-    scrollTo: () => {},
-    onActiveLineChange: () => {},
-  };
-  ctx.latestLyrics.current = ctx.lyrics;
-
-  // 1. Lifecycle transition: Song 1 at line 42 -> Song 2 at line 0 (distant unmeasured)
-  // Track guard executes: resets position, window, clears rows, invalidates ready key
-  vm.runInNewContext(trackGuardCode, ctx);
-  assert.equal(ctx.blurReadyKey, '', 'Old track ready key invalidated');
-  assert.equal(ctx.currentPosition.current, 0, 'Current position reset to 0 for new song');
-  assert.equal(ctx.latestWindow.current.visualActiveLineStartIndex, 0, 'Window reset to new song line 0');
-  assert.equal(ctx.blurRows.value.length, 0, 'Blur rows cleared on source change');
-
-  // Song 2 mounts: 20 rows, only rows 0..2 measured in FlashList
-  const song2Rows = Array.from({ length: 20 }, (_, i) => ({
-    lead: { start: i * 3000, end: (i + 1) * 3000 },
-    backgrounds: [],
-  }));
-  const song2Layouts = Array.from({ length: 20 }, (_, i) => i <= 2 ? { y: i * 80, height: 80 } : undefined);
-  ctx.rows = song2Rows;
-  ctx.flashRef.current.getLayout = i => song2Layouts[i];
-  ctx.blurGeometryKey = 'Song2:cfg';
-  ctx.blurGeometryKeyRef.current = 'Song2:cfg';
-  ctx.blurReadyKeyRef.current = ctx.blurReadyKey;
-
-  const refreshBlur = vm.runInNewContext(refreshCode, ctx);
-  refreshBlur();
-  assert.equal(ctx.blurReadyKey, 'Song2:cfg', 'Song 2 immediately activates shared blur for line 0 (no line 42 deadlock!)');
-  ctx.blurReadyKeyRef.current = ctx.blurReadyKey;
-
-  // 2. Distant unmeasured seek: user seeks to line 15 (distant rows 14..16 not yet laid out by FlashList)
-  song2Layouts[15] = undefined;
-  song2Layouts[16] = undefined;
-  ctx.currentPosition.current = 45000;
-  ctx.latestWindow.current = ctx.getPlaybackWindowState(45000);
-  refreshBlur();
-  assert.equal(ctx.blurReadyKey, '', 'Distant unmeasured row leaves readiness pending');
-  ctx.blurReadyKeyRef.current = '';
-
-  // While pending, measuredProtection safely opens to Infinity on UI thread
-  const safeOpen = prog.measuredProtection(ctx.blurRows.value, ctx.latestWindow.current, 45000);
-  assert.equal(safeOpen.top, -Infinity, 'UI thread protection safely open at top while pending');
-  assert.equal(safeOpen.bottom, Infinity, 'UI thread protection safely open at bottom while pending');
-
-  // 3. Same geometry pending readiness resolved on cue/seek:
-  // FlashList lays out row 15 & 16, snapshot reflects it, cue/seek triggers updateWindow
-  song2Layouts[15] = { y: 15 * 80, height: 80 };
-  song2Layouts[16] = { y: 16 * 80, height: 80 };
-  refreshBlur();
-  ctx.blurReadyKey = '';
-  ctx.blurReadyKeyRef.current = '';
-  ctx.update = null;
-  vm.runInNewContext(ts.transpileModule(`update = ${updateCode}`, {}).outputText, ctx);
-  const update = ctx.update;
-  // Cue advance to 45500 ms at token 1
-  update(45500, 1, false);
-  assert.equal(ctx.blurReadyKey, 'Song2:cfg', 'Cue advance recomputes localized readiness from same geometry and activates blur');
-  ctx.blurReadyKeyRef.current = ctx.blurReadyKey;
-
-  // 4. Seek change with pending readiness
-  ctx.blurReadyKey = '';
-  ctx.blurReadyKeyRef.current = '';
-  update(46000, 1, true);
-  assert.equal(ctx.blurReadyKey, 'Song2:cfg', 'Seek recomputes localized readiness and activates blur');
-
-  console.log('Component lifecycle regressions PASS: song1 line 42 -> song2 line 0, distant unmeasured safe open, cue advance, and seek readiness recovery.');
+for (const seek of [false, true]) {
+ const songs = count => Array.from({ length: count }, (_, index) => lyric(index * 3000, index * 3000 + 2900));
+ const view = mountNativeLyrics({ lyrics: songs(50), dev: true, fast: true });
+ view.draw({ style: 'spicy' });
+ view.viewport();
+ const measured = view.surface.getLayout;
+ view.surface.getLayout = index => index >= 40 && index <= 44 ? measured(index) : undefined;
+ view.cue(126100);
+ view.content();
+ const rows = overlay(view.draw()).props.rows;
+ assert.equal(view.commands.at(-1)?.index, 42, 'Old track is following line 42');
+ const commandsBeforeReplacement = view.commands.length;
+ view.state.currentTrack = { id: 'replacement', durationMs: 60000 };
+ view.state.lyrics = songs(20);
+ view.surface.getLayout = index => index <= 2 ? measured(index) : undefined;
+ view.draw();
+ assert.equal(rows.value.length, 0);
+ assert.equal(overlay(view.draw()), undefined, 'Replacement does not inherit old readiness');
+ view.content();
+ assert.equal(view.commands.at(-1)?.index, 0, 'Replacement content must scroll to line zero without a new cue');
+ assert.ok(view.commands.length > commandsBeforeReplacement, 'Replacement must publish a new scroll command');
+ assert.ok(overlay(view.draw()), 'New line zero becomes ready without a new cue');
+ view.cue(45100, { seek: true });
+ view.content();
+ assert.equal(overlay(view.draw()), undefined, 'Distant unmeasured seek falls back');
+ const window = { visualActiveLineStartIndex: 15, visualActiveLineEndIndex: 15, focusLineIndex: 15 };
+ const safe = progModule.measuredProtection(rows.value, window, 45100);
+ assert.equal(safe.top, -Infinity);
+ assert.equal(safe.bottom, Infinity);
+ view.surface.getLayout = index => index >= 16 && index <= 17 ? measured(index) : undefined;
+ view.content();
+ assert.equal(overlay(view.draw()), undefined);
+ view.cue(48100, { seek });
+ assert.ok(overlay(view.draw()), 'Cue or seek recovers readiness from the already published snapshot');
 }
+console.log('Shared blur layout, track replacement, seek and cue recovery passed through the live list.');

@@ -434,7 +434,7 @@ export function scrollOffset(card: Pick<PreparedCard, 'items'>, time: number) {
 
 /** The sung part of a line as clip rectangles: whole words, and the sung share of the word in progress. */
 function sungPath(item: PreparedLine, time: number, x: number, y: number) {
-  const path = Skia.Path.Make();
+  const path = Skia.PathBuilder.Make();
   for (const word of item.line.words) {
     const progress = wordProgress(word, time);
     if (progress <= 0) continue;
@@ -448,7 +448,7 @@ function sungPath(item: PreparedLine, time: number, x: number, y: number) {
       left -= w;
     }
   }
-  return path;
+  return path.detach();
 }
 
 function withAlpha(canvas: SkCanvas, alpha: number, draw: () => void) {

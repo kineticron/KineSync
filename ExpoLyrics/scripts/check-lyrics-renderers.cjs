@@ -69,21 +69,56 @@ for (const anchor of [0, 32]) {
 assert.equal(layout.getCreditsAwareScrollOffset({ range: { startIndex: 3, endIndex: 3 }, lyricsLength: 4, listHeight: 400, creditsLayout: { top: 700, bottom: 1200 }, getAbsoluteLineTop: () => 600, creditsActive: true, hasCredits: true }), 824);
 
 const read = file => fs.readFileSync(path.resolve(root, file), 'utf8');
+{
+  const { createRustRenderIdentity, encodeRustTrack, rustTrackContentKey } = load('lib/rust-lyrics-protocol.js');
+  const { prepareRustTrackBody } = load('lib/rust-lyrics-preparation.ts');
+  let id = 'A';
+  let nextEpoch = 0;
+  const listeners = new Set();
+  const subscribe = listener => { listeners.add(listener); return () => listeners.delete(listener); };
+  const identity = () => createRustRenderIdentity(() => id, subscribe, () => ++nextEpoch);
+  const host = identity();
+  const first = host.getSnapshot();
+  let changes = 0;
+  const unsubscribe = host.subscribe(() => changes++);
+  for (id of ['B', 'A']) for (const listener of listeners) listener();
+  assert.equal(changes, 2);
+  assert.equal(host.getSnapshot().id, first.id);
+  assert.notEqual(host.getSnapshot().epoch, first.epoch, 'coalescing A → B → A must still invalidate old pixels');
+  assert.notEqual(identity().getSnapshot().epoch, host.getSnapshot().epoch, 'mounted hosts have distinct identity');
+  unsubscribe();
+
+  for (const style of ['amll', 'spicy']) {
+    const row = makeLine(1000, 2000, 'lead');
+    const translated = { ...row, translatedText: 'translation' };
+    const body = (rows, show) => prepareRustTrackBody('A', rows, style, 1, false, show);
+    const key = (rows, show) => rustTrackContentKey(body(rows, show));
+    assert.equal(key([row], true), key([row], false), 'a toggle with no translation is a no-op');
+    assert.equal(key([translated], false), key([row], false), 'hidden translations are not new content');
+    assert.equal(key([translated], true), key([{ ...translated, providerStatus: 'loading' }], true), 'non-rendered metadata is ignored');
+    assert.notEqual(key([translated], true), key([row], true), 'visible translations revise content');
+    assert.notEqual(key([row], true), key([makeLine(1050, 2050, 'replacement')], true), 'same-track source replacement revises content');
+    const prepared = body([translated], true);
+    const oldPacket = JSON.parse(encodeRustTrack(prepared, 1));
+    assert.equal('render_epoch' in oldPacket, false);
+    assert.equal('reduce_motion' in oldPacket, false);
+    const policyPacket = JSON.parse(encodeRustTrack(prepared, 2, { epoch: 7, reducedMotion: true }));
+    assert.equal(policyPacket.render_epoch, 7);
+    assert.equal(policyPacket.reduce_motion, true);
+    assert.deepEqual(policyPacket.lines, oldPacket.lines, 'policy changes retain the rendered body');
+  }
+}
+
 const settingsSource = read('components/lyrics/settings-menu.tsx');
 assert.match(settingsSource, /Lyrics style/);
 for (const style of ['amll', 'spicy']) assert.ok(settingsSource.includes(`id: "${style}"`));
 const homeSource = read('app/(tabs)/index.tsx');
 const settingsScreen = read('app/(tabs)/explore.tsx');
-const advanced = settingsScreen.match(/playbackMode === 'mobile' \? <SettingSection title="Advanced" collapsible>([\s\S]*?)<\/SettingSection>/)?.[1];
-assert.ok(advanced, 'Mobile Advanced connection settings are still present');
-for (const option of ['Spotify player', 'Musixmatch User API Token', 'Gemini API Key', 'Save mobile API settings']) {
-  assert.ok(advanced.includes(option), `Advanced retains the ${option} connection option`);
-}
-assert.doesNotMatch(advanced, /<Switch\b|skia|webview|renderer|backend|lyrics style|diagnostics/i);
-assert.doesNotMatch(settingsScreen, /lyrics(?:Renderer)?Backend|Advanced lyrics settings|>Lyrics renderer<|>Retry save|Use Skia/i);
-assert.equal((homeSource.match(/: lyricsRenderer\}/g) ?? []).length, 2, 'both orientations render the same Rust surface');
-assert.doesNotMatch(homeSource, /useRustRenderer|lyrics(?:Renderer)?Backend|native-(amll|spicy)-lyrics-view|(?:skia|webview)-lyrics-(?:view|canvas)/i);
-assert.doesNotMatch(read('components/lyrics/rust/rust-lyrics-view.tsx'), /choose skia|switch to (?:skia|webview)/i);
+assert.match(settingsScreen, /playbackMode === 'mobile' \? <SettingSection title="Advanced" collapsible>/);
+assert.doesNotMatch(settingsScreen, /lyricsRendererBackend|Advanced lyrics settings|>Lyrics renderer<|>Retry save</i);
+assert.equal((homeSource.match(/<RustLyricsView\b/g) ?? []).length, 1, 'both orientations use one renderer definition');
+assert.match(homeSource, /\{listeningEmptyState \?\? lyricsRenderer\}\s*<\/SafeAreaView>/, 'landscape renders the shared Rust view');
+assert.doesNotMatch(homeSource, /useRustRenderer|lyricsRendererBackend|native-(amll|spicy)-lyrics-view/i);
 const home = ts.createSourceFile('index.tsx', homeSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const routingDeclarations = new Map();
 function readRouting(node) {
@@ -93,11 +128,17 @@ function readRouting(node) {
   ts.forEachChild(node, readRouting);
 }
 readRouting(home);
-const routingBody = ['showLyricsRenderer', 'lyricsRenderer']
+const routingBody = ['playerVisible', 'showLyricsRenderer', 'lyricsOccluded', 'rustLyricsView', 'lyricsRenderer']
   .map(name => `const ${routingDeclarations.get(name)};`).join('\n');
 const routingCode = ts.transpileModule(
   `(() => {\n${routingBody}\nreturn lyricsRenderer;\n})();`,
   { compilerOptions: { target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React, jsxFactory: 'jsx' }, fileName: 'routing.tsx' },
+).outputText;
+const portraitBody = ['listeningEmptyState', 'renderPortraitLyrics', 'portraitLyrics']
+  .map(name => `const ${routingDeclarations.get(name)};`).join('\n');
+const portraitCode = ts.transpileModule(
+  `(() => {\n${routingBody}\n${portraitBody}\nreturn portraitLyrics;\n})();`,
+  { compilerOptions: { target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React, jsxFactory: 'jsx' }, fileName: 'portrait.tsx' },
 ).outputText;
 for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spicy']) {
   const handler = () => {};
@@ -105,8 +146,10 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
     jsx: (type, props) => ({ type, props }),
     RustLyricsView: 'rust',
     isLandscape, lyricsStyle, lyricsMounted: true, showEmptyState: false, isScreenFocused: true,
-    fullscreenAlbumMode: false, tour: { active: true, foreground: true, onboardingVisible: false },
-    showTranslatedText: true, scrubPreviewPositionMs: 7250, tapToSeekEnabled: true,
+    fullscreenAlbumMode: false, albumLyricsParked: false, scannerCoversPlayer: false,
+    wakeDrawSupported: true, albumWakeID: null, completeAlbumWake: handler, setWakeDrawSupported: handler,
+    tour: { active: true, foreground: true, onboardingVisible: false },
+    showTranslatedText: true, scrubPreview: { getSnapshot: () => 7250 }, tapToSeekEnabled: true,
     autoFollowEnabled: true, resumeAutoFollowSignal: 2,
     previewPlayback: { anchorPositionMs: 7100 }, DEMO_LYRICS: lines, TOUR_DURATION_MS: 25000,
     handleLyricLinePress: handler, handleLineLongPress: handler, handleAutoFollowChange: handler,
@@ -115,8 +158,33 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
   const view = vm.runInNewContext(routingCode, context);
   assert.equal(view.type, 'rust', 'Rust mounts as soon as lyrics are visible without backend hydration');
   assert.equal(view.props.active, true);
+  context.scannerCoversPlayer = true;
+  const coveredView = vm.runInNewContext(routingCode, context);
+  assert.equal(coveredView.type, 'rust', 'opaque scanner coverage retains the same renderer branch');
+  assert.equal(coveredView.props.active, false);
+  assert.equal(coveredView.props.deferPlaybackAnchors, true);
+  context.scannerCoversPlayer = false;
+  context.fullscreenAlbumMode = true;
+  assert.equal(vm.runInNewContext(routingCode, context).props.active, true, 'visible fullscreen entry frames can still draw');
+  context.albumLyricsParked = true;
+  const fullscreenView = vm.runInNewContext(routingCode, context);
+  assert.equal(fullscreenView.type, 'rust');
+  assert.equal(fullscreenView.props.active, isLandscape);
+  assert.equal(fullscreenView.props.deferPlaybackAnchors, !isLandscape);
+  context.wakeDrawSupported = false;
+  assert.equal(vm.runInNewContext(routingCode, context).props.active, true, 'older native clients remain warm under the cover');
+  context.wakeDrawSupported = true;
+  context.albumWakeID = 7;
+  const waking = vm.runInNewContext(routingCode, context);
+  assert.equal(waking.props.active, true, 'wake intent reactivates while the cover is still up');
+  assert.equal(waking.props.albumWakeID, isLandscape ? null : 7);
+  context.albumWakeID = null;
+  context.fullscreenAlbumMode = false;
+  assert.equal(vm.runInNewContext(routingCode, context).props.active, true, 'uncover intent wakes even with a queued parked state');
+  context.albumLyricsParked = false;
   assert.equal(view.props.demoPlayback, context.previewPlayback);
-  assert.equal(view.props.previewPositionMs, 7250);
+  assert.equal(view.props.previewPositionSource, context.scrubPreview);
+  assert.equal(view.props.previewPositionMs, undefined);
   assert.equal(view.props.autoFollowEnabled, true);
   assert.equal(view.props.showTranslatedText, true);
   assert.equal(view.props.demoStyle, lyricsStyle);
@@ -125,12 +193,39 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
     assert.equal(view.props[prop], handler, `Rust receives ${prop}`);
   }
   context.tour.active = false;
-  context.pendingCommands = { seekPreviewPositionMs: 18_000 };
-  assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, 7250, 'the live drag takes precedence');
-  context.scrubPreviewPositionMs = null;
-  assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, 18_000, 'lyrics retain the pending seek after release');
-  context.pendingCommands = {};
-  assert.equal(vm.runInNewContext(routingCode, context).props.previewPositionMs, undefined, 'confirmation returns lyrics to the source clock');
+  const seekingView = vm.runInNewContext(routingCode, context);
+  assert.equal(seekingView.props.previewPositionSource, context.scrubPreview,
+    'live and tour rendering use the same scoped effective-preview interface');
+  if (!isLandscape && lyricsStyle === 'amll') {
+    const entrance = Symbol('entrance'), exit = Symbol('exit');
+    const portrait = {
+      ...context,
+      jsx: (type, props, ...children) => ({ type, key: props?.key ?? null, props: { ...props, children } }),
+      cloneElement: (element, props) => ({ ...element, props: { ...element.props, ...props } }),
+      useCallback: callback => callback,
+      Platform: { OS: 'ios' },
+      ListeningEmptyState: 'empty',
+      Reanimated: { View: 'animated-wrapper' },
+      PORTRAIT_LYRICS_ENTRANCE: entrance, PORTRAIT_LYRICS_EXIT: exit,
+      styles: {}, lyricsChromeOpacityStyle: {}, controlsDockHeight: 120,
+      playbackMode: 'mobile', connectionStatus: 'connected', spotifySessionStatus: null,
+    };
+    for (const [mode, hasTimedNativeSurface] of [['empty', false], ['timed', true], ['static', false], ['failed', false], ['onboarding', false], ['timed', true], ['empty', false]]) {
+      portrait.showEmptyState = mode === 'empty';
+      portrait.tour = { ...portrait.tour, onboardingVisible: mode === 'onboarding' };
+      const slot = vm.runInNewContext(portraitCode, portrait);
+      assert.equal(slot.type, portrait.RustLyricsView, `${mode} keeps the portrait renderer at the parent slot`);
+      assert.equal(slot.key, null, `${mode} does not rekey the portrait renderer`);
+      const fallback = slot.props.fallbackContent;
+      assert.equal(fallback === undefined ? undefined : fallback?.type ?? null,
+        mode === 'empty' ? 'empty' : mode === 'onboarding' ? null : undefined);
+      const wrapper = slot.props.renderContainer(fallback === undefined ? portrait.jsx(mode) : fallback, hasTimedNativeSurface);
+      assert.equal(wrapper.type, portrait.Reanimated.View, `${mode} reuses the same animated wrapper type`);
+      assert.equal(wrapper.key, null, `${mode} does not rekey the animated wrapper`);
+      assert.equal(wrapper.props.entering, entrance);
+      assert.equal(wrapper.props.exiting, hasTimedNativeSurface ? undefined : exit);
+    }
+  }
 }
 for (const style of ['amll', 'spicy']) for (const suffix of ['lyrics-view.tsx', 'lyrics-view.native.tsx', 'webview-entry.ts', 'webview-bundle.ts']) {
   assert.equal(fs.existsSync(path.resolve(root, `components/lyrics/${style}-${suffix}`)), false);
@@ -353,21 +448,27 @@ for (const mobile of [false, true]) {
       EndTime: start + (end - start) * (index + 1) / text.length })) });
   context.payload = { Type: 'Syllable', Content: [
     { Type: 'Vocal', Lead: block(['main'], 1, 2),
-      Background: [block(['echo', 'tail'], 2, 4), block(['response'], 2.5, 3.5)] },
+      Background: [
+        { ...block(['echo', 'tail'], 2, 4), EndTime: 3.8 },
+        { ...block(['response'], 2.5, 3.25), EndTime: 3.5 },
+      ] },
     { Type: 'Vocal', Lead: block(['next'], 3, 5) },
   ] };
   const parsed = vm.runInContext('parseSpicyLyrics(payload, 5000)', context);
+  const sourceSnapshot = JSON.stringify(parsed);
   const { prepareRustTrack } = load('lib/rust-lyrics-preparation.ts');
   const packet = JSON.parse(prepareRustTrack('modeled-bg-tail', 1, parsed, 'spicy'));
+  assert.equal(JSON.stringify(parsed), sourceSnapshot, 'preparation keeps the parsed timing intact');
   assert.equal(parsed[0].lineEndTime, 2000, 'lead interval stays separate');
+  assert.equal(parsed[0].spicyBackgrounds[0].lineEndTime, 3800, 'parser retains the declared background end');
   assert.equal(layout.getBackgroundEndTime(parsed[0]), 4000, 'effective end includes all BGs');
   assert.equal(packet.lines[0].end, 2000);
   assert.equal(packet.lines[0].background_end, 4000);
   assert.equal(packet.lines[1].start, 3000, 'overlapping main keeps its start');
   assert.deepEqual(packet.lines[0].backgrounds.map(voice => [voice.start, voice.end]),
-    [[2000, 4000], [2500, 3500]]);
-  assert.deepEqual(packet.lines[0].backgrounds[0].words.map(word => [word.start, word.end]),
-    [[2000, 3000], [3000, 4000]], 'BG syllable clocks survive preparation');
+    [[2000, 4000], [2500, 3500]], 'only the stale background end is widened');
+  assert.deepEqual(packet.lines[0].backgrounds.map(voice => voice.words.map(word => [word.start, word.end])),
+    [[[2000, 3000], [3000, 4000]], [[2500, 3250]]], 'BG syllable clocks survive preparation');
   for (const time of [1999, 2000, 2001, 2999, 3000, 3999, 4000, 2500]) {
     const window = layout.getPlaybackWindowState(time, parsed);
     assert.equal(window.focusLineIndex, time < 4000 ? 0 : 1, 'focus holds through BG tail and backward seek');

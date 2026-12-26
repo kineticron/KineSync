@@ -127,11 +127,11 @@ FRAME_DEBUG_FN(jstring, lastError)(JNIEnv *env, jobject) {
 
 #else
 FRAME_FN(fillFrameState)(JNIEnv *env, jobject, jlong p, jdoubleArray out) {
-  constexpr jsize slotCount = 2;
+  constexpr jsize slotCount = 3;
   if (!p || !out || env->GetArrayLength(out) < slotCount) return JNI_FALSE;
   KRMetrics m{};
   if (kr_metrics(owner(p)->handle, &m) < 0) return JNI_FALSE;
-  const double v[] = {(double)m.animating, m.next_cue_native_ms};
+  const double v[] = {(double)m.animating, m.next_cue_native_ms, (double)m.generation};
   env->SetDoubleArrayRegion(out, 0, slotCount, v);
   return JNI_TRUE;
 }

@@ -8227,6 +8227,58 @@ async function previewQQDirectSearchCandidates(track) {
 // This file is evaluated by ../index.js in a shared compatibility context.
 // Keep behavior changes deliberate; most code here was moved verbatim from src/lyricsService.js.
 
+function neteaseNameVariants(entry, fallback = "") {
+  const names = [
+    entry?.name || entry?.title || fallback,
+    ...(Array.isArray(entry?.transNames) ? entry.transNames : []),
+    ...(Array.isArray(entry?.alias) ? entry.alias : []),
+  ];
+  return [...new Set(names.filter(name => typeof name === "string").map(name => name.trim()).filter(Boolean))];
+}
+
+function neteaseCrossScriptDurationMatch(track, song, title, artist, durationMs) {
+  // A provider-declared exact title translation can bridge an untransliterated
+  // primary artist, but duration must be present and within 2.5 seconds.
+  if (!(Number.isFinite(track.durationMs) && track.durationMs > 0 && Number.isFinite(durationMs) && durationMs > 0) || Math.abs(track.durationMs - durationMs) > 2500) return false;
+  if (!normalizeText(track.title) || normalizeText(track.title) !== normalizeText(title)) return false;
+  if (title === String(song?.name || song?.title || "").trim()) return false;
+  const queryPrimary = getPrimaryArtistName(track.artist);
+  const candidatePrimary = getPrimaryArtistName(artist);
+  const latinOnly = value => /[a-z]/i.test(value) && !/[^\p{Script=Latin}\P{L}]/u.test(value);
+  const nonLatinOnly = value => /\p{L}/u.test(value) && !/\p{Script=Latin}/u.test(value);
+  if (!((latinOnly(queryPrimary) && nonLatinOnly(candidatePrimary)) ||
+    (nonLatinOnly(queryPrimary) && latinOnly(candidatePrimary)))) return false;
+  return isLikelySameTrack(track, title, track.artist, durationMs);
+}
+
+function matchNeteaseSong(track, song) {
+  const titles = neteaseNameVariants(song);
+  const artists = Array.isArray(song?.artists) ? song.artists : Array.isArray(song?.ar) ? song.ar : [];
+  // Keep each artist's alternatives together rather than combining unrelated songs.
+  // Pick the best spelling for each credited artist using the existing overlap metric.
+  const canonicalArtist = artists.length
+    ? artists.map(entry => entry?.name || "").join(", ")
+    : String(song?.artist || "").trim();
+  const translatedArtist = artists.map(entry => neteaseNameVariants(entry)
+    .sort((a, b) => getBestArtistOverlap(track.artist, b) - getBestArtistOverlap(track.artist, a))[0] || "")
+    .join(", ");
+  const artistVariants = [...new Set([canonicalArtist, translatedArtist].filter(Boolean))];
+  if (!artistVariants.length) artistVariants.push("");
+  const durationMs = Number(song?.duration || song?.dt || 0);
+  let best = null;
+  for (const title of titles) {
+    for (const artist of artistVariants) {
+      const score = scoreCandidate(track, title, artist) + scoreDurationBonus(track, title, artist, durationMs);
+      const likely = isLikelySameTrack(track, title, artist, durationMs) || neteaseCrossScriptDurationMatch(track, song, title, artist, durationMs);
+      // A high scoring but invalid spelling must not hide a valid translation.
+      if (!best || (likely && !best.likely) || (likely === best.likely && score > best.score)) {
+        best = { song, title, artist, durationMs, score, likely };
+      }
+    }
+  }
+  return best || { song, title: "", artist: canonicalArtist, durationMs, score: 0, likely: false };
+}
+
 async function fetchFromNetease(track, { spotifyAccessToken = "" } = {}) {
   track = await resolveLyricsTrackMetadata(track, lyricsTextMatchFields, { spotifyAccessToken });
   if (!track.title?.trim() || !track.artist?.trim()) return null;
@@ -8249,19 +8301,9 @@ async function fetchFromNetease(track, { spotifyAccessToken = "" } = {}) {
     seen.add(id);
     deduped.push(song);
   }
-  const ranked = deduped.map(song => {
-    const title = String(song?.name || song?.title || "").trim();
-    const artist = Array.isArray(song?.artists)
-      ? song.artists.map(entry => entry?.name || "").join(" ")
-      : String(song?.artist || "").trim();
-    let score = scoreCandidate(track, title, artist);
-    const durationMs = Number(song?.duration || song?.dt || 0);
-    score += scoreDurationBonus(track, title, artist, durationMs);
-    return { song, score, title, artist, durationMs };
-  }).sort((a, b) => b.score - a.score);
-  const likely = ranked.filter(candidate => isLikelySameTrack(
-    track, candidate.title, candidate.artist, candidate.durationMs,
-  )).sort((left, right) => compareCandidateMatchQuality(track, left, right)).slice(0, 8);
+  const ranked = deduped.map(song => matchNeteaseSong(track, song));
+  const likely = ranked.filter(candidate => candidate.likely)
+    .sort((left, right) => compareCandidateMatchQuality(track, left, right)).slice(0, 8);
   const lyricResults = createRankedProbePool(likely, 4, async candidate => {
     try {
       const payload = await fetchNeteaseLyricsJson(candidate.song.id, { timeoutMs: 10_000 });
@@ -8917,14 +8959,8 @@ async function previewNeteaseSearchCandidates(track) {
   }
 
   return deduped
-    .map((song) => {
-      const title = String(song?.name || song?.title || "").trim();
-      const artist = Array.isArray(song?.artists)
-        ? song.artists.map((entry) => entry?.name || "").join(" ")
-        : String(song?.artist || "").trim();
-      let score = scoreCandidate(track, title, artist);
-      const durationMs = Number(song?.duration || song?.dt || 0);
-      score += scoreDurationBonus(track, title, artist, durationMs);
+    .map(song => {
+      const { title, artist, score, durationMs } = matchNeteaseSong(track, song);
       return { title, artist, score, durationMs, songId: Number(song?.id || 0) };
     })
     .sort((a, b) => b.score - a.score);
@@ -10004,12 +10040,16 @@ async function fetchFromLrcRed(track, { spotifyAccessToken = "" } = {}) {
         if (!/^\s*(?:<\?xml\b[^?]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<(?:(?:\w+):)?tt\b/i.test(content) || !/<(?:p|span)\b[^>]*\bbegin\s*=/i.test(content)) return null;
         const timings = [...content.matchAll(/\b(?:begin|end)\s*=\s*["']([^"']+)["']/gi)];
         if (!timings.some(match => parseTtmlTimeExpression(match[1]) > 0)) return null;
-        const parsed = typeof __DEV__ !== 'undefined' && __DEV__ && trace && arrivalDiagnostics ? arrivalDiagnostics.arrivalSpan(trace, 0, 'parser', () => parseTtmlToLyrics(content)) : parseTtmlToLyrics(content);
+        const parseCandidateTtml = () => {
+          const parsed = parseTtmlToLyrics(content);
+          // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
+          if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
+            Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
+          }
+          return parsed;
+        };
+        const parsed = typeof __DEV__ !== 'undefined' && __DEV__ && trace && arrivalDiagnostics ? arrivalDiagnostics.arrivalSpan(trace, 0, 'parser', parseCandidateTtml) : parseCandidateTtml();
         if (typeof __DEV__ !== 'undefined' && __DEV__ && trace && parsed.lyrics) arrivalDiagnostics?.linkArrival(parsed.lyrics, trace);
-        // Some TTML may omit the lrc.red namespace. The fetch itself identifies the format.
-        if (!parsed.metadata?.ttml?.parentheticalBackgroundResolved) {
-          Object.assign(parsed, parseTtmlToLyrics(content, { resolveParentheticalBackground: true }));
-        }
         if (!parsed.lyrics?.some(line => Number(line.lineEndTime) > Number(line.lineStartTime))) return null;
         const ttmlTrack = extractTtmlMetadata(content);
         const textIdentityMatch = recordingIdentityMatches(matchTrack, {
@@ -13761,11 +13801,30 @@ function mergeCensorshipSyllablesInLyrics(lyrics) {
 
 function extractParenthesisToBackground(lyrics) {
   if (!Array.isArray(lyrics)) return lyrics;
+  const { attachWholeBackgroundLines, extractWholeParentheticalBackground,
+    markLiteralBackgroundParentheses, resolveTtmlTranslationLanes } = require("../../DesktopBridge/src/lyricsTtmlTranslations");
   const processedLyrics = [];
-  let previousLine = null;
+  const wholeLines = new Set();
 
-  for (let i = 0; i < lyrics.length; i++) {
-    const line = lyrics[i];
+  for (const line of lyrics) {
+    const wholeBackground = !line.backgroundSyllables?.length && !line.spicyBackgrounds?.length
+      ? extractWholeParentheticalBackground(line.syllables || [], appendBackgroundGroupSeparator) : null;
+    if (wholeBackground) {
+      line.syllables = [];
+      line.backgroundSyllables = wholeBackground.syllables;
+      const { backgroundText: translation } = resolveTtmlTranslationLanes(
+        line, String(line.translatedText || ""), wholeBackground.count,
+      );
+      if (translation) {
+        line.backgroundTranslatedText = [line.backgroundTranslatedText, translation].filter(Boolean).join(" ");
+      }
+      delete line.translatedText;
+      const marked = markLiteralBackgroundParentheses(line);
+      wholeLines.add(marked);
+      processedLyrics.push(marked);
+      continue;
+    }
+    mergeCensorshipSyllablesInLyrics([line]);
     const newSyllables = [];
     const bgSyllables = [];
     let inParen = false;
@@ -13852,31 +13911,25 @@ function extractParenthesisToBackground(lyrics) {
       (syl) => String(syl.text || "").trim().length > 0,
     );
 
-    if (cleanedLead.length === 0 && bgSyllables.length > 0) {
-      if (previousLine) {
-        mergeBackgroundSyllablesIntoLine(previousLine, bgSyllables);
-        previousLine.lineEndTime = Math.max(
-          previousLine.lineEndTime || 0,
-          line.lineEndTime || 0,
-        );
-      } else {
-        line.syllables = [];
-        line.backgroundSyllables = bgSyllables;
-        processedLyrics.push(line);
-        previousLine = line;
-      }
-    } else {
-      line.syllables = cleanedLead;
-      if (bgSyllables.length > 0) {
-        mergeBackgroundSyllablesIntoLine(line, bgSyllables);
-      }
-      processedLyrics.push(line);
-      previousLine = line;
-    }
+    line.syllables = cleanedLead;
+    mergeBackgroundSyllablesIntoLine(line, bgSyllables);
+    if (line.syllables.length || line.backgroundSyllables?.length) processedLyrics.push(line);
   }
-  return processedLyrics.filter(
-    (line) => line?.syllables?.length || line?.backgroundSyllables?.length,
-  );
+  const attached = attachWholeBackgroundLines(processedLyrics, wholeLines);
+  const translations = new Map();
+  for (const { index, before, line } of attached.attachments) {
+    if (!line.backgroundTranslatedText) continue;
+    if (!translations.has(index)) translations.set(index, { before: [], after: [] });
+    translations.get(index)[before ? "before" : "after"].push(line.backgroundTranslatedText);
+  }
+  for (const [index, { before, after }] of translations) {
+    const target = attached.lyrics[index];
+    target.backgroundTranslatedText = [...before, target.backgroundTranslatedText, ...after].filter(Boolean).join(" ");
+  }
+  for (const { index } of attached.attachments) {
+    attached.lyrics[index] = markLiteralBackgroundParentheses(attached.lyrics[index]);
+  }
+  return attached.lyrics;
 }
 
 async function finalizeFetchedLyricsResult(result) {
@@ -13891,9 +13944,10 @@ async function finalizeFetchedLyricsResult(result) {
 
   if (result.lyrics?.length) {
     const source = String(result.source || "").toLowerCase();
-    mergeCensorshipSyllablesInLyrics(result.lyrics);
     if (!isSpicyKaraokeSource(result.source) && !source.includes("local-vault")) {
       result.lyrics = extractParenthesisToBackground(result.lyrics);
+    } else {
+      mergeCensorshipSyllablesInLyrics(result.lyrics);
     }
   }
   return result;

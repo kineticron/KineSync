@@ -13,13 +13,15 @@ import {
   Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
+  // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- Loom needs the native pager and nested page responders directly for scrollTo and animated scroll events.
+  ScrollView,
   Platform,
   StyleSheet,
   Text,
   View,
   useWindowDimensions,
 } from "react-native";
-import { GestureHandlerRootView, ScrollView as GestureScrollView } from "react-native-gesture-handler";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Reanimated, {
   Extrapolation,
   interpolate,
@@ -42,7 +44,7 @@ import {
   isValidBridgeKey,
   parseBridgeWebSocketUrl,
 } from "@/lib/network";
-import { useSpotifySessionStore } from "@/store/spotify-session-store";
+import { cancelSpotifyLogin, useSpotifySessionStore } from "@/store/spotify-session-store";
 import { usePlaybackStore } from "@/store/playback-store";
 import { saveBridgeSettings, type BridgeSettings } from "@/lib/bridge-settings";
 import { saveMobileLyricsSettings } from "@/lib/mobile-lyrics-settings";
@@ -55,7 +57,7 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { MotionPressable as Pressable } from "@/components/ui/motion-pressable";
 import { Design } from "@/constants/design";
 
-const AnimatedGestureScrollView = Reanimated.createAnimatedComponent(GestureScrollView);
+const AnimatedScrollView = Reanimated.createAnimatedComponent(ScrollView);
 
 function inferDefaultBridgeUrl() {
   const configuredBridgeUrl =
@@ -194,7 +196,7 @@ function StepPage({
   }, [index, itemWidth]);
 
   return (
-    <GestureScrollView
+    <ScrollView
       style={{ width: itemWidth }}
       aria-hidden={!active}
       accessibilityElementsHidden={!active}
@@ -214,7 +216,7 @@ function StepPage({
       <Reanimated.View style={[styles.pageInner, landscape && styles.pageInnerLandscape, animatedStyle]}>
         {children}
       </Reanimated.View>
-    </GestureScrollView>
+    </ScrollView>
   );
 }
 
@@ -296,8 +298,11 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const setPlaybackModeStore = usePlaybackStore((s) => s.setPlaybackMode);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
+  const closeSpotifyLogin = useCallback(() => {
+    if (cancelSpotifyLogin()) setLoginOpen(false);
+  }, []);
   const completeSpotifySignIn = useCallback(() => {
-    if (spotifyLoginCompletedRef.current) return;
+    if (useSpotifySessionStore.getState().loginCommitting || spotifyLoginCompletedRef.current) return;
     spotifyLoginCompletedRef.current = true;
     setSpotifySignedIn(true);
     setLoginOpen(false);
@@ -399,6 +404,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const setupSaving = useRef(false);
   useEffect(() => () => { setupGeneration.current++; }, []);
   const selectPlaybackMode = useCallback((mode: "unset" | "desktop" | "phone") => {
+    if (!cancelSpotifyLogin()) return;
     setupGeneration.current++;
     setupSaving.current = false;
     closeScanner();
@@ -482,7 +488,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
       <View style={styles.container}>
         <SetupBackground />
 
-        <AnimatedGestureScrollView
+        <AnimatedScrollView
           ref={scrollRef}
           horizontal
           pagingEnabled
@@ -691,7 +697,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
               </View>
             </StepPage>
           ))}
-        </AnimatedGestureScrollView>
+        </AnimatedScrollView>
 
         <View style={[styles.footer, { paddingBottom: insets.bottom + (landscape ? 10 : 16), paddingLeft: insets.left + 22, paddingRight: insets.right + 22 }]}>
           <LinearGradient
@@ -724,7 +730,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
         {/* Spotify sign-in — cookies are shared with the background player */}
         <SpotifyLoginModal
           visible={loginOpen}
-          onClose={() => setLoginOpen(false)}
+          onClose={closeSpotifyLogin}
           onMessage={({ nativeEvent }) => {
             if (!isTrustedSpotifyWebViewMessageUrl(nativeEvent.url || ""))
               return;

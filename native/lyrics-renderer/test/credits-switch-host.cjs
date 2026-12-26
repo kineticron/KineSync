@@ -1,4 +1,4 @@
-/* Narrow no-dependency host check for machines without the crate toolchain.
+/* Isolated Rust host harness. Production functions are spliced from source into fixture types.
  * Compiles production motion, mapping, replacement and frame-preparation code
  * against synthetic scene/font/GPU stand-ins. Does not test shaped pixels or
  * profile hit rectangles. The full crate regression covers those CPU scenes. */

@@ -38,6 +38,9 @@ on:
         type: string
         default: routine
 
+env:
+  RELEASE_MARKETING_VERSION: '1.3.2'
+
 permissions:
   contents: read
 
@@ -50,19 +53,53 @@ defaults:
     shell: bash
 
 jobs:
-  build-android-apk:
-    name: Build signed Android APK
+  prepare-android-matrix:
+    name: Plan Android ABI builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      abis: ${{ steps.plan.outputs.abis }}
+      abi_list: ${{ steps.plan.outputs.abi_list }}
+      primary_abi: ${{ steps.plan.outputs.primary_abi }}
+    steps:
+      - name: Select Android ABIs
+        id: plan
+        env:
+          BUILD_ARCHITECTURE: ${{ inputs.architecture || 'universal' }}
+        run: |
+          set -euo pipefail
+          case "${BUILD_ARCHITECTURE}" in
+            universal)
+              echo 'abis=["armeabi-v7a","arm64-v8a","x86","x86_64"]' >> "$GITHUB_OUTPUT"
+              echo 'abi_list=armeabi-v7a,arm64-v8a,x86,x86_64' >> "$GITHUB_OUTPUT"
+              echo 'primary_abi=arm64-v8a' >> "$GITHUB_OUTPUT"
+              ;;
+            arm64-v8a|x86_64|x86)
+              echo "abis=[\"${BUILD_ARCHITECTURE}\"]" >> "$GITHUB_OUTPUT"
+              echo "abi_list=${BUILD_ARCHITECTURE}" >> "$GITHUB_OUTPUT"
+              echo "primary_abi=${BUILD_ARCHITECTURE}" >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "Unsupported Android architecture: ${BUILD_ARCHITECTURE}" >&2; exit 2 ;;
+          esac
+
+  build-android-abi:
+    name: Build Android ABI (${{ matrix.abi }})
+    needs: prepare-android-matrix
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        abi: ${{ fromJSON(needs.prepare-android-matrix.outputs.abis) }}
     env:
+      KINESYNC_BUILD_KIND: ${{ inputs.build_variant == 'development' && 'development' || 'release' }}
       CACHE_MODE: ${{ inputs.cache_mode || 'normal' }}
       CACHE_EPOCH: ${{ inputs.cache_epoch || 'routine' }}
       RUST_ANDROID_TOOLCHAIN: "1.97.0"
       RUST_ANDROID_PROFILE: release
-      KINESYNC_BUILD_KIND: ${{ inputs.build_variant == 'development' && 'development' || 'release' }}
-      RELEASE_MARKETING_VERSION: '1.3.0'
       RUST_ANDROID_PLATFORM: "24"
       RUST_ANDROID_CARGO_NDK: "4.1.2"
+      RUST_ANDROID_ABIS: ${{ matrix.abi }}
       RUST_CACHE_WITHIN_BUDGET: 'false'
 
     steps:
@@ -80,7 +117,7 @@ jobs:
             normal) echo "CACHE_EPOCH=routine" >> "$GITHUB_ENV" ;;
             cold|warm)
               if [[ ! "$CACHE_EPOCH" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$ || "$CACHE_EPOCH" == routine ]]; then
-                echo 'Cold and warm runs require an epoch of 1–40 letters, digits, underscores or dashes, starting with a letter or digit and distinct from routine.' >&2
+                echo 'Cold and warm runs require an epoch of 1â€“40 letters, digits, underscores or dashes, starting with a letter or digit and distinct from routine.' >&2
                 exit 2
               fi
               ;;
@@ -107,18 +144,13 @@ jobs:
           java-version: "17"
 
       - name: Setup Android NDK and Rust
-        env:
-          BUILD_ARCHITECTURE: ${{ inputs.architecture || 'universal' }}
         run: |
           set -euo pipefail
-          case "${BUILD_ARCHITECTURE}" in
-            universal) abis=armeabi-v7a,arm64-v8a,x86,x86_64 ;;
-            arm64-v8a|x86_64|x86) abis="${BUILD_ARCHITECTURE}" ;;
-            *) echo "Unsupported Android architecture: ${BUILD_ARCHITECTURE}" >&2; exit 2 ;;
-          esac
-          echo "RUST_ANDROID_ABIS=${abis}" >> "$GITHUB_ENV"
           # Use the same NDK as the installed React Native Gradle plugin.
           ndk_version=$(node -e 'const fs = require("fs"); const source = fs.readFileSync("ExpoLyrics/node_modules/react-native/gradle/libs.versions.toml", "utf8"); const match = source.match(/^ndkVersion\s*=\s*"([0-9.]+)"/m); if (!match) throw new Error("React Native NDK version not found"); process.stdout.write(match[1]);')
+          # Pre-install the CMake version required by Loom/ReactAndroid so Hermes
+          # does not invoke sdkmanager mid-build.
+          cmake_version=$(node -e 'const fs = require("fs"); const path = "ExpoLyrics/node_modules/react-native-loom/src/ReactAndroid/build.gradle.kts"; const source = fs.readFileSync(path, "utf8"); const match = source.match(/val\s+cmakeVersion\s*=\s*System\.getenv\("CMAKE_VERSION"\)\s*\?:\s*"([0-9.]+)"/); if (!match) throw new Error("Loom ReactAndroid cmakeVersion not found"); process.stdout.write(match[1]);')
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [[ -z "${sdk_root}" ]]; then
             echo 'ANDROID_HOME/ANDROID_SDK_ROOT is required.' >&2
@@ -126,11 +158,12 @@ jobs:
           fi
           sdkmanager_bin="$(command -v sdkmanager || true)"
           if [[ -z "${sdkmanager_bin}" ]]; then sdkmanager_bin="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"; fi
-          "${sdkmanager_bin}" --install "ndk;${ndk_version}"
+          "${sdkmanager_bin}" --install "ndk;${ndk_version}" "cmake;${cmake_version}"
           ndk_home="${sdk_root}/ndk/${ndk_version}"
           rustup toolchain install "$RUST_ANDROID_TOOLCHAIN" --profile minimal
           {
             echo "ANDROID_NDK_HOME=$ndk_home"
+            echo "CMAKE_VERSION=$cmake_version"
             echo "CARGO_HOME=$RUNNER_TEMP/kinesync-android-cargo"
             echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/native/lyrics-renderer/target"
             echo "KINESYNC_ORIGINAL_INCREMENTAL=${CARGO_INCREMENTAL:-}"
@@ -146,7 +179,7 @@ jobs:
           ndk_identity=$( (cat "$ANDROID_NDK_HOME/source.properties" && "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version) | sha256sum | cut -d' ' -f1 )
           rust_host=$(rustc "+$RUST_ANDROID_TOOLCHAIN" -vV | sha256sum | cut -d' ' -f1)
           rust_inputs=$(sha256sum scripts/build-rust-lyrics-android.sh | cut -d' ' -f1)
-          echo "rust_prefix=android-rust-v1-${CACHE_EPOCH}-${rust_inputs}" >> "$GITHUB_OUTPUT"
+          echo "rust_prefix=android-rust-v1-${CACHE_EPOCH}-${rust_inputs}-${RUST_ANDROID_ABIS}" >> "$GITHUB_OUTPUT"
           echo "RUST_ANDROID_NDK_ID=$ndk_identity" >> "$GITHUB_ENV"
           echo "key=cargo-ndk-v1-${RUNNER_OS}-${RUNNER_ARCH}-${CACHE_EPOCH}-${RUST_ANDROID_CARGO_NDK}-${rust_host}" >> "$GITHUB_OUTPUT"
 
@@ -264,85 +297,19 @@ jobs:
         if: steps.gradle.outcome != 'skipped' && (steps.gradle.outcome != 'success' || steps.gradle.outputs.cache-matched-key == '')
         run: rm -rf -- "${GRADLE_USER_HOME:?}/caches/modules-2" "$GRADLE_USER_HOME/wrapper/dists"
 
-      - name: Configure release signing and version
+      - name: Build single-ABI Android APK
         working-directory: ExpoLyrics
         env:
           BUILD_VARIANT: ${{ inputs.build_variant || 'release' }}
-          BUILD_ARCHITECTURE: ${{ inputs.architecture || 'universal' }}
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "${name} must be configured as a repository secret." >&2
-              exit 1
-            fi
-          done
-
-          key_store_path="${PWD}/android/app/release.keystore"
-          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${key_store_path}"
-          chmod 600 "${key_store_path}"
-          if [[ ! -s "${key_store_path}" ]]; then
-            echo "ANDROID_KEYSTORE_BASE64 did not produce a keystore." >&2
-            exit 1
-          fi
-          keytool -list -keystore "${key_store_path}" \
-            -storepass "${ANDROID_KEYSTORE_PASSWORD}" \
-            -alias "${ANDROID_KEY_ALIAS}" >/dev/null
-
-          # expo prebuild intentionally removes the public debug-key fallback
-          # from release builds. Add an explicit CI signing config and connect
-          # it to release without committing secrets or generated native code.
+          # Set Android versionCode without exposing release signing secrets to
+          # parallel compile jobs. Signing and verification run once in the
+          # packaging job after all ABIs complete.
           node <<'NODE'
           const fs = require('fs');
           const file = 'android/app/build.gradle';
-          let source = fs.readFileSync(file, 'utf8');
-          const signingStart = source.indexOf('    signingConfigs {');
-          const buildTypesStart = source.indexOf('    buildTypes {', signingStart);
-          if (signingStart < 0 || buildTypesStart < 0) {
-            throw new Error('Could not locate Android signing/buildTypes blocks');
-          }
-          const signingBlock = source.slice(signingStart, buildTypesStart);
-          if (!signingBlock.includes('signingConfigs.release')) {
-            const close = signingBlock.lastIndexOf('    }');
-            if (close < 0) throw new Error('Could not locate signingConfigs closing brace');
-            const releaseConfig = [
-              '        release {',
-              '            storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))',
-              '            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")',
-              '            keyAlias System.getenv("ANDROID_KEY_ALIAS")',
-              '            keyPassword System.getenv("ANDROID_KEY_PASSWORD")',
-              '        }',
-              '',
-            ].join('\n');
-            source = source.slice(0, signingStart) +
-              signingBlock.slice(0, close) + releaseConfig +
-              signingBlock.slice(close) + source.slice(buildTypesStart);
-          }
-          // Recalculate this index because adding signingConfigs.release
-          // changes the source length.
-          const currentBuildTypesStart = source.indexOf('    buildTypes {');
-          const releaseStart = source.indexOf('        release {', currentBuildTypesStart);
-          if (releaseStart < 0) throw new Error('Could not locate release build type');
-          const releaseBodyStart = releaseStart + '        release {'.length;
-          if (!source.slice(releaseBodyStart, source.indexOf('\n        }', releaseBodyStart)).includes('signingConfig signingConfigs.release')) {
-            source = source.slice(0, releaseBodyStart) +
-              '\n            signingConfig signingConfigs.release' +
-              source.slice(releaseBodyStart);
-          }
-          // Sign the development client with the same certificate/package so
-          // adb install -r can preserve existing Spotify cookies and settings.
-          if (process.env.BUILD_VARIANT === 'development') {
-            const debugStart = source.indexOf('        debug {', currentBuildTypesStart);
-            const debugEnd = source.indexOf('\n        }', debugStart);
-            if (debugStart < 0 || debugEnd < 0) throw new Error('Could not locate debug build type');
-            const debugBlock = source.slice(debugStart, debugEnd);
-            if (!debugBlock.includes('signingConfig signingConfigs.debug')) throw new Error('Unexpected debug signing configuration');
-            source = source.slice(0, debugStart) + debugBlock.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release') + source.slice(debugEnd);
-          }
+          const source = fs.readFileSync(file, 'utf8');
           const runNumber = Number(process.env.GITHUB_RUN_NUMBER);
           if (!/^[1-9]\d*$/.test(process.env.GITHUB_RUN_NUMBER) || !Number.isSafeInteger(runNumber)) {
             throw new Error('Invalid GITHUB_RUN_NUMBER');
@@ -361,43 +328,334 @@ jobs:
           console.log(`Configured Android versionName ${versionName} and versionCode ${versionCode}`);
           NODE
 
-          export ANDROID_KEYSTORE_PATH="${key_store_path}"
-          # Gradle must run with android/ as its project directory. Calling the
-          # wrapper from ExpoLyrics/ alone leaves Gradle looking for settings
-          # files in the wrong directory.
-          # Packaging the universal APK needs more than Expo's default 2 GB heap.
-          # Limit workers so native compilation leaves memory for the JVM.
+          # Gradle must run with android/ as its project directory.
+          # Run one native module at a time (--max-workers=1) so Hermes LTO and
+          # other C++ modules do not contend for memory, while Ninja/CMake use
+          # all runner CPUs for the active ABI.
           if [[ "${BUILD_VARIANT}" == "development" ]]; then
             gradle_task=assembleDebug
-            apk_path=android/app/build/outputs/apk/debug/app-debug.apk
+            gradle_args=()
           else
             gradle_task=assembleRelease
+            # RN otherwise embeds each runner's IP in resources.arsc, breaking
+            # byte-identical shared resources across the ABI APKs.
+            gradle_args=("-PreactNativeDevServerIp=localhost")
+          fi
+          export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          echo "=== Gradle start $(date -u +%Y-%m-%dT%H:%M:%SZ) abi=${RUST_ANDROID_ABIS} cpus=${CMAKE_BUILD_PARALLEL_LEVEL} ==="
+          free -h
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          (cd android && ./gradlew --no-daemon --stacktrace --max-workers=1 \
+            '-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g' \
+            "-PreactNativeArchitectures=${RUST_ANDROID_ABIS}" "${gradle_args[@]}" "${gradle_task}")
+          echo "=== Gradle end $(date -u +%Y-%m-%dT%H:%M:%SZ) abi=${RUST_ANDROID_ABIS} ==="
+          free -h
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          if [[ "${BUILD_VARIANT}" == "development" ]]; then
+            apk_path=android/app/build/outputs/apk/debug/app-debug.apk
+          elif [[ -s android/app/build/outputs/apk/release/app-release-unsigned.apk ]]; then
+            apk_path=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          else
             apk_path=android/app/build/outputs/apk/release/app-release.apk
           fi
-          # Keep Gradle's ABI set identical to the archives built above.
-          architecture_args=("-PreactNativeArchitectures=${RUST_ANDROID_ABIS}")
-          (cd android && ./gradlew --no-daemon --stacktrace --max-workers=2 \
-            '-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g' "${architecture_args[@]}" "${gradle_task}")
-          cp "${apk_path}" KineSync-Android.apk
-          if [[ ! -s KineSync-Android.apk ]]; then
-            echo "Gradle did not produce an APK." >&2
+          out_apk="KineSync-Android-${RUST_ANDROID_ABIS}.apk"
+          if [[ ! -s "${apk_path}" ]]; then
+            echo "Gradle did not produce an APK at ${apk_path}." >&2
             exit 1
           fi
-          # Verify both the ZIP structure and the cryptographic signature.
-          unzip -t KineSync-Android.apk >/dev/null
+          cp "${apk_path}" "${out_apk}"
+          unzip -t "${out_apk}" >/dev/null
+
+      - name: Upload per-ABI APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-abi-${{ matrix.abi }}
+          path: ExpoLyrics/KineSync-Android-${{ matrix.abi }}.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Stage caches from primary ABI
+        id: stage_caches
+        if: success() && matrix.abi == needs.prepare-android-matrix.outputs.primary_abi
+        continue-on-error: true
+        env:
+          NPM_HIT: ${{ steps.node.outputs.cache-hit }}
+          RUST_RESTORED: ${{ steps.rust.outcome }}
+          RUST_HIT: ${{ steps.rust.outputs.cache-hit }}
+          RUST_PREFIX: ${{ steps.native.outputs.rust_prefix }}
+          NDK_KEY: ${{ steps.native.outputs.key }}
+          NDK_HIT: ${{ steps.ndk_bin.outputs.cache-hit }}
+          GRADLE_KEY: ${{ steps.gradle_key.outputs.key }}
+          GRADLE_HIT: ${{ steps.gradle.outputs.cache-hit }}
+          GRADLE_MATCHED: ${{ steps.gradle.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          meta_dir="${RUNNER_TEMP}/android-cache-meta"
+          mkdir -p "${meta_dir}"
+
+          # Do not publish caches from an unsigned per-ABI compile job. Stage
+          # within-budget payloads as 1-day artifacts so build-android-apk saves
+          # them only after the merged APK passes signing and final validation.
+          ndk_staged=false
+          ndk_kib=0
+          if [[ -n "${NDK_KEY}" && "${NDK_HIT}" != "true" ]]; then
+            shopt -s nullglob
+            ndk_files=("${CARGO_HOME}"/bin/cargo-ndk*)
+            shopt -u nullglob
+            if (( ${#ndk_files[@]} > 0 )); then
+              ndk_kib=$(du -sk "${ndk_files[@]}" | awk '{sum += $1} END {print sum+0}')
+              echo "Staged cargo-ndk check: ${ndk_kib} KiB (save limit: 65536 KiB)"
+              if (( ndk_kib <= 65536 )); then
+                ndk_names=()
+                for file in "${ndk_files[@]}"; do ndk_names+=("$(basename "${file}")"); done
+                tar -cf "${RUNNER_TEMP}/cargo-ndk-stage.tar" -C "${CARGO_HOME}/bin" "${ndk_names[@]}"
+                ndk_staged=true
+              fi
+            fi
+          fi
+
+          gradle_staged=false
+          gradle_kib=0
+          if [[ -n "${GRADLE_KEY}" && "${GRADLE_HIT}" != "true" ]]; then
+            gradle_rel=()
+            for relative in caches/modules-2 wrapper/dists; do
+              target="${GRADLE_USER_HOME}/${relative}"
+              [[ -d "${target}" ]] || continue
+              find "${target}" -type f \( -name '*.lock' -o -name '*.lck' -o -name gc.properties \) -delete
+              gradle_rel+=("${relative}")
+            done
+            if (( ${#gradle_rel[@]} > 0 )); then
+              gradle_kib=$( (cd "${GRADLE_USER_HOME}" && du -sk "${gradle_rel[@]}") | awk '{sum += $1} END {print sum+0}' )
+              echo "Staged Gradle check: ${gradle_kib} KiB (save limit: 1677722 KiB)"
+              if (( gradle_kib <= 1677722 )); then
+                tar -cf "${RUNNER_TEMP}/gradle-cache-stage.tar" -C "${GRADLE_USER_HOME}" "${gradle_rel[@]}"
+                gradle_staged=true
+              fi
+            fi
+          fi
+
+          rust_staged=false
+          rust_kib=0
+          if [[ "${RUST_RESTORED}" == "success" && "${RUST_HIT}" != "true" ]]; then
+            tar_args=()
+            for path in "${CARGO_TARGET_DIR}" "${CARGO_HOME}/registry" "${CARGO_HOME}/git"; do
+              if [[ -d "${path}" ]]; then
+                size=$(du -sk "${path}" | cut -f1)
+                rust_kib=$(( rust_kib + size ))
+              fi
+            done
+            echo "Staged Android Rust check: ${rust_kib} KiB (save limit: 3407872 KiB)"
+            if (( rust_kib > 0 && rust_kib <= 3407872 )); then
+              if [[ -d "${CARGO_TARGET_DIR}" ]]; then
+                tar_args+=(-C "${GITHUB_WORKSPACE}/native/lyrics-renderer" target)
+              fi
+              cargo_rel=()
+              for rel in registry git; do
+                [[ -d "${CARGO_HOME}/${rel}" ]] && cargo_rel+=("${rel}")
+              done
+              if (( ${#cargo_rel[@]} > 0 )); then
+                tar_args+=(-C "${CARGO_HOME}" "${cargo_rel[@]}")
+              fi
+              if (( ${#tar_args[@]} > 0 )); then
+                tar -cf "${RUNNER_TEMP}/rust-cache-stage.tar" "${tar_args[@]}"
+                rust_staged=true
+              fi
+            fi
+          fi
+
+          {
+            echo "CACHE_MODE=${CACHE_MODE}"
+            echo "CACHE_EPOCH=${CACHE_EPOCH}"
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
+            echo "RUST_ANDROID_ABIS=${RUST_ANDROID_ABIS}"
+            echo "KINESYNC_ORIGINAL_INCREMENTAL=${KINESYNC_ORIGINAL_INCREMENTAL:-}"
+            echo "RUST_PREFIX=${RUST_PREFIX}"
+            echo "CARGO_NDK_KEY=${NDK_KEY}"
+            echo "GRADLE_KEY=${GRADLE_KEY}"
+            echo "NPM_HIT=${NPM_HIT}"
+            echo "RUST_HIT=${RUST_HIT}"
+            echo "NDK_HIT=${NDK_HIT}"
+            echo "GRADLE_HIT=${GRADLE_HIT}"
+            echo "GRADLE_MATCHED=${GRADLE_MATCHED}"
+            echo "NDK_STAGED=${ndk_staged}"
+            echo "GRADLE_STAGED=${gradle_staged}"
+            echo "RUST_STAGED=${rust_staged}"
+          } > "${meta_dir}/cache-meta.env"
+
+          {
+            echo "ndk_staged=${ndk_staged}"
+            echo "gradle_staged=${gradle_staged}"
+            echo "rust_staged=${rust_staged}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload cache metadata staging
+        if: success() && matrix.abi == needs.prepare-android-matrix.outputs.primary_abi && steps.stage_caches.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-cache-meta
+          path: ${{ runner.temp }}/android-cache-meta/cache-meta.env
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload cargo-ndk cache staging
+        if: success() && matrix.abi == needs.prepare-android-matrix.outputs.primary_abi && steps.stage_caches.outputs.ndk_staged == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-cache-cargo-ndk
+          path: ${{ runner.temp }}/cargo-ndk-stage.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload Gradle cache staging
+        if: success() && matrix.abi == needs.prepare-android-matrix.outputs.primary_abi && steps.stage_caches.outputs.gradle_staged == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-cache-gradle
+          path: ${{ runner.temp }}/gradle-cache-stage.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload Rust cache staging
+        if: success() && matrix.abi == needs.prepare-android-matrix.outputs.primary_abi && steps.stage_caches.outputs.rust_staged == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-cache-rust
+          path: ${{ runner.temp }}/rust-cache-stage.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build-android-apk:
+    name: Build signed Android APK
+    needs:
+      - prepare-android-matrix
+      - build-android-abi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CACHE_MODE: ${{ inputs.cache_mode || 'normal' }}
+      CACHE_EPOCH: ${{ inputs.cache_epoch || 'routine' }}
+      RUST_ANDROID_TOOLCHAIN: "1.97.0"
+      RUST_ANDROID_PLATFORM: "24"
+      RUST_ANDROID_CARGO_NDK: "4.1.2"
+      RUST_CACHE_WITHIN_BUDGET: 'false'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download per-ABI APK artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: android-abi-*
+          path: per-abi
+          merge-multiple: true
+
+      - name: Configure release signing and version
+        env:
+          BUILD_VARIANT: ${{ inputs.build_variant || 'release' }}
+          ABI_LIST: ${{ needs.prepare-android-matrix.outputs.abi_list }}
+          PRIMARY_ABI: ${{ needs.prepare-android-matrix.outputs.primary_abi }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "${name} must be configured as a repository secret." >&2
+              exit 1
+            fi
+          done
+
+          key_store_path="${RUNNER_TEMP}/release.keystore"
+          trap 'rm -f "${key_store_path}"' EXIT
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${key_store_path}"
+          chmod 600 "${key_store_path}"
+          if [[ ! -s "${key_store_path}" ]]; then
+            echo "ANDROID_KEYSTORE_BASE64 did not produce a keystore." >&2
+            exit 1
+          fi
+          keytool -list -keystore "${key_store_path}" \
+            -storepass "${ANDROID_KEYSTORE_PASSWORD}" \
+            -alias "${ANDROID_KEY_ALIAS}" >/dev/null
+
+          merged_apk="${RUNNER_TEMP}/KineSync-Android-merged-unsigned.apk"
+          aligned_apk="${RUNNER_TEMP}/KineSync-Android-aligned.apk"
+          merge_meta="${RUNNER_TEMP}/merge-meta.env"
+          python3 scripts/merge-android-apks.py \
+            --primary-abi "${PRIMARY_ABI}" \
+            --abis "${ABI_LIST}" \
+            --input-dir per-abi \
+            --output "${merged_apk}" \
+            --metadata-out "${merge_meta}"
+          # shellcheck disable=SC1090
+          source "${merge_meta}"
+
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [[ -z "${sdk_root}" ]]; then
             echo "ANDROID_HOME/ANDROID_SDK_ROOT is not set." >&2
             exit 1
           fi
+          zipalign="$(find "${sdk_root}/build-tools" -type f -name zipalign | sort -V | tail -1)"
           apksigner="$(find "${sdk_root}/build-tools" -type f -name apksigner | sort -V | tail -1)"
-          if [[ -z "${apksigner}" ]]; then
-            echo "Android build-tools apksigner was not found." >&2
+          if [[ -z "${zipalign}" || -z "${apksigner}" ]]; then
+            echo "Android build-tools zipalign/apksigner were not found." >&2
             exit 1
           fi
-          "${apksigner}" verify --verbose KineSync-Android.apk
+
+          if [[ "${NATIVE_LIBS_STORED}" == "true" ]]; then
+            "${zipalign}" -f -P 16 4 "${merged_apk}" "${aligned_apk}"
+          else
+            "${zipalign}" -f 4 "${merged_apk}" "${aligned_apk}"
+          fi
+
+          "${apksigner}" sign \
+            --ks "${key_store_path}" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+            --out ExpoLyrics/KineSync-Android.apk \
+            "${aligned_apk}"
+
+          if [[ ! -s ExpoLyrics/KineSync-Android.apk ]]; then
+            echo "apksigner did not produce an APK." >&2
+            exit 1
+          fi
+          # Verify ZIP structure, alignment, required ABIs, and signature.
+          unzip -t ExpoLyrics/KineSync-Android.apk >/dev/null
+          if [[ "${NATIVE_LIBS_STORED}" == "true" ]]; then
+            "${zipalign}" -c -P 16 4 ExpoLyrics/KineSync-Android.apk
+          else
+            "${zipalign}" -c 4 ExpoLyrics/KineSync-Android.apk
+          fi
+          entries="$(unzip -Z1 ExpoLyrics/KineSync-Android.apk)"
+          IFS=, read -r -a expected_abis <<< "${ABI_LIST}"
+          for abi in "${expected_abis[@]}"; do
+            for lib in libkinesync_rust_lyrics.so libreactnative.so libhermesvm.so; do
+              if ! grep -Fxq "lib/${abi}/${lib}" <<< "${entries}"; then
+                echo "Merged APK is missing lib/${abi}/${lib}" >&2
+                exit 1
+              fi
+            done
+          done
+          "${apksigner}" verify --verbose ExpoLyrics/KineSync-Android.apk
           aapt="$(dirname "${apksigner}")/aapt"
-          badging=$("${aapt}" dump badging KineSync-Android.apk)
+          badging=$("${aapt}" dump badging ExpoLyrics/KineSync-Android.apk)
           package_badging=$(sed -n '/^package: /{p;q;}' <<< "${badging}")
           expected_code=$((100000 + GITHUB_RUN_NUMBER))
           if [[ "${package_badging}" != *" versionName='${RELEASE_MARKETING_VERSION}'"* ||
@@ -407,9 +665,9 @@ jobs:
           fi
           echo "${package_badging}"
           if [[ "${BUILD_VARIANT}" == "release" ]]; then
-            node ../scripts/check-release-diagnostics.cjs android KineSync-Android.apk
+            node scripts/check-release-diagnostics.cjs android ExpoLyrics/KineSync-Android.apk
           fi
-          sha256sum KineSync-Android.apk > KineSync-Android.apk.sha256
+          (cd ExpoLyrics && sha256sum KineSync-Android.apk > KineSync-Android.apk.sha256)
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -420,12 +678,135 @@ jobs:
             ExpoLyrics/KineSync-Android.apk.sha256
           if-no-files-found: error
 
+      - name: Free APK intermediates before cache publication
+        if: success()
+        continue-on-error: true
+        run: rm -rf -- per-abi "${RUNNER_TEMP}/KineSync-Android-merged-unsigned.apk" "${RUNNER_TEMP}/KineSync-Android-aligned.apk"
+
+      - name: Download cache metadata staging
+        if: success()
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: android-cache-meta
+          path: ${{ runner.temp }}/android-cache-meta
+          merge-multiple: true
+
+      - name: Read staged cache metadata
+        id: cache_meta
+        if: success()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          {
+            echo "GRADLE_USER_HOME=${RUNNER_TEMP}/kinesync-gradle"
+            echo "CARGO_HOME=${RUNNER_TEMP}/kinesync-android-cargo"
+            echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/native/lyrics-renderer/target"
+          } >> "$GITHUB_ENV"
+          meta="${RUNNER_TEMP}/android-cache-meta/cache-meta.env"
+          [[ -f "${meta}" ]] || exit 0
+          while IFS='=' read -r k v; do
+            case "${k}" in
+              CACHE_MODE|CACHE_EPOCH|ANDROID_NDK_HOME|RUST_ANDROID_ABIS|KINESYNC_ORIGINAL_INCREMENTAL)
+                printf '%s=%s\n' "${k}" "${v}" >> "$GITHUB_ENV"
+                ;;
+              RUST_PREFIX) printf 'rust_prefix=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              CARGO_NDK_KEY) printf 'key=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              GRADLE_KEY) printf 'gradle_key=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              NPM_HIT) printf 'npm_hit=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              RUST_HIT) printf 'rust_hit=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              NDK_HIT) printf 'ndk_hit=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              GRADLE_HIT) printf 'gradle_hit=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              GRADLE_MATCHED) printf 'gradle_matched=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              NDK_STAGED) printf 'ndk_staged=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              GRADLE_STAGED) printf 'gradle_staged=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+              RUST_STAGED) printf 'rust_staged=%s\n' "${v}" >> "$GITHUB_OUTPUT" ;;
+            esac
+          done < "${meta}"
+
+      - name: Download cargo-ndk cache staging
+        if: success() && steps.cache_meta.outputs.ndk_staged == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: android-cache-cargo-ndk
+          path: ${{ runner.temp }}/cargo-ndk-stage
+          merge-multiple: true
+
+      - name: Extract cargo-ndk cache staging
+        if: success() && steps.cache_meta.outputs.ndk_staged == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/cargo-ndk-stage/cargo-ndk-stage.tar"
+          [[ -f "${archive}" ]] || exit 0
+          mkdir -p "${CARGO_HOME}/bin"
+          tar -xf "${archive}" -C "${CARGO_HOME}/bin"
+          rm -f -- "${archive}"
+
+      - name: Download Gradle cache staging
+        if: success() && steps.cache_meta.outputs.gradle_staged == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: android-cache-gradle
+          path: ${{ runner.temp }}/gradle-stage
+          merge-multiple: true
+
+      - name: Extract Gradle cache staging
+        if: success() && steps.cache_meta.outputs.gradle_staged == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/gradle-stage/gradle-cache-stage.tar"
+          [[ -f "${archive}" ]] || exit 0
+          mkdir -p "${GRADLE_USER_HOME}"
+          tar -xf "${archive}" -C "${GRADLE_USER_HOME}"
+          rm -f -- "${archive}"
+
+      - name: Download Rust cache staging
+        if: success() && steps.cache_meta.outputs.rust_staged == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: android-cache-rust
+          path: ${{ runner.temp }}/rust-stage
+          merge-multiple: true
+
+      - name: Extract Rust cache staging
+        if: success() && steps.cache_meta.outputs.rust_staged == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/rust-stage/rust-cache-stage.tar"
+          [[ -f "${archive}" ]] || exit 0
+          mkdir -p "${GITHUB_WORKSPACE}/native/lyrics-renderer" "${CARGO_HOME}"
+          # Archive contains target/ plus whichever of registry/ and git/ existed.
+          entries="$(tar -tf "${archive}")"
+          if grep -q '^target/' <<< "${entries}"; then
+            tar -xf "${archive}" -C "${GITHUB_WORKSPACE}/native/lyrics-renderer" target
+          fi
+          cargo_parts=()
+          if grep -q '^registry/' <<< "${entries}"; then cargo_parts+=(registry); fi
+          if grep -q '^git/' <<< "${entries}"; then cargo_parts+=(git); fi
+          if (( ${#cargo_parts[@]} > 0 )); then
+            tar -xf "${archive}" -C "${CARGO_HOME}" "${cargo_parts[@]}"
+          fi
+          rm -f -- "${archive}"
+
+      - name: Setup Rust toolchain for cache save
+        if: success() && steps.cache_meta.outputs.rust_staged == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_ANDROID_TOOLCHAIN" --profile minimal
+
       - name: Bound Android Rust and cargo-ndk caches
         id: native_cache_size
         if: success()
         continue-on-error: true
         env:
-          RUST_CACHE_RESTORED: ${{ steps.rust.outcome }}
+          RUST_STAGED: ${{ steps.cache_meta.outputs.rust_staged }}
         run: |
           set -euo pipefail
           kib=0
@@ -435,26 +816,34 @@ jobs:
               kib=$(( kib + size ))
             fi
           done
-          echo "Android Rust files before Rust Cache pruning: $kib KiB (save limit: 2621440 KiB)"
+          echo "Android Rust files before Rust Cache pruning: $kib KiB (save limit: 3407872 KiB)"
           rust_kib=$kib
-          kib=$(du -sk "$CARGO_HOME"/bin/cargo-ndk* | awk '{sum += $1} END {print sum+0}')
+          shopt -s nullglob
+          ndk_files=("$CARGO_HOME"/bin/cargo-ndk*)
+          shopt -u nullglob
+          kib=0
+          if (( ${#ndk_files[@]} > 0 )); then
+            kib=$(du -sk "${ndk_files[@]}" | awk '{sum += $1} END {print sum+0}')
+          fi
           echo "cargo-ndk binaries: $kib KiB (save limit: 65536 KiB)"
-          if (( kib <= 65536 )); then echo 'ndk=true' >> "$GITHUB_OUTPUT"; fi
-          if [[ "$RUST_CACHE_RESTORED" == success ]] && (( rust_kib <= 2621440 )); then echo 'RUST_CACHE_WITHIN_BUDGET=true' >> "$GITHUB_ENV"; fi
+          if (( kib > 0 && kib <= 65536 )); then echo 'ndk=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ "$RUST_STAGED" == true ]] && (( rust_kib > 0 && rust_kib <= 3407872 )); then echo 'RUST_CACHE_WITHIN_BUDGET=true' >> "$GITHUB_ENV"; fi
 
       - name: Save cargo-ndk binaries
         id: save_ndk
-        if: success() && steps.native_cache_size.outcome == 'success' && steps.native.outputs.key != '' && steps.native_cache_size.outputs.ndk == 'true' && steps.ndk_bin.outputs.cache-hit != 'true'
+        if: success() && steps.native_cache_size.outcome == 'success' && steps.cache_meta.outputs.key != '' && steps.native_cache_size.outputs.ndk == 'true' && steps.cache_meta.outputs.ndk_staged == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kinesync-android-cargo/bin/cargo-ndk*
-          key: ${{ steps.native.outputs.key }}
+          key: ${{ steps.cache_meta.outputs.key }}
 
       - name: Bound Gradle download cache
         id: gradle_size
         continue-on-error: true
-        if: success() && steps.gradle_key.outputs.key != '' && steps.gradle.outputs.cache-hit != 'true'
+        if: success() && steps.cache_meta.outputs.gradle_key != '' && steps.cache_meta.outputs.gradle_staged == 'true'
+        env:
+          GRADLE_KEY: ${{ steps.cache_meta.outputs.gradle_key }}
         run: |
           set -euo pipefail
           paths=()
@@ -466,29 +855,47 @@ jobs:
           done
           if (( ${#paths[@]} == 0 )); then exit 0; fi
           kib=$(du -sk "${paths[@]}" | awk '{sum += $1} END {print sum+0}')
-          echo "Gradle downloads: $kib KiB (save limit: 1048576 KiB)"
-          if (( kib <= 1048576 )); then echo 'within-budget=true' >> "$GITHUB_OUTPUT"; fi
+          echo "Gradle downloads: $kib KiB (save limit: 1677722 KiB)"
+          if (( kib <= 1677722 )); then echo 'within-budget=true' >> "$GITHUB_OUTPUT"; printf 'key=%s\n' "${GRADLE_KEY}" >> "$GITHUB_OUTPUT"; fi
 
       - name: Save Gradle downloads
         id: save_gradle
-        if: success() && steps.gradle_size.outcome == 'success' && steps.gradle_key.outputs.key != '' && steps.gradle_size.outputs.within-budget == 'true'
+        if: success() && steps.gradle_size.outcome == 'success' && steps.gradle_size.outputs.key != '' && steps.gradle_size.outputs.within-budget == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ${{ env.GRADLE_USER_HOME }}/caches/modules-2
             ${{ env.GRADLE_USER_HOME }}/wrapper/dists
-          key: ${{ steps.gradle_key.outputs.key }}
+          key: ${{ steps.gradle_size.outputs.key }}
+
+      - name: Publish Android Rust cache
+        if: success() && steps.cache_meta.outputs.rust_staged == 'true' && env.RUST_CACHE_WITHIN_BUDGET == 'true'
+        continue-on-error: true
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_ANDROID_TOOLCHAIN }}
+        with:
+          prefix-key: ${{ steps.cache_meta.outputs.rust_prefix }}
+          workspaces: native/lyrics-renderer -> target
+          env-vars: ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK_VERSION ANDROID_PLATFORM AR ARFLAGS CPPFLAGS LDFLAGS KINESYNC_ORIGINAL_INCREMENTAL
+          cache-targets: true
+          cache-all-crates: true
+          cache-workspace-crates: true
+          cache-bin: false
+          cache-on-failure: false
+          save-if: ${{ env.RUST_CACHE_WITHIN_BUDGET == 'true' }}
+          lookup-only: true
 
       - name: Summarize Android cache evidence
         continue-on-error: true
         if: always()
         env:
-          NPM_HIT: ${{ steps.node.outputs.cache-hit }}
-          RUST_HIT: ${{ steps.rust.outputs.cache-hit }}
-          NDK_HIT: ${{ steps.ndk_bin.outputs.cache-hit }}
-          GRADLE_HIT: ${{ steps.gradle.outputs.cache-hit }}
-          GRADLE_MATCHED: ${{ steps.gradle.outputs.cache-matched-key }}
+          NPM_HIT: ${{ steps.cache_meta.outputs.npm_hit }}
+          RUST_HIT: ${{ steps.cache_meta.outputs.rust_hit }}
+          NDK_HIT: ${{ steps.cache_meta.outputs.ndk_hit }}
+          GRADLE_HIT: ${{ steps.cache_meta.outputs.gradle_hit }}
+          GRADLE_MATCHED: ${{ steps.cache_meta.outputs.gradle_matched }}
           NDK_SAVE: ${{ steps.save_ndk.outcome }}
           GRADLE_SAVE: ${{ steps.save_gradle.outcome }}
         run: |
