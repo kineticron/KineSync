@@ -21,13 +21,24 @@ function load(entry, dependencies = {}, contents, globals = {}) {
   return module.exports;
 }
 
-const { coverPalette, brightReveal, readableSwatch, staticShade, fromHex, toHex } = load('lib/theme-colors.ts');
+const { colorCoverage, coverPalette, brightReveal, readableSwatch, staticShade, fromHex, toHex } = load('lib/theme-colors.ts');
 const { presets, contrast } = load('lib/lyric-theme.ts');
 const gray = new Uint8Array(40 * 40 * 4).fill(126);
-assert.equal(coverPalette(gray), null);
-for (let i = 0; i < 200; i++) gray.set(i < 120 ? [0,160,200,255] : [232,96,30,255], i*4);
+const androidColors = { platform: 'android', vibrant: '#00A0C8', lightVibrant: '#E8601E',
+  darkVibrant: '#FF00FF', dominant: '#FFFFFF', muted: '#808080', lightMuted: '#FFFFFF', darkMuted: '#000000' };
+assert.equal(colorCoverage(gray), null);
+assert.equal(coverPalette(androidColors, colorCoverage(gray)), null);
+for (let i = 0; i < 400; i++) gray.set(i < 240 ? [0,160,200,255] : [232,96,30,255], i*4);
 gray.set([255,0,255,255], 0);
-const palette = coverPalette(gray);
+const coverage = colorCoverage(gray);
+const palette = coverPalette(androidColors, coverage);
+const iosPalette = coverPalette({ platform: 'ios', primary: '#FF00FF', secondary: '#00A0C8',
+  detail: '#E8601E', background: '#FFFFFF' }, coverage);
+assert.equal(toHex(iosPalette.highlight), '#00A0C8', 'ignore a palette hue found only in one noise pixel');
+assert.equal(toHex(iosPalette.accent), '#E8601E');
+const sparse = new Uint8Array(40 * 40 * 4).fill(126);
+for (let i = 0; i < 100; i++) sparse.set([0,160,200,255], i*4);
+assert.equal(colorCoverage(sparse), null, 'sparse colorful noise is not a populated album palette');
 assert.equal(toHex(palette.highlight), '#00A0C8');
 assert.equal(toHex(palette.accent), '#E8601E');
 assert.ok(staticShade([255,255,255]) * 255 <= 73);
@@ -110,7 +121,12 @@ async function checkPixels() {
   const first = loader.staticArtwork('cover-a');
   assert.equal(loader.staticArtwork('cover-a'), first, 'coalesce requests for a pending cover');
   const { uri: png, sample } = await first;
-  assert.ok(sample.palette, "cover colors come from the unblurred album");
+  assert.ok(sample.coverage, "cover color coverage comes from the unblurred album");
+  assert.match(sample.thumbnail, /^data:image\/png;base64,/, 'native palette receives the unblurred thumbnail');
+  const thumbnail = Skia.Image.MakeImageFromEncoded(Skia.Data.fromBytes(Buffer.from(sample.thumbnail.split(',')[1], 'base64')));
+  assert.equal(thumbnail.width(), 40);
+  assert.equal(thumbnail.height(), 40);
+  thumbnail.dispose();
   assert.match(png, /^data:image\/png;base64,/);
   const raster = Skia.Image.MakeImageFromEncoded(Skia.Data.fromBytes(Buffer.from(png.split(',')[1], 'base64')));
   const still = raster.readPixels(), reference = blurred.readPixels();

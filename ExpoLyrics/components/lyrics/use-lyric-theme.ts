@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { useEffect, useState } from 'react';
-import { brightReveal, readableSwatch, type coverPalette } from '@/lib/theme-colors';
+import { brightReveal, readableSwatch, coverPalette, type colorCoverage } from '@/lib/theme-colors';
 import { rendererTheme, decodeTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
 
 const key = 'kinesync_theme';
@@ -32,22 +32,43 @@ export function useLyricTheme(style: Theme['style']) {
 }
 
 type Sample = { uri: string; palette: ReturnType<typeof coverPalette>; background: number[] };
+type Cover = { thumbnail: string | null; coverage: ReturnType<typeof colorCoverage>; background: number[] };
+const palettes = new WeakMap<Cover, Promise<Sample['palette']>>();
+function albumPalette(cover: Cover) {
+  const { thumbnail, coverage } = cover;
+  if (!thumbnail || !coverage) return null;
+  const cached = palettes.get(cover);
+  if (cached) return cached;
+  const result = import('react-native-image-colors')
+    .then(({ getColors }) => getColors(thumbnail, { fallback: '#FFFFFF', quality: 'highest' }))
+    .then(colors => coverPalette(colors, coverage))
+    .catch(() => {
+      palettes.delete(cover);
+      return null;
+    });
+  palettes.set(cover, result);
+  return result;
+}
+
 export function useAlbumColors(theme: Theme, uri: string, preview = false) {
   const [sample, setSample] = useState<Sample>();
-  const source = preview || theme.highlight === 'album' || theme.accent === 'album' ? uri : '';
+  const match = theme.highlight === 'album' || theme.accent === 'album';
+  const source = preview || match ? uri : '';
   useEffect(() => {
     if (!source) return;
     let live = true;
     void import('./kawarp-artwork-loader')
       .then(({ staticArtwork }) => (live ? staticArtwork(source) : null))
-      .then((result) => {
-        if (live && result?.sample) setSample({ uri: source, ...result.sample });
+      .then(async (result) => {
+        if (!live || !result?.sample) return;
+        const palette = match ? await albumPalette(result.sample) : null;
+        if (live) setSample({ uri: source, background: result.sample.background, palette });
       })
       .catch(() => {});
     return () => {
       live = false;
     };
-  }, [source]);
+  }, [source, match]);
   const current = sample?.uri === source ? sample : undefined;
   function resolve(field: 'highlight' | 'accent') {
     if (theme[field] === 'native') return '#FFFFFF';

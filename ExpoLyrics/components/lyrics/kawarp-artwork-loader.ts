@@ -1,4 +1,4 @@
-import { coverPalette, staticShade } from '../../lib/theme-colors';
+import { colorCoverage, staticShade } from '../../lib/theme-colors';
 import { AlphaType, ColorType, FilterMode, MipmapMode, Skia, type SkData, type SkImage } from '@shopify/react-native-skia';
 import { createWorkletRuntime, runOnRuntimeAsync, type WorkletRuntime } from 'react-native-worklets';
 import { blendKawarpTextures, makeKawarpEffects, makeKawarpFrame, makeKawarpTexture } from './kawarp-texture';
@@ -54,7 +54,15 @@ function sampleCover(image: SkImage) {
     for (let i=0; i<pixels.length; i+=4) {
       r+=pixels[i]; g+=pixels[i+1]; b+=pixels[i+2];
     }
-    return { palette: coverPalette(pixels), background: [r,g,b].map(c => c/(size*size)) };
+    const coverage = colorCoverage(pixels);
+    const thumbnail = coverage ? surface.makeImageSnapshot() : null;
+    try {
+      return {
+        coverage,
+        thumbnail: thumbnail ? 'data:image/png;base64,' + thumbnail.encodeToBase64() : null,
+        background: [r,g,b].map(c => c/(size*size)),
+      };
+    } finally { thumbnail?.dispose(); }
   } finally { surface.dispose(); }
 }
 

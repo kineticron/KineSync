@@ -1,3 +1,4 @@
+import type { ImageColorsResult } from 'react-native-image-colors';
 import { contrast } from './lyric-theme';
 export type HSV = { h: number; s: number; v: number };
 
@@ -30,68 +31,46 @@ export function toHex({ h, s, v }: HSV) {
   );
 }
 
-// Deterministic k-means over a 40x40 cover thumbnail. Farthest-first seeds
-// keep small colorful regions separate from large neutral foregrounds.
-export function coverPalette(pixels: Uint8Array | Float32Array) {
+// Only validate coverage here. The platform palette supplies the swatches
+// and ranks them. Ignore compression noise in dark and neutral areas.
+export function colorCoverage(pixels: Uint8Array | Float32Array) {
   'worklet';
-  const centers: number[][] = [];
-  const distances = new Float32Array(pixels.length / 4).fill(Infinity);
-  let seed = 0;
-  for (let k = 0; k < 10; k++) {
-    const center = [pixels[seed], pixels[seed + 1], pixels[seed + 2], 0];
-    centers.push(center);
-    let farthest = 0;
-    for (let i = 0; i < pixels.length; i += 4) {
-      const d =
-        (pixels[i] - center[0]) ** 2 + (pixels[i + 1] - center[1]) ** 2 + (pixels[i + 2] - center[2]) ** 2;
-      distances[i / 4] = Math.min(distances[i / 4], d);
-      if (distances[i / 4] > farthest) {
-        farthest = distances[i / 4];
-        seed = i;
-      }
-    }
-    if (farthest < 16) break;
+  const hues = new Array<number>(36).fill(0);
+  let visible = 0, colorful = 0;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const r=pixels[i], g=pixels[i+1], b=pixels[i+2];
+    const max=Math.max(r,g,b);
+    if (max < 36) continue;
+    visible++;
+    if (max-Math.min(r,g,b) < Math.max(22, max*0.22)) continue;
+    colorful++;
+    hues[Math.round(rgbToHsv(r,g,b).h*36)%36]++;
   }
-  for (let pass = 0; pass < 6; pass++) {
-    const sums = centers.map(() => [0, 0, 0, 0]);
-    for (let i = 0; i < pixels.length; i += 4) {
-      let best = 0,
-        distance = Infinity;
-      for (let k = 0; k < centers.length; k++) {
-        const c = centers[k];
-        const d = (pixels[i] - c[0]) ** 2 + (pixels[i + 1] - c[1]) ** 2 + (pixels[i + 2] - c[2]) ** 2;
-        if (d < distance) {
-          best = k;
-          distance = d;
-        }
-      }
-      const sum = sums[best];
-      sum[0] += pixels[i];
-      sum[1] += pixels[i + 1];
-      sum[2] += pixels[i + 2];
-      sum[3]++;
-    }
-    for (let k = 0; k < centers.length; k++) {
-      const [r, g, b, n] = sums[k];
-      if (n) centers[k] = [r / n, g / n, b / n, n];
-    }
-  }
-  const ranked = centers
-    .map(([r, g, b, n]) => {
-      const hsv = rgbToHsv(r, g, b);
-      const population = (n * 4) / pixels.length;
-      const score = hsv.s * Math.sqrt(hsv.v) * Math.min(1, population / 0.04) * population ** 0.18;
-      return { hsv, score, chroma: Math.max(r, g, b) - Math.min(r, g, b) };
-    })
-    .filter((c) => c.chroma > 3)
-    .sort((a, b) => b.score - a.score);
-  const first = ranked[0];
-  if (!first) return null;
-  const second = ranked.find((c) => {
-    const delta = Math.abs(c.hsv.h - first.hsv.h);
-    return Math.min(delta, 1 - delta) > 0.1 && c.score >= first.score * 0.45;
+  // Require some absolute area too, even on almost entirely black artwork.
+  if (colorful < Math.max(visible*0.15, pixels.length/4*0.01)) return null;
+  return {visible,hues};
+}
+
+export function coverPalette(colors: ImageColorsResult, coverage: ReturnType<typeof colorCoverage>) {
+  if (!coverage) return null;
+  const candidates = colors.platform === 'ios'
+    ? [colors.primary, colors.secondary, colors.detail, colors.background]
+    : [colors.vibrant, colors.lightVibrant, colors.darkVibrant, colors.dominant, colors.muted, colors.lightMuted, colors.darkMuted];
+  const supported = candidates.filter(c=>/^#[0-9a-f]{6}$/i.test(c)).map(fromHex).filter(({h,s,v})=>{
+    if (s < 0.2 || v < 0.14) return false;
+    // Count nearby hues within 20 degrees to tolerate palette quantization.
+    const bin = Math.round(h*36);
+    let count = 0;
+    for(let d=-2;d<=2;d++) count+=coverage.hues[(bin+d+36)%36];
+    return count >= coverage.visible*0.06;
   });
-  return { highlight: first.hsv, accent: (second ?? first).hsv };
+  const highlight = supported[0];
+  if(!highlight) return null;
+  const accent = supported.find(c=>{
+    const delta=Math.abs(c.h-highlight.h);
+    return Math.min(delta,1-delta)>0.1;
+  }) ?? highlight;
+  return {highlight,accent};
 }
 
 // Keep the selected hue and a lightness floor of about 72% at full value.
