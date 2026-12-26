@@ -522,25 +522,8 @@ test("numeric XML parentheses resolve across timed atoms before vocal and subtit
   assert.equal(line.backgroundTranslatedText, "first second");
 });
 
-test("GIF serialization uses the selected background-only row's text, translation and timing", () => {
-  const file = path.resolve(__dirname, "../../ExpoLyrics/app/(tabs)/index.tsx");
-  const source = fs.readFileSync(file, "utf8");
-  const helpers = source.slice(source.indexOf("function isCensorshipBoundary("), source.indexOf("function base64ToUint8Array("))
-    .replace(/: (?:LyricLine\["syllables"\]|LyricLine|boolean|string)/g, "");
-  assert.match(source, /lines: linesToShare\s*\.map\(\(line\) => serializeGifLyricLine\(line, showTranslatedText\)\)/);
-  const serialize = vm.runInNewContext(`${helpers}\nserializeGifLyricLine`);
-  const [row] = parse(document(paragraph("A", span(2, 3, "(A") + span(3, 4, "side)")))).lyrics;
-  const selection = { ...row, backgroundTranslatedText: "Backing translation" };
-  const result = serialize(selection, true);
-  assert.equal(result.text, "Aside");
-  assert.equal(result.translatedText, "Backing translation");
-  assert.equal(result.lineStartTime, 2000);
-  assert.equal(result.lineEndTime, 4000);
-  assert.deepEqual(Array.from(result.syllables, atom => [atom.text, atom.startTime, atom.endTime]),
-    [["A", 2000, 3000], ["side", 3000, 4000]]);
-  assert.equal(serialize(selection, false).translatedText, undefined);
-  assert.equal(serialize({ ...row, backgroundSyllables: [] }, true), null);
-});
+// The player shares lyrics through its share screen now, not the GIF export: the
+// background-only row check lives in ExpoLyrics/scripts/check-share-lyrics.mjs.
 
 test("unmatched literal parentheses and lines without a matching background remain lead text", () => {
   const body = paragraph("A", span(1, 2, "Keep") + " (" + span(2, 3, "the aside")) +

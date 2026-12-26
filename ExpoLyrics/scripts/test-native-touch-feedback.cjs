@@ -162,7 +162,7 @@ test('the player keeps native touch targets separate from overlay responders', (
 
   const fullscreen = player.find(node => node.props.fullscreenActions).props.fullscreenActions;
   assert.deepEqual(nodes(fullscreen).filter(node => node.type === 'NativeTouchable').map(node => node.props.accessibilityLabel),
-    ['Open local vault', 'Show lyrics', 'Open settings']);
+    ['Open local vault', 'Show lyrics', 'Share lyrics', 'Open settings']);
   player.find(node => node.props.onTrackPress).props.onTrackPress();
   assert.equal(player.find(node => node.props.accessibilityLabel === 'Open player menu').type, 'NativeTouchable');
 });

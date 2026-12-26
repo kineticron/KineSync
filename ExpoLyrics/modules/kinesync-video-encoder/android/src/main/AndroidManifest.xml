@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- A lyrics video keeps being made while KineSync is in the background. -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+  <!-- The progress and "ready" notifications (asked for the first time a video is made). -->
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <application>
+    <!-- Runs only while a lyrics video is being made, with a progress notification and Cancel. -->
+    <service
+      android:name="dev.kineticron.kinesync.videoencoder.VideoJobService"
+      android:exported="false"
+      android:foregroundServiceType="dataSync|mediaProcessing" />
+  </application>
+</manifest>

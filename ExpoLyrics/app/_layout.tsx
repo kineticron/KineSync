@@ -6,6 +6,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import 'react-native-reanimated';
 
+import { ShareJobPill } from '@/components/share/share-job-pill';
 import { BridgeProvider } from '@/providers/bridge-provider';
 import { Design } from '@/constants/design';
 import { usePlayerTourStore } from '@/store/player-tour-store';
@@ -28,6 +29,8 @@ export default function RootLayout() {
               <Stack.Screen name="(tabs)" options={{ headerShown: false, gestureEnabled: !touring }} />
             </Stack>
           </BridgeProvider>
+          {/* A lyrics video being made in the background, over every screen. */}
+          <ShareJobPill />
           {Platform.OS !== 'ios' && <StatusBar style="light" hidden={false} />}
         </ThemeProvider>
       </SafeAreaProvider>

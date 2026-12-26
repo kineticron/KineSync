@@ -384,26 +384,22 @@ async function checkPlayerSharingAndCatalogMerge() {
     lineStartTime: id * 1000, lineEndTime: (id + 1) * 1000,
     syllables: [{ text: 'Line ' + id, startTime: id * 1000, endTime: (id + 1) * 1000 }],
   }));
-  const alerts = [], requests = [];
+  // Share lyrics opens its own screen (app/share-lyrics.tsx) on the line playing now.
+  const pushed = [];
   const player = mountPlayer({
     now: () => 1500,
     playback: { lyrics, playbackMode: 'desktop', connectionStatus: 'connected',
       currentTrack: { id: 'fixture' }, anchorPositionMs: 7000, anchorMonotonicMs: 1000, isPlaying: true },
     commands: { playbackCommands: { getSnapshot: () => ({}) } },
-    alert: (...args) => alerts.push(args),
-    bridge: { requestShareGif: async request => { requests.push(request); return { ok: false }; } },
+    router: { push: route => pushed.push(route) },
   });
-  const share = async () => {
-    player.find(node => node.props.onOpenShareMenu).props.onOpenShareMenu();
-    alerts.at(-1)[2].find(button => button.text === 'Create GIF').onPress();
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-  };
-  await share();
-  assert.equal(requests[0].lines[0].lineStartTime, 7000, 'Sharing projects live time without renderer notifications');
+  player.find(node => node.props.onOpenShareMenu).props.onOpenShareMenu();
+  assert.equal(pushed[0].pathname, '/share-lyrics');
+  assert.equal(pushed[0].params.line, '7', 'Sharing derives the current line without renderer notifications');
   player.find(node => node.type === 'RustLyricsView').props.onLineLongPress(lyrics[2]);
-  await share();
-  assert.equal(requests[1].lines.length, 1);
-  assert.equal(requests[1].lines[0].lineStartTime, 2000, 'An explicit selection overrides the live window');
+  player.find(node => node.type === 'RustLyricsView').props.onLineLongPress(lyrics[4]);
+  player.find(node => node.props.onOpenShareMenu).props.onOpenShareMenu();
+  assert.deepEqual([pushed[1].params.line, pushed[1].params.to], ['2', '4'], 'Picked lines open as the share range');
 
   let reads = 0;
   const entry = (id, title) => ({ title, get vaultId() { reads++; return String(id); } });

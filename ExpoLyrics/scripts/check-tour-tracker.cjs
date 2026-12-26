@@ -84,6 +84,7 @@ const React = require('react');
   mocks['react-native-reanimated'] = { useReducedMotion: () => false };
   mocks['react-native-safe-area-context'].SafeAreaProvider = 'SafeAreaProvider';
   mocks['@/providers/bridge-provider'] = { BridgeProvider: 'BridgeProvider' };
+  mocks['@/components/share/share-job-pill'] = { ShareJobPill: 'ShareJobPill' };
   mocks['@/constants/design'] = { Design: { background: '#090C13' } };
   function load(relative) {
     const scope = { exports: {}, require: context.require };
