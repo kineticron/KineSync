@@ -84,7 +84,7 @@ export const LyricsTypeIconButton = memo(function LyricsTypeIconButton({
         >
           <BlurView intensity={34} tint="light" style={styles.tooltip}>
             <View style={styles.tooltipContent}>
-              <Text style={styles.tooltipText} numberOfLines={1}>
+              <Text style={[styles.tooltipText, { color }]} numberOfLines={1}>
                 {sourceLabel}
               </Text>
             </View>
