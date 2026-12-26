@@ -52,9 +52,12 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             let glow_coverage=alpha-coverage;
             color=vec4<f32>(linear(tint.foreground.rgb)*coverage + linear(tint.glow.rgb)*glow_coverage, alpha);
             if tint.glow.a > 0.0 {
-                // Keep the reveal bright and let quieter glyphs recede to neutral.
-                let lit = smoothstep(0.50, 0.85, coverage);
-                color = vec4<f32>(mix(vec3<f32>(1.0), linear(tint.foreground.rgb), lit) * alpha, alpha);
+                // Quieter voices retain the reveal hue at lower saturation.
+                // Row opacity is already encoded before blur and compositing.
+                let hue = linear(tint.foreground.rgb);
+                let luma = dot(hue, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let softness = 0.22 * (1.0 - smoothstep(0.60, 0.85, coverage));
+                color = vec4<f32>(mix(hue, vec3<f32>(luma), softness) * alpha, alpha);
             }
         } else {
 /* DEV_TUNING_END */        color=vec4<f32>(alpha);

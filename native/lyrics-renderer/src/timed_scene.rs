@@ -242,6 +242,19 @@ fn spicy_voice_alpha(background: bool, sung: bool) -> f64 {
         (false, false) => 0.5,
     }
 }
+// Use the same row fade for moving glyphs and the settled picture. Switching
+// between those paths must not change the themed opacity mid-release.
+fn themed_inactive(level: f64, background: bool, spicy: bool, outer: f64, sung: bool) -> f64 {
+    let release = if !sung {
+        1.0
+    } else if spicy {
+        ((1.0 - outer) / (1.0 - 0.497)).clamp(0.0, 1.0)
+    } else {
+        ((outer - 0.85) / 0.15).clamp(0.0, 1.0)
+    };
+    (0.85 + (level - 0.85) * release) * if background { 0.7 } else { 1.0 }
+}
+
 /// Packs sharp alpha and the near/far glow split into the existing shared
 /// half-resolution Gaussian bases; no additional blur pass or texture is used.
 pub(crate) fn encoded(alpha: f64, glow: f64, sigma: f64, scale: f64) -> Color {
@@ -377,11 +390,7 @@ impl TrackScene {
             // lead has ended keeps its reveal and glow while a background voice
             // is still singing.
             let active_row = time >= line.start && time < line.background_end;
-            let gain = if active_row {
-                1.0
-            } else {
-                self.surrounding_gain
-            };
+            let inactive = self.inactive_brightness.filter(|_| !active_row);
             let row_top = y + cached.top;
             let full_bounds = Rect::new(
                 -64.0,
@@ -419,14 +428,21 @@ impl TrackScene {
                         },
                         |r| r.outer,
                     );
-                    let alpha = gain
-                        * if spicy {
-                            spicy_voice_alpha(voice.background, sung) * outer
-                        } else {
-                            row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
-                                r.dark * r.outer
-                            }) * voice.alpha
-                        };
+                    let alpha = if let Some(level) = inactive {
+                        themed_inactive(
+                            level,
+                            voice.background,
+                            spicy,
+                            outer,
+                            time >= line.background_end,
+                        )
+                    } else if spicy {
+                        spicy_voice_alpha(voice.background, sung) * outer
+                    } else {
+                        row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
+                            r.dark * r.outer
+                        }) * voice.alpha
+                    };
                     let base = Affine::translate((voice.x, row_top + voice.offset + voice.padding));
                     // AMLL ducks its line scale on background voices.
                     let transform = if !spicy && effect.motion() && !voice.background {
@@ -458,7 +474,7 @@ impl TrackScene {
                         t.draw(
                             scene,
                             transform,
-                            gain * outer * voice.alpha,
+                            inactive.unwrap_or(outer) * voice.alpha,
                             time,
                             interval,
                             effect.glow(),
@@ -493,7 +509,15 @@ impl TrackScene {
                 let interval = paint.interval();
                 let sung = time > interval.1;
                 let background = voice.background;
-                let outer = gain * row.outer * voice.alpha;
+                let outer = inactive.map_or(row.outer * voice.alpha, |level| {
+                    themed_inactive(
+                        level,
+                        background,
+                        spicy,
+                        row.outer,
+                        time >= line.background_end,
+                    )
+                });
                 let size = voice.size;
                 // Spicy scales background word/letter motion by the parent type size.
                 let unit = voice.unit;
@@ -617,7 +641,9 @@ impl TrackScene {
                             let x = slice.amll_x + advanced - geometry.before - fade * 2.0;
                             (x, fade)
                         };
-                        let (bright, dark) = if spicy && !active_row {
+                        let (bright, dark) = if inactive.is_some() {
+                            (1.0, 1.0)
+                        } else if spicy && !active_row {
                             // A settled/dimmed Spicy voice paints its own sung or
                             // unsung alpha instead of the reveal shader.
                             let alpha = spicy_voice_alpha(background, sung);
@@ -751,11 +777,7 @@ impl TrackScene {
             let row = state.row(index);
             let line = &self.lines()[index];
             let active_row = time >= line.start && time < line.background_end;
-            let gain = if active_row {
-                1.0
-            } else {
-                self.surrounding_gain
-            };
+            let inactive = self.inactive_brightness.filter(|_| !active_row);
             let row_top = y + cached.top;
             let full_bounds = [
                 -64.0_f32,
@@ -797,14 +819,21 @@ impl TrackScene {
                         },
                         |r| r.outer,
                     );
-                    let alpha = gain
-                        * if spicy {
-                            spicy_voice_alpha(voice.background, sung) * outer
-                        } else {
-                            row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
-                                r.dark * r.outer
-                            }) * voice.alpha
-                        };
+                    let alpha = if let Some(level) = inactive {
+                        themed_inactive(
+                            level,
+                            voice.background,
+                            spicy,
+                            outer,
+                            time >= line.background_end,
+                        )
+                    } else if spicy {
+                        spicy_voice_alpha(voice.background, sung) * outer
+                    } else {
+                        row.map_or(if state.playing() { 0.2 } else { 0.4 }, |r| {
+                            r.dark * r.outer
+                        }) * voice.alpha
+                    };
                     let base = Affine::translate((voice.x, row_top + voice.offset + voice.padding));
                     let transform = if !spicy && effect.motion() && !voice.background {
                         base * pivot(
@@ -920,7 +949,15 @@ impl TrackScene {
                 let interval = paint.interval();
                 let sung = time > interval.1;
                 let background = voice.background;
-                let outer = gain * row.outer * voice.alpha;
+                let outer = inactive.map_or(row.outer * voice.alpha, |level| {
+                    themed_inactive(
+                        level,
+                        background,
+                        spicy,
+                        row.outer,
+                        time >= line.background_end,
+                    )
+                });
                 let size = voice.size;
                 let unit = voice.unit;
                 let base = Affine::translate((voice.x, row_top + voice.offset + voice.padding));
@@ -1041,7 +1078,9 @@ impl TrackScene {
                             let x = slice.amll_x + advanced - geometry.before - fade * 2.0;
                             (x, fade)
                         };
-                        let (bright, dark) = if spicy && !active_row {
+                        let (bright, dark) = if inactive.is_some() {
+                            (1.0, 1.0)
+                        } else if spicy && !active_row {
                             let alpha = spicy_voice_alpha(background, sung);
                             (alpha, alpha)
                         } else if spicy {

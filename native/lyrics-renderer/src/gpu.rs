@@ -2673,7 +2673,7 @@ mod ownership_tests {
 
     #[test]
     #[ignore = "requires a working Vulkan adapter; run explicitly for host tuning pixel proof"]
-    fn themed_reveal_keeps_unsung_text_neutral_and_restores_default() {
+    fn themed_reveal_softens_quiet_glyphs_and_restores_default() {
         use vello::{
             kurbo::{Affine, Rect},
             peniko::Fill,
@@ -2702,7 +2702,10 @@ mod ownership_tests {
         let unsung = sung + 4 * 32;
         assert!(pixels[sung] < pixels[sung + 2] && pixels[sung + 2] < pixels[sung + 1]);
         assert_eq!(pixels[sung + 3], defaults[sung + 3]);
-        assert_eq!(pixels[unsung], pixels[unsung + 1]);
+        assert!(pixels[unsung] < pixels[unsung + 2] && pixels[unsung + 2] < pixels[unsung + 1]);
+        assert_eq!(pixels[unsung + 3], defaults[unsung + 3]);
+        let saturation = |i: usize| f32::from(pixels[i + 1] - pixels[i]) / f32::from(pixels[i + 3]);
+        assert!(saturation(unsung) < saturation(sung));
         gpu.theme = None;
         gpu.write_colors();
         assert_eq!(render(&mut gpu), defaults);

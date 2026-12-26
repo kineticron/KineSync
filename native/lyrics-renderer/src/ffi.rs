@@ -889,7 +889,7 @@ pub extern "C" fn kr_resize(handle: u64, width: u32, height: u32, scale: f32) ->
         };
         engine.crossfading = false;
         if let (Some(previous), Some(layout)) = (engine.layout.as_ref(), &mut layout) {
-            layout.surrounding_gain = previous.surrounding_gain;
+            layout.inactive_brightness = previous.inactive_brightness;
             resize_track_scroll(
                 &mut engine.scroll,
                 previous,
@@ -1667,7 +1667,7 @@ impl Engine {
                         return Err(error.to_string());
                     }
                 };
-                candidate.surrounding_gain = old.surrounding_gain;
+                candidate.inactive_brightness = old.inactive_brightness;
                 pose.apply(&mut self.scroll, &candidate, time);
                 let old = self.layout.replace(candidate).expect("existing geometry");
                 self.layout_cache
@@ -1711,7 +1711,7 @@ impl Engine {
 
     fn set_theme(&mut self, theme: Option<[u8; 4]>) -> bool {
         if let Some(layout) = &mut self.layout {
-            layout.surrounding_gain = theme.map_or(1.0, |value| f64::from(value[3]) / 60.0);
+            layout.inactive_brightness = theme.map(|value| f64::from(value[3]) / 100.0);
         }
         #[cfg(test)]
         {
