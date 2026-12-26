@@ -429,11 +429,7 @@ export function ThemeEditor({
           demoPlayback={anchor}
           demoDurationMs={TOUR_DURATION_MS}
           demoStyle={draft.style}
-          theme={
-            !(custom && field === 'highlight') && draft.highlight === 'native' && draft.surrounding === 60
-              ? { size: draft.size, highlight: '', surrounding: 60 }
-              : resolved
-          }
+          theme={resolved.renderer}
           tapToSeekEnabled={false}
         />
       </View>
@@ -603,9 +599,14 @@ export function ThemeEditor({
                             label={labels[index]}
                             value={draft[field]}
                             min={field === 'size' ? 80 : 40}
-                            max={field === 'size' ? 130 : 75}
+                            max={field === 'size' ? 130 : 90}
                             change={(value) =>
-                              setDraft((old) => (old[field] === value ? old : { ...old, [field]: value }))
+                              setDraft((old) => {
+                                if (field === 'surrounding' && !old.explicitBrightness) {
+                                  return { ...old, surrounding: value, explicitBrightness: true };
+                                }
+                                return old[field] === value ? old : { ...old, [field]: value };
+                              })
                             }
                           />
                         )}

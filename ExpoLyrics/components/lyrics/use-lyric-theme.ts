@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { useEffect, useState } from 'react';
 import { brightReveal, readableSwatch, type coverPalette } from '@/lib/theme-colors';
-import { decodeTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
+import { rendererTheme, decodeTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
 
 const key = 'kinesync_theme';
 
@@ -55,11 +55,13 @@ export function useAlbumColors(theme: Theme, uri: string, preview = false) {
     if (!current?.palette) return '#F8F7F2';
     return readableSwatch(current.palette[field], current.background, theme.dynamic, theme.overlay, field);
   }
+  const highlight = brightReveal(resolve('highlight'));
   return {
     ...theme,
+    renderer: rendererTheme(theme, highlight),
     tint: theme.tint === 'native' ? '#0A0B11' : theme.tint,
     coverBackground: current?.background,
-    highlight: brightReveal(resolve('highlight')),
+    highlight,
     accent: resolve('accent'),
   };
 }

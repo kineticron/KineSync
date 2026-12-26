@@ -1404,8 +1404,7 @@ export default function HomeScreen() {
     (wakeDrawSupported && !isLandscape && fullscreenAlbumMode && albumLyricsParked && albumWakeID === null);
   const rustLyricsView = (
     <RustLyricsView
-      theme={theme.highlight === 'native' && theme.surrounding === 60
-        ? {size: theme.size, highlight: '', surrounding: 60} : resolvedTheme}
+      theme={resolvedTheme.renderer}
       active={playerVisible && !lyricsOccluded && (!tour.active || tour.foreground)}
       deferPlaybackAnchors={lyricsOccluded}
       albumWakeID={playerVisible && !isLandscape ? albumWakeID : null}

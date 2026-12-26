@@ -8,6 +8,8 @@ export type Theme = {
   tint: string;
   overlay: string;
   surrounding: number;
+  /** Distinguish an explicit slider setting from stock renderer opacity. */
+  explicitBrightness?: true;
 };
 
 export const defaultTheme: Theme = {
@@ -95,6 +97,11 @@ export function contrast(a: string, b: string) {
   return Math.max(ratio, 1 / ratio);
 }
 
+export function rendererTheme(theme: Theme, reveal: string) {
+  const stock = theme.highlight === 'native' && theme.surrounding === 60 && !theme.explicitBrightness;
+  return { size: theme.size, highlight: stock ? '' : reveal, surrounding: theme.surrounding };
+}
+
 export function encodeTheme(t: Theme) {
   const color = (v: string) => (v === 'native' ? '-' : v === 'album' ? '*' : v.slice(1));
   return [
@@ -107,6 +114,7 @@ export function encodeTheme(t: Theme) {
     'b=' + color(t.tint),
     ...(t.overlay === 'native' ? [] : ['o=' + color(t.overlay)]),
     'l=' + t.surrounding,
+    ...(t.explicitBrightness ? ['u=1'] : []),
   ].join(';');
 }
 
@@ -134,7 +142,11 @@ export function decodeTheme(code: string): Theme {
         t.size = number(v, 80, 130);
         break;
       case 'l':
-        t.surrounding = number(v, 40, 75);
+        t.surrounding = number(v, 40, 90);
+        break;
+      case 'u':
+        if (v !== '1') invalid();
+        t.explicitBrightness = true;
         break;
       case 'd':
         t.dynamic = v === '1' ? true : v === '0' ? false : invalid();
