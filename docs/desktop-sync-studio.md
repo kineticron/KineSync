@@ -124,7 +124,7 @@ shift timing, stretch between two points, find and replace, add instrumental
 breaks, fix instant last words (lrc.red: a threshold you set, then a natural length, a set amount more on the last words or the lines, or each one to hear and nudge, the last word's start and end and the line's start and end, where the word's End +0.10 asks, right under the word, whether to start the next line later or let it overlap when there is no room left), check the song, tidy capitals and
 punctuation (and lowercase every word but the first), remove or edit the
 syllables of a word in the lines you pick (click the gaps between its
-letters for a new split), and split syllables in the language picked there. For lines selected in the list (**Select lines**, then Done):
+letters for a new split), split syllables in the language picked there, and join short syllables (under a time you set, keeping English compound words such as some·thing split if ticked, as on the phone). For lines selected in the list (**Select lines**, then Done):
 combine, split at a word, spread words, close gaps, clear word timing,
 ad-libs, duet (several lines at once) and delete. Hindi / English script is
 the phone's only, as it uses the phone's Gemini key.

@@ -10,6 +10,7 @@ import {
   type StudioLine, type StudioProject, type StudioWord,
 } from '@/lib/sync-studio/engine';
 import { guessLineSyllables, type SyllableLanguage } from '@/lib/sync-studio/syllables';
+import { isCompoundSplit } from '@/lib/sync-studio/compound-words';
 
 const round = (value: number) => Math.max(0, Math.round(value));
 const sorted = (indices: number[]) => Array.from(new Set(indices)).sort((a, b) => a - b);
@@ -311,6 +312,69 @@ export function splitSyllablesIn(project: StudioProject, indices: number[] | nul
     return result.project;
   }, project);
   return { project: out, words };
+}
+
+/**
+ * "Join short syllables": each word of these rows (or the whole song) sung in
+ * less than `thresholdMs`, first start to last end, becomes one syllable,
+ * running from the first part's start to the last part's end. Longer words
+ * keep their syllables. Words with an unsynced syllable are left alone.
+ * With `keepCompounds`, a split between two English words (some·thing,
+ * flat·line, lib/sync-studio/compound-words.ts) stays: each side is joined on
+ * its own (whole when that side is shorter than the threshold), never across it.
+ */
+export function joinShortSyllablesIn(project: StudioProject, indices: number[] | null, thresholdMs: number,
+  { keepCompounds = false }: { keepCompounds?: boolean } = {}) {
+  const targets = indices ? sorted(indices) : project.lines.map((_, i) => i);
+  let words = 0;
+  let joins = 0;
+  if (!(thresholdMs > 0)) return { project, words, joins };
+  const length = (unit: StudioWord) => (unit.end ?? 0) - (unit.start ?? 0);
+  const merge = (a: StudioWord, b: StudioWord): StudioWord => ({ text: a.text + b.text, start: Math.min(a.start!, b.start!), end: Math.max(a.end!, b.end!),
+    ...(b.joinNext ? { joinNext: true } : {}) });
+  const lines = project.lines.map((row, index) => {
+    if (!targets.includes(index) || !isLyric(row)) return row;
+    const units: StudioWord[] = [];
+    let changed = false;
+    for (const group of wordGroups(row)) {
+      const pieces = row.words.slice(group.from, group.to + 1);
+      const timed = pieces.every((unit) => unit.start != null && unit.end != null);
+      const joined = pieces.length > 1 && timed
+        ? compoundParts(pieces, keepCompounds).flatMap((part) => joinShortPieces(part, thresholdMs, length, merge))
+        : pieces;
+      if (joined.length !== pieces.length) { changed = true; words++; joins += pieces.length - joined.length; }
+      units.push(...joined);
+    }
+    return changed ? { ...row, words: units } : row;
+  });
+  return { project: joins ? withLines(project, lines) : project, words, joins };
+}
+
+/**
+ * One word's pieces, judged as a whole: a word sung in less than
+ * `thresholdMs`, first start to last end, becomes one piece, and a longer
+ * word keeps the syllables it was split into, short ones included. Judging
+ * the word rather than each piece never leaves a cut in an odd place.
+ */
+function joinShortPieces<T>(pieces: T[], thresholdMs: number, length: (piece: T) => number, merge: (first: T, second: T) => T): T[] {
+  if (pieces.length < 2) return pieces;
+  const whole = pieces.reduce((joined, piece) => merge(joined, piece));
+  return length(whole) < thresholdMs ? [whole] : pieces;
+}
+
+/** A word's syllables cut at its compound splits (all one part without `keepCompounds`). */
+function compoundParts(pieces: StudioWord[], keepCompounds: boolean): StudioWord[][] {
+  if (!keepCompounds) return [pieces];
+  const parts: StudioWord[][] = [[]];
+  pieces.forEach((piece, i) => {
+    parts[parts.length - 1].push(piece);
+    if (i < pieces.length - 1) {
+      const before = pieces.slice(0, i + 1).map((unit) => unit.text).join('');
+      const after = pieces.slice(i + 1).map((unit) => unit.text).join('');
+      if (isCompoundSplit(before, after)) parts.push([]);
+    }
+  });
+  return parts;
 }
 
 // ---------- Text ----------

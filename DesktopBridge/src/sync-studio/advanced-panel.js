@@ -35,7 +35,7 @@
     let tool = null;
     let result = "";
     const fields = { shift: "0.5", stretch: ["", "", "", ""], find: "", replace: "", matchCase: false, wholeWord: true, onlySelected: true,
-      resplit: null, breaks: "8", threshold: "350", wordMore: "200", lineMore: "500", listing: null, asking: null, comma: false, capitalize: true, splitWord: null, unsplitKey: null, unticked: new Set(), editing: null };
+      resplit: null, breaks: "8", joinMs: "300", keepCompounds: true, threshold: "350", wordMore: "200", lineMore: "500", listing: null, asking: null, comma: false, capitalize: true, splitWord: null, unsplitKey: null, unticked: new Set(), editing: null };
 
     const project = () => history.project();
     const done = (message) => { result = message; render(); };
@@ -211,6 +211,11 @@
         ${section("tidy", "Tidy capitals and punctuation", `In ${scopeLabel}. Timing stays.`,
           `<div class="row">${button("capitalize", "Capitalise first words")}${button("punctuation", "Remove end , and .")}${button("lowercase", "Lowercase other words")}</div>`)}
         ${section("unsplit", "Remove / edit syllables in words", "Pick a word split into syllables, then make it whole again or split it another way, in the lines you pick.", unsplitBody(current))}
+        ${section("joinsyllables", "Join short syllables", `Auto-split words (common on lrc.red) can have syllables too short to light up cleanly. In ${scopeLabel}, a word sung in less than this becomes one syllable, from its first start to its last end. Longer words keep their syllables.`,
+          `<div class="time-row"><span class="time-label">Syllables under</span><input type="number" step="10" min="1" max="2000" data-field="joinMs" value="${escape(fields.joinMs)}" /> ms</div>
+           ${check("keepCompounds", "Keep English compound words split (some·thing, flat·line)", fields.keepCompounds)}
+           ${fields.keepCompounds ? '<p class="muted small">A split between two English words stays, and each side is joined on its own. A few ordinary words made of two words (car·pet, sea·son) keep their split too.</p>' : ""}
+           ${button("joinsyllables", "Join syllables", { cls: "button primary" })}`)}
         ${section("syllables", "Split syllables", `Guess syllables in ${scopeLabel}. Words you split already stay.`,
           `<label class="field">Language <select data-field="syllable-language">${K.SYLLABLE_LANGUAGES.map((entry) => `<option value="${escape(entry.id)}"${entry.id === settings().syllableLanguage ? " selected" : ""}>${escape(entry.label)}</option>`).join("")}</select></label>
            ${button("syllables", "Split syllables", { cls: "button primary" })}`)}
@@ -396,6 +401,16 @@
         fields.unsplitKey = null;
         done(`“${word.shown.replace(/·/g, "")}” is whole again in ${plural(places.length, "line")}. Timing kept.`);
       },
+      joinsyllables: () => {
+        const sc = scope();
+        const ms = Math.min(2000, Math.round(Number(fields.joinMs)));
+        if (!(ms > 0)) { done("Enter how many milliseconds, like 150."); return; }
+        const options = { keepCompounds: fields.keepCompounds };
+        const out = A.joinShortSyllablesIn(project(), sc, ms, options);
+        if (!out.joins) { done(`No synced syllables under ${ms} ms to join in ${sc ? plural(sc.length, "selected line") : "the whole song"}.`); return; }
+        apply((p) => A.joinShortSyllablesIn(p, sc, ms, options).project);
+        done(`Joined ${plural(out.joins, "syllable")} in ${plural(out.words, "word")}.`);
+      },
       syllables: () => {
         const sc = scope();
         const language = settings().syllableLanguage;
@@ -474,7 +489,11 @@
     body.addEventListener("change", (event) => {
       const target = event.target;
       if (target.dataset.field === "syllable-language") { updateSettings({ syllableLanguage: target.value }); return; }
-      if (target.type === "checkbox" && target.dataset.field) fields[target.dataset.field] = target.checked;
+      if (target.type === "checkbox" && target.dataset.field) {
+        fields[target.dataset.field] = target.checked;
+        // Its note shows only while it is ticked.
+        if (target.dataset.field === "keepCompounds") render();
+      }
       else if (target.dataset.field === "threshold") render();
       else if (target.type === "checkbox" && target.dataset.place) {
         if (target.checked) fields.unticked.delete(target.dataset.place); else fields.unticked.add(target.dataset.place);

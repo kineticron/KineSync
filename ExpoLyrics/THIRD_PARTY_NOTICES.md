@@ -69,3 +69,11 @@ bundles TeX hyphenation patterns from the
 Spanish, Portuguese, French, Italian, German, Indonesian, Turkish, Polish and
 Russian are used), and [`syllable`](https://github.com/words/syllable) 5.0.1
 (MIT license) for English syllable counts.
+
+"Keep English compound words split" (Sync Studio's "Join short syllables")
+checks words against common English words taken from the SCOWL word lists
+(Copyright 2000-2016 by Kevin Atkinson), through the npm package
+[`wordlist-english`](https://github.com/jacobsalmela/wordlist-english) 1.2.1
+(MIT license). `scripts/build-compound-words.cjs` builds
+`lib/sync-studio/compound-words-data.ts` from it. The SCOWL notice is in
+[THIRD_PARTY_LICENSES/SCOWL-Copyright](THIRD_PARTY_LICENSES/SCOWL-Copyright).

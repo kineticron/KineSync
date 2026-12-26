@@ -131,6 +131,12 @@ Languages:
 - Korean: every Hangul block is a syllable (사·랑·해).
 Romanized lyrics (Hindi or Punjabi written in English letters) are Latin
 script, so pick the language whose rules fit best and expect some fixing.
+The other way, "Join short syllables" in Advanced joins syllables too short to
+light up cleanly (common in auto-split lrc.red syncs), in the selected lines or
+the whole song. A word sung in less than the time you set (300 ms to start)
+becomes one syllable, from its first start to its last end. Longer words keep
+their syllables. "Keep English compound words split" leaves a split between two
+English words (some·thing, flat·line) in place and joins each side on its own.
 Words you already split are never changed, synced words keep their timing,
 and Undo takes a guess back. Hold a row and choose "Adjust words" to fix single
 words: tap a word, correct its spelling (timing kept), nudge its start or end

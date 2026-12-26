@@ -1,6 +1,6 @@
 # Third-party notices
 
-These notices cover `src/lyrics-view/`, the lyric players that Sync Studio's preview uses.
+These notices cover `src/lyrics-view/`, the lyric players that Sync Studio's preview uses, and `src/sync-studio/sync-studio-shared.js`, Sync Studio's code from the KineSync app.
 
 ## Lyric renderers from the KineSync app
 
@@ -15,3 +15,6 @@ The details of what each renderer copies or adapts are in [ExpoLyrics/THIRD_PART
 
 The Desktop Bridge is licensed under GPL-3.0-only. Section 13 of the GNU GPL v3 allows combining it with works under the GNU AGPL v3. The AGPL v3 terms continue to apply to these renderers, and its section 13 (interaction through a network) applies to the combination. The license text is in [THIRD_PARTY_LICENSES/AGPL-3.0.txt](THIRD_PARTY_LICENSES/AGPL-3.0.txt).
 
+## Sync Studio code from the KineSync app
+
+`src/sync-studio/sync-studio-shared.js` is built by `ExpoLyrics/scripts/build-desktop-sync-studio.mjs` from the app's Sync Studio code. It bundles [`hyphen`](https://github.com/ytiurin/hyphen) 1.14.1 (ISC license) with TeX hyphenation patterns from [hyph-utf8](https://www.ctan.org/pkg/hyph-utf8), [`syllable`](https://github.com/words/syllable) 5.0.1 (MIT license), and common English words from the SCOWL word lists (Copyright 2000-2016 by Kevin Atkinson) through [`wordlist-english`](https://github.com/jacobsalmela/wordlist-english) 1.2.1 (MIT license). The SCOWL notice is in [THIRD_PARTY_LICENSES/SCOWL-Copyright](THIRD_PARTY_LICENSES/SCOWL-Copyright), and the details are in [ExpoLyrics/THIRD_PARTY_NOTICES.md](../ExpoLyrics/THIRD_PARTY_NOTICES.md).

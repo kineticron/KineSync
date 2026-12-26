@@ -17,6 +17,7 @@
     {"args":["scripts/check-sync-studio-commands.mjs"]},
     {"args":["scripts/check-sync-studio-ask.mjs"]},
     {"args":["scripts/check-sync-studio-draft.mjs"]},
+    {"args":["scripts/check-sync-studio-join.mjs"]},
     {"args":["scripts/check-lyrics-packet-transition.cjs"]},
     {"args":["scripts/check-native-inactive-work.cjs"]},
     {"args":["scripts/check-native-glyph-idle.cjs"]},

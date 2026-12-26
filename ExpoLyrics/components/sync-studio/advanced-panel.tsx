@@ -11,7 +11,7 @@ import {
   addBreaks, capitalizeLineStarts, checkSong, clearWordTiming, closeGaps, combineLines, deleteLines, editLyricsText, extendLastWords, extendLineEnds, findReplace, fixLastWords, INSTANT_MS, instantLastUnits, instantLastWordLines, lastWordRoom, lineStartOf, nudgeLineEdge, pushNextLine, rowEnd, joinSplitWords, splitWordsInSong,
   type SplitWordPlace,
   parseSignedTime, projectAsText, removeTrailingPunctuation, setAdLibs, shiftLines, splitLineAt, splitSyllablesIn, spreadWordsEvenly,
-  lowercaseInnerWords, resplitSplitWords, splitPositions, stretchTiming,
+  lowercaseInnerWords, resplitSplitWords, splitPositions, stretchTiming, joinShortSyllablesIn,
 } from '@/lib/sync-studio/advanced';
 import { canBeDuet, lineText, parseTimeInput, setDuet, setWordTiming, type StudioProject } from '@/lib/sync-studio/engine';
 import {
@@ -189,6 +189,13 @@ export function AdvancedPanel({ open, project, selection, position, syllableLang
             apply((p) => resplitSplitWords(p, places, positions).project);
             done(`“${shown.replace(/·/g, '')}” split the new way in ${plural(out.changed, 'line')}. Timing kept.`);
           }} />)}
+        {section('joinsyllables', 'git-merge-outline', 'Join short syllables', `Auto-split words (common on lrc.red) can have syllables too short to light up cleanly. In ${scopeLabel}, a word sung in less than this becomes one syllable, from its first start to its last end. Longer words keep their syllables.`,
+          <JoinSyllablesTool onJoin={(ms, keepCompounds) => {
+            const out = joinShortSyllablesIn(project, scope, ms, { keepCompounds });
+            if (!out.joins) { done(`No synced syllables under ${ms} ms to join in ${scopeLabel}.`); return; }
+            apply((p) => joinShortSyllablesIn(p, scope, ms, { keepCompounds }).project);
+            done(`Joined ${plural(out.joins, 'syllable')} in ${plural(out.words, 'word')}.`);
+          }} />)}
         {section('syllables', 'cut-outline', 'Split syllables', `Guess ${syllableLanguageLabel(syllableLanguage).split(' · ')[0]} syllables in ${scopeLabel}. Words you split already stay.`,
           <View style={styles.stack}>
             <Text style={styles.hint}>Language</Text>
@@ -348,6 +355,27 @@ function BreaksTool({ onAdd }: { onAdd: (gapMs: number) => void }) {
     </View>
     {!valid ? <Text style={styles.hint}>At least 3 seconds (KineSync shows shorter gaps without a break).</Text> : null}
     <Button style={[styles.primary, !valid && styles.disabled]} disabled={!valid} onPress={() => onAdd(gap!)}><Text style={styles.primaryText}>Add breaks</Text></Button>
+  </View>;
+}
+
+function JoinSyllablesTool({ onJoin }: { onJoin: (ms: number, keepCompounds: boolean) => void }) {
+  const [text, setText] = useState('300');
+  const [keepCompounds, setKeepCompounds] = useState(true);
+  const typed = Math.round(Number(text));
+  const ms = typed > 0 ? Math.min(2000, typed) : 0;
+  return <View style={styles.stack}>
+    <View style={styles.timeRow}>
+      <Text style={[styles.hint, styles.timeLabel]}>Syllables under</Text>
+      <TextInput style={[styles.input, styles.flex]} value={text} onChangeText={setText} keyboardType="numbers-and-punctuation"
+        accessibilityLabel="Shortest syllable, in milliseconds" />
+      <Text style={styles.hint}>ms</Text>
+    </View>
+    <Button style={styles.secondary} onPress={() => setKeepCompounds((on) => !on)} accessibilityRole="checkbox" accessibilityState={{ checked: keepCompounds }}>
+      <Ionicons name={keepCompounds ? 'checkbox' : 'square-outline'} size={18} color={keepCompounds ? Design.accent : Design.text} />
+      <Text style={[styles.buttonText, styles.flex]}>Keep English compound words split (some·thing, flat·line)</Text>
+    </Button>
+    {keepCompounds ? <Text style={styles.hint}>A split between two English words stays, and each side is joined on its own. A few ordinary words made of two words (car·pet, sea·son) keep their split too.</Text> : null}
+    <Button style={[styles.primary, !ms && styles.disabled]} disabled={!ms} onPress={() => onJoin(ms, keepCompounds)}><Text style={styles.primaryText}>Join syllables</Text></Button>
   </View>;
 }
 
