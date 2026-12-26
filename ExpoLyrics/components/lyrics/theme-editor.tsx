@@ -1,8 +1,10 @@
 import Ionicons from '@react-native-vector-icons/ionicons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { fromHex, toHex, brightReveal, backdrop, type HSV } from '@/lib/theme-colors';
 import { Asset } from 'expo-asset';
 import { BlurView } from 'expo-blur';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
@@ -16,8 +18,8 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import { GestureHandlerRootView, ScrollView } from 'react-native-gesture-handler';
-import { MotionPressable as Pressable } from '@/components/ui/motion-pressable';
+import { Gesture, GestureDetector, GestureHandlerRootView, ScrollView } from 'react-native-gesture-handler';
+import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
 import Animated, { FadeIn } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { DEMO_LYRICS } from '@/lib/onboarding-demo-lyrics';
@@ -31,7 +33,7 @@ import {
   type Theme,
 } from '@/lib/lyric-theme';
 import { TOUR_DURATION_MS, TOUR_TRACK } from '@/store/player-tour-store';
-import { ArtworkBackground } from './artwork-background';
+import { ArtworkBackground, StaticArtworkBackground } from './artwork-background';
 import { RustLyricsView } from './rust/rust-lyrics-view';
 import { useAlbumColors } from './use-lyric-theme';
 
@@ -43,7 +45,7 @@ const labels = [
   'Highlight color',
   'UI accent',
   'Background',
-  'Surrounding lines',
+  'Brightness of inactive lines',
 ];
 const palettes = Object.values(presets);
 const art = 'Match album art';
@@ -60,13 +62,81 @@ function Button({
   plain?: boolean;
 }) {
   return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={onPress}
-      style={({ pressed }) => [s.button, plain && s.plain, selected && s.selected, pressed && s.pressed]}
-    >
-      <Text style={[s.label, selected && s.ink]}>{label}</Text>
-    </Pressable>
+    <SettingsButton onPress={onPress} accessibilityState={{ selected }} style={[s.button, plain && s.plain]}>
+      <Text style={[settingsButtonStyles.text, s.center]}>{label}</Text>
+      {selected && <Ionicons name="checkmark" size={16} color="#FFFFFF" />}
+    </SettingsButton>
+  );
+}
+
+function PercentageSlider({
+  label,
+  value,
+  min,
+  max,
+  change,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  change: (next: number) => void;
+}) {
+  const width = useRef(0);
+  const latest = useRef(change);
+  latest.current = change;
+  const gesture = useMemo(() => {
+    function update({ x }: { x: number }) {
+      if (width.current <= 0) return;
+      const fraction = Math.max(0, Math.min(1, (x - 14) / width.current));
+      latest.current(min + Math.round((fraction * (max - min)) / 5) * 5);
+    }
+    return Gesture.Race(
+      Gesture.Pan()
+        .activeOffsetX([-3, 3])
+        .failOffsetY([-10, 10])
+        .runOnJS(true)
+        .onStart(update)
+        .onUpdate(update)
+        .onEnd(update),
+      Gesture.Tap()
+        .runOnJS(true)
+        .onEnd((event, success) => {
+          if (success) update(event);
+        }),
+    );
+  }, [min, max]);
+  const progress = `${(100 * (value - min)) / (max - min)}%` as const;
+  return (
+    <GestureDetector gesture={gesture}>
+      <View
+        accessible
+        accessibilityRole="adjustable"
+        accessibilityLabel={label}
+        accessibilityValue={{ min, max, now: value, text: value + '%' }}
+        accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+        onAccessibilityAction={({ nativeEvent }) =>
+          change(Math.max(min, Math.min(max, value + (nativeEvent.actionName === 'increment' ? 5 : -5))))
+        }
+        style={s.slider}
+      >
+        <View
+          style={s.rail}
+          onLayout={(e) => {
+            width.current = e.nativeEvent.layout.width;
+          }}
+        >
+          <View style={[s.fill, { width: progress }]} />
+          <View style={[s.thumb, { left: progress }]}>
+            <BlurView intensity={34} tint="light" style={StyleSheet.absoluteFill} />
+          </View>
+        </View>
+        <View style={s.ends}>
+          <Text style={s.note}>{min}%</Text>
+          <Text style={s.note}>{max}%</Text>
+        </View>
+      </View>
+    </GestureDetector>
   );
 }
 
@@ -75,70 +145,165 @@ function Swatches({
   theme,
   change,
 }: {
-  field: 'highlight' | 'accent' | 'tint';
+  field: 'highlight' | 'accent' | 'overlay';
   theme: Theme;
   change: (t: Theme) => void;
 }) {
   return (
     <View style={[s.row, { paddingHorizontal: 0 }]}>
       {palettes.map((p) => {
-        const color = p[field];
+        const color = field === 'overlay' ? p.tint : p[field];
         return (
-          <Pressable
+          <SettingsButton
             key={color}
             accessibilityRole="button"
             accessibilityLabel={color}
             accessibilityState={{ selected: theme[field] === color }}
             onPress={() => change({ ...theme, [field]: color })}
-            style={[s.swatch, { backgroundColor: color }]}
+            style={s.swatch}
           >
+            <View pointerEvents="none" style={[s.color, { backgroundColor: color }]} />
             {theme[field] === color && (
-              <Ionicons name="checkmark" size={21} color={field === 'tint' ? 'white' : '#121621'} />
+              <Ionicons name="checkmark" size={21} color={field === 'overlay' ? 'white' : '#121621'} />
             )}
-          </Pressable>
+          </SettingsButton>
         );
       })}
     </View>
   );
 }
 
-function ColorChoice({
-  field,
-  theme,
-  change,
+function ColorSurface({
+  x,
+  y,
+  update,
+  children,
 }: {
-  field: 'highlight' | 'accent';
-  theme: Theme;
-  change: (t: Theme) => void;
+  x: number;
+  y?: number;
+  update: (x: number, y: number) => void;
+  children: React.ReactNode;
 }) {
-  const [hex, setHex] = useState('');
+  const bounds = useRef({ width: 1, height: 1 });
+  const latest = useRef(update);
+  latest.current = update;
+  const gesture = useMemo(() => {
+    function move(e: { x: number; y: number }) {
+      latest.current(
+        Math.min(1, Math.max(0, e.x / bounds.current.width)),
+        Math.min(1, Math.max(0, e.y / bounds.current.height)),
+      );
+    }
+    return Gesture.Pan().minDistance(0).runOnJS(true).onStart(move).onUpdate(move).onEnd(move);
+  }, []);
+  return (
+    <GestureDetector gesture={gesture}>
+      <View
+        onLayout={(e) => {
+          bounds.current = e.nativeEvent.layout;
+        }}
+        style={{ height: y === undefined ? 30 : 124 }}
+      >
+        <View
+          pointerEvents="none"
+          style={{
+            ...StyleSheet.absoluteFill,
+            borderRadius: 15,
+            borderWidth: 1,
+            borderColor: '#ffffff50',
+            overflow: 'hidden',
+          }}
+        >
+          {children}
+        </View>
+        <View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            left: `${x * 100}%`,
+            top: `${(y ?? 0.5) * 100}%`,
+            margin: -10,
+            width: 20,
+            height: 20,
+            borderRadius: 10,
+            borderWidth: 3,
+            borderColor: 'white',
+            boxShadow: '0 1px 5px #0009',
+          }}
+        />
+      </View>
+    </GestureDetector>
+  );
+}
+
+function ColorPicker({
+  initial,
+  label,
+  preview,
+  confirm,
+  cancel,
+}: {
+  initial: string;
+  label: string;
+  preview: (value: string) => void;
+  confirm: (value: string) => void;
+  cancel: () => void;
+}) {
+  const [hex, setHex] = useState(initial);
+  const [color, setColor] = useState(() => fromHex(initial));
+  function pick(next: HSV) {
+    setColor(next);
+    const value = toHex(next);
+    setHex(value);
+    preview(value);
+  }
+  const value = '#' + hex.trim().replace(/^#/, '').toUpperCase();
   return (
     <>
-      <Swatches field={field} theme={theme} change={change} />
-      <Button
-        label={art}
-        selected={theme[field] === 'album'}
-        onPress={() => change({ ...theme, [field]: 'album' })}
-      />
       <View style={s.row}>
+        <Text style={[s.label, s.flex]}>{label}</Text>
+        <View style={[s.dot, { backgroundColor: initial }]} />
         <TextInput
+          style={[s.input, { width: 110 }]}
           accessibilityLabel="Custom hex color"
-          placeholder="#RRGGBB"
-          placeholderTextColor="#ADACBC"
-          style={[s.input, s.flex]}
           value={hex}
           maxLength={7}
           autoCapitalize="characters"
           autoCorrect={false}
-          onChangeText={setHex}
-        />
-        <Button
-          label="Use custom"
-          onPress={() => {
-            const value = '#' + hex.trim().replace(/^#/, '').toUpperCase();
-            if (!isHex(value)) return Alert.alert('Enter a six-digit hex color', 'For example, #FFD36E');
-            change({ ...theme, [field]: value });
+          onChangeText={(raw) => {
+            setHex(raw);
+            const next = '#' + raw.trim().replace(/^#/, '').toUpperCase();
+            if (isHex(next)) {
+              setColor(fromHex(next));
+              preview(next);
+            }
           }}
+        />
+      </View>
+      <ColorSurface x={color.s} y={1 - color.v} update={(s, y) => pick({ ...color, s, v: 1 - y })}>
+        <LinearGradient
+          style={StyleSheet.absoluteFill}
+          colors={['#FFFFFF', toHex({ ...color, s: 1, v: 1 })]}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 0 }}
+        />
+        <LinearGradient style={StyleSheet.absoluteFill} colors={['#00000000', '#000000']} />
+      </ColorSurface>
+      <ColorSurface x={color.h} update={(h) => pick({ ...color, h })}>
+        <LinearGradient
+          style={StyleSheet.absoluteFill}
+          colors={['#f00', '#ff0', '#0f0', '#0ff', '#00f', '#f0f', '#f00']}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 0 }}
+        />
+      </ColorSurface>
+      <View style={s.row}>
+        <Button label="Cancel" onPress={cancel} />
+        <Button
+          label="Confirm"
+          onPress={() =>
+            isHex(value) ? confirm(value) : Alert.alert('Enter a six-digit hex color', 'For example, #FFD36E')
+          }
         />
       </View>
     </>
@@ -170,14 +335,21 @@ export function ThemeEditor({
   const landscape = width > height;
   const review = index === steps.length;
   const field = steps[index];
-  const resolved = useAlbumColors(draft, Asset.fromModule(cover).uri);
+  const [custom, setCustom] = useState<string | null>(null);
+  const resolved = useAlbumColors(
+    custom && (field === 'highlight' || field === 'accent') ? { ...draft, [field]: custom } : draft,
+    Asset.fromModule(cover).uri,
+    true,
+  );
   const { accent } = resolved;
   const values = [
     draft.style === 'spicy' ? 'Spicy' : 'AMLL',
     draft.size + '%',
     display(draft.highlight),
     display(draft.accent),
-    (draft.dynamic ? 'Dynamic' : 'Static') + ' · ' + display(draft.tint),
+    draft.dynamic
+      ? 'Dynamic · ' + (draft.overlay === 'native' ? 'No overlay' : draft.overlay)
+      : 'Static · Blurred cover',
     draft.surrounding + '%',
   ];
   useEffect(() => {
@@ -193,19 +365,28 @@ export function ThemeEditor({
     return () => clearTimeout(timer);
   }, [active, anchor, review]);
   function change(next: Theme) {
+    const background = resolved.coverBackground
+      ? backdrop(resolved.coverBackground, next.dynamic, next.overlay)
+      : next.tint === 'native'
+        ? '#0A0B11'
+        : next.tint;
     const poor = (['highlight', 'accent'] as const).filter(
       (k) =>
         isHex(next[k]) &&
-        (next[k] !== draft[k] || next.tint !== draft.tint) &&
-        contrast(next[k], next.tint === 'native' ? '#0A0B11' : next.tint) < (k === 'highlight' ? 10 : 6),
+        (next[k] !== draft[k] ||
+          next.tint !== draft.tint ||
+          next.dynamic !== draft.dynamic ||
+          next.overlay !== draft.overlay) &&
+        contrast(next[k], background) < (k === 'highlight' ? 4.5 : 3),
     );
     if (!poor.length) return setDraft(next);
-    Alert.alert('Low contrast', 'The ' + poor.join(' and ') + ' may be hard to see against this tint.', [
+    Alert.alert('Low contrast', 'The ' + poor.join(' and ') + ' may be hard to see against the background.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Keep anyway', onPress: () => setDraft(next) },
     ]);
   }
   function jump(i: number, t = draft) {
+    setCustom(null);
     setEntry(t);
     setIndex(i);
     setImporting(false);
@@ -224,7 +405,7 @@ export function ThemeEditor({
           <Text style={{ color: accent }}>{TOUR_TRACK.artist}</Text>
         </View>
         <Ionicons name="mic" size={20} color={accent} />
-        <Pressable
+        <SettingsButton
           hitSlop={10}
           accessibilityLabel={anchor.isPlaying ? 'Pause preview' : 'Play preview'}
           onPress={() => {
@@ -239,7 +420,7 @@ export function ThemeEditor({
           }}
         >
           <Ionicons name={anchor.isPlaying ? 'pause' : 'play'} size={28} color={accent} />
-        </Pressable>
+        </SettingsButton>
       </View>
       <View style={s.flex}>
         <RustLyricsView
@@ -249,7 +430,7 @@ export function ThemeEditor({
           demoDurationMs={TOUR_DURATION_MS}
           demoStyle={draft.style}
           theme={
-            draft.highlight === 'native' && draft.surrounding === 60
+            !(custom && field === 'highlight') && draft.highlight === 'native' && draft.surrounding === 60
               ? { size: draft.size, highlight: '', surrounding: 60 }
               : resolved
           }
@@ -264,14 +445,21 @@ export function ThemeEditor({
         {!review && draft.dynamic && (
           <>
             <ArtworkBackground uri={Asset.fromModule(cover).uri} active={active} playing={anchor.isPlaying} />
-            {draft.tint !== 'native' && (
-              <View style={[StyleSheet.absoluteFill, { backgroundColor: draft.tint + '99' }]} />
+            {draft.overlay !== 'native' && (
+              <View style={[StyleSheet.absoluteFill, { backgroundColor: draft.overlay + '99' }]} />
             )}
           </>
         )}
+        {!draft.dynamic && !review && (
+          <StaticArtworkBackground
+            uri={Asset.fromModule(cover).uri}
+            active={active}
+            fallback={resolved.tint}
+          />
+        )}
         <SafeAreaView style={s.flex}>
           <KeyboardAvoidingView style={s.flex} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-            <View style={s.row}>
+            <View style={[s.row, { marginVertical: 6 }]}>
               <Button plain label="Close" onPress={close} />
               {!review && (
                 <>
@@ -295,7 +483,11 @@ export function ThemeEditor({
                   !review && !landscape && { maxHeight: height * 0.52 },
                 ]}
               >
-                <ScrollView key={index} keyboardShouldPersistTaps="handled" contentContainerStyle={s.content}>
+                <ScrollView
+                  key={custom ? 'picker' : index}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={s.content}
+                >
                   <Animated.View entering={FadeIn.duration(220)} style={s.stack}>
                     {review ? (
                       <>
@@ -306,19 +498,20 @@ export function ThemeEditor({
                         />
                         <View style={s.wrap}>
                           {Object.entries(presets).map(([name, p]) => (
-                            <Pressable
+                            <SettingsButton
                               accessibilityRole="button"
                               key={name}
                               onPress={() => change(p)}
-                              style={[s.tile, { backgroundColor: p.tint, borderColor: p.accent }]}
+                              style={s.tile}
                             >
-                              <Text style={[s.label, { color: p.highlight }]}>{name}</Text>
+                              <Text style={s.label}>{name}</Text>
+                              <View style={[s.dot, { backgroundColor: p.highlight }]} />
                               <Ionicons name="musical-note" color={p.accent} size={16} />
-                            </Pressable>
+                            </SettingsButton>
                           ))}
                         </View>
                         {steps.map((key, i) => (
-                          <Pressable
+                          <SettingsButton
                             accessibilityRole="button"
                             key={key}
                             style={s.item}
@@ -327,9 +520,9 @@ export function ThemeEditor({
                               jump(i);
                             }}
                           >
-                            <Text style={s.label}>{labels[i]}</Text>
+                            <Text style={settingsButtonStyles.text}>{labels[i]}</Text>
                             <Text style={s.note}>{values[i]} ›</Text>
-                          </Pressable>
+                          </SettingsButton>
                         ))}
                         <View style={s.row}>
                           <Button label="Import" onPress={() => setImporting(!importing)} />
@@ -370,7 +563,6 @@ export function ThemeEditor({
                           </>
                         )}
                         <Button
-                          selected
                           label="Apply theme"
                           onPress={() =>
                             void apply(draft).catch(() =>
@@ -379,6 +571,17 @@ export function ThemeEditor({
                           }
                         />
                       </>
+                    ) : custom && (field === 'highlight' || field === 'accent') ? (
+                      <ColorPicker
+                        initial={custom}
+                        label={labels[index]}
+                        preview={setCustom}
+                        confirm={(value) => {
+                          change({ ...draft, [field]: value });
+                          setCustom(null);
+                        }}
+                        cancel={() => setCustom(null)}
+                      />
                     ) : (
                       <>
                         <Text style={s.title}>{labels[index]}</Text>
@@ -396,24 +599,34 @@ export function ThemeEditor({
                           </View>
                         )}
                         {(field === 'size' || field === 'surrounding') && (
-                          <View style={s.row}>
-                            {[-5, 5].map((delta) => (
-                              <Button
-                                key={delta}
-                                label={delta > 0 ? '+ 5%' : '− 5%'}
-                                onPress={() => {
-                                  const [lo, hi] = field === 'size' ? [80, 130] : [40, 75];
-                                  change({
-                                    ...draft,
-                                    [field]: Math.min(hi, Math.max(lo, draft[field] + delta)),
-                                  });
-                                }}
-                              />
-                            ))}
-                          </View>
+                          <PercentageSlider
+                            label={labels[index]}
+                            value={draft[field]}
+                            min={field === 'size' ? 80 : 40}
+                            max={field === 'size' ? 130 : 75}
+                            change={(value) =>
+                              setDraft((old) => (old[field] === value ? old : { ...old, [field]: value }))
+                            }
+                          />
                         )}
                         {(field === 'highlight' || field === 'accent') && (
-                          <ColorChoice field={field} theme={draft} change={change} />
+                          <>
+                            <Swatches field={field} theme={draft} change={change} />
+                            <Button
+                              label={art}
+                              selected={draft[field] === 'album'}
+                              onPress={() => change({ ...draft, [field]: 'album' })}
+                            />
+                            <Button
+                              label="Custom color"
+                              onPress={() => setCustom(isHex(draft[field]) ? draft[field] : resolved[field])}
+                            />
+                            {field === 'highlight' &&
+                              isHex(draft.highlight) &&
+                              brightReveal(draft.highlight) !== draft.highlight && (
+                                <Text style={s.note}>Sung text brightened to {resolved.highlight}</Text>
+                              )}
+                          </>
                         )}
                         {field === 'dynamic' && (
                           <>
@@ -427,11 +640,21 @@ export function ThemeEditor({
                                 />
                               ))}
                             </View>
-                            <Swatches field="tint" theme={draft} change={change} />
+                            {draft.dynamic ? (
+                              <>
+                                <Button
+                                  label="No overlay"
+                                  selected={draft.overlay === 'native'}
+                                  onPress={() => change({ ...draft, overlay: 'native' })}
+                                />
+                                <Swatches field="overlay" theme={draft} change={change} />
+                              </>
+                            ) : (
+                              <Text style={s.note}>A soft, still blur of the album cover.</Text>
+                            )}
                           </>
                         )}
                         <Button
-                          selected
                           label={editing || index === 5 ? 'Review' : 'Continue'}
                           onPress={() => next()}
                         />
@@ -471,50 +694,40 @@ const s = StyleSheet.create({
     borderWidth: 1,
   },
   cover: { width: 46, height: 46, borderRadius: 12 },
-  button: {
-    borderRadius: 18,
-    backgroundColor: '#FFFFFF19',
-    paddingHorizontal: 14,
-    minHeight: 46,
-    justifyContent: 'center',
-    alignItems: 'center',
-    flexGrow: 1,
+  button: { flexGrow: 1, flexBasis: 0, paddingHorizontal: 10, gap: 4, justifyContent: 'center' },
+  plain: { flexGrow: 0, flexBasis: 'auto', paddingHorizontal: 10, minHeight: 40, paddingVertical: 8 },
+  center: { textAlign: 'center', flex: 0 },
+  label: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
+  slider: { paddingTop: 20, paddingHorizontal: 14, minHeight: 68 },
+  rail: { height: 7, backgroundColor: '#FFFFFF30', borderRadius: 7, justifyContent: 'center' },
+  fill: { height: 7, backgroundColor: '#FFFFFFB8', borderRadius: 7 },
+  thumb: {
+    position: 'absolute',
+    width: 28,
+    height: 28,
+    marginLeft: -14,
+    borderRadius: 14,
+    overflow: 'hidden',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFFDF',
+    backgroundColor: '#FFFFFF66',
   },
-  plain: { backgroundColor: 'transparent', flexGrow: 0, paddingHorizontal: 9 },
-  selected: { backgroundColor: '#A8F0CF' },
-  pressed: { opacity: 0.6 },
-  label: { fontSize: 15, fontWeight: '600', color: '#F8F8FE' },
-  ink: { color: '#08251E' },
+  ends: { marginTop: 14, flexDirection: 'row', justifyContent: 'space-between' },
   title: { fontSize: 26, fontWeight: '700', color: 'white' },
   note: { color: '#CECED9', fontSize: 14 },
   swatch: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    borderColor: '#FFFFFF55',
-    borderWidth: 1,
-    alignItems: 'center',
+    width: 34,
+    height: 34,
+    minHeight: 34,
+    borderRadius: 17,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
     justifyContent: 'center',
   },
-  tile: {
-    width: '30%',
-    flexGrow: 1,
-    minHeight: 56,
-    borderRadius: 16,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 4,
-  },
-  item: {
-    minHeight: 42,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderColor: '#FFFFFF35',
-    flexWrap: 'wrap',
-  },
+  color: { ...StyleSheet.absoluteFill, margin: 2, borderRadius: 16 },
+  dot: { width: 10, height: 10, borderRadius: 5 },
+  tile: { width: '30%', flexGrow: 1, paddingHorizontal: 4, justifyContent: 'center', gap: 3 },
+  item: { justifyContent: 'space-between', gap: 6 },
   input: {
     paddingHorizontal: 14,
     borderRadius: 14,

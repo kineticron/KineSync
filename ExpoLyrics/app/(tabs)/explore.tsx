@@ -1,3 +1,4 @@
+import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
 import Ionicons from '@react-native-vector-icons/ionicons';
 import { Image } from 'expo-image';
 import { BlurView } from 'expo-blur';
@@ -725,15 +726,13 @@ export default function BridgeSettingsScreen() {
                   <Text style={styles.fieldLabel}>Show translations</Text>
                   <Switch accessibilityLabel="Show translations" value={showTranslatedText} onValueChange={setShowTranslatedText} trackColor={_stableTrackColor1} thumbColor="#FFFFFF" />
                 </View>
-                <Pressable style={({ pressed, hovered }) => [styles.languageButton, (pressed || hovered) && styles.languageButtonHover]}
-                  accessibilityRole="button" accessibilityLabel={`Translation language: ${translationLanguage}`}
+                <SettingsButton accessibilityLabel={`Translation language: ${translationLanguage}`}
                   accessibilityHint="Opens the language picker" accessibilityState={{ expanded: languagePickerOpen }}
                   onPress={() => setLanguagePickerOpen(true)}>
-                  <BlurView pointerEvents="none" intensity={34} tint="light" style={StyleSheet.absoluteFill} />
                   <Ionicons name="language-outline" size={18} color="#FFFFFF" />
-                  <Text style={styles.languageButtonText}>Language: {translationLanguage}</Text>
+                  <Text style={settingsButtonStyles.text}>Language: {translationLanguage}</Text>
                   <Ionicons name="chevron-down" size={16} color="rgba(255,255,255,0.72)" />
-                </Pressable>
+                </SettingsButton>
                 <Text style={styles.fieldLabel}>Language applies the next time you translate lyrics. Use the translation button in playback to translate the current song.</Text>
               </SettingSection>
               <View style={styles.divider} />
@@ -1042,29 +1041,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     backgroundColor: 'rgba(255,255,255,0.1)',
-  },
-  languageButton: {
-    minHeight: 48,
-    borderRadius: 24,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.16)',
-    backgroundColor: 'rgba(255,255,255,0.1)',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  languageButtonHover: {
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    borderColor: 'rgba(255,255,255,0.28)',
-  },
-  languageButtonText: {
-    flex: 1,
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '600',
   },
   spotifySessionRow: {
     flexDirection: 'row',
