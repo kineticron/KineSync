@@ -9,7 +9,6 @@ import {
   Alert,
   AppState,
   Clipboard,
-  Image,
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
@@ -25,6 +24,7 @@ import {
   // Gesture.Pan uses the legacy API, so its scroll dependency must use it too.
   LegacyScrollView as ScrollView,
 } from 'react-native-gesture-handler';
+import { NativeTouchable } from '@/components/ui/native-touchable';
 import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
 import Animated, { FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -40,6 +40,7 @@ import {
 } from '@/lib/lyric-theme';
 import { TOUR_DURATION_MS, TOUR_TRACK } from '@/store/player-tour-store';
 import { ArtworkBackground, StaticArtworkBackground } from './artwork-background';
+import { TopBar } from './top-bar';
 import { RustLyricsView } from './rust/rust-lyrics-view';
 import { useAlbumColors } from './use-lyric-theme';
 
@@ -60,16 +61,16 @@ function Button({
   label,
   onPress,
   selected = false,
-  plain = false,
+  primary = false,
 }: {
   label: string;
   onPress: () => void;
   selected?: boolean;
-  plain?: boolean;
+  primary?: boolean;
 }) {
   return (
-    <SettingsButton onPress={onPress} accessibilityState={{ selected }} style={[s.button, plain && s.plain]}>
-      <Text style={[settingsButtonStyles.text, s.center]}>{label}</Text>
+    <SettingsButton onPress={onPress} accessibilityState={{ selected }} style={[s.button, primary && s.primary]}>
+      <Text style={[settingsButtonStyles.text, s.center, primary && s.ink]}>{label}</Text>
       {selected && <Ionicons name="checkmark" size={16} color="#FFFFFF" />}
     </SettingsButton>
   );
@@ -498,32 +499,35 @@ export function ThemeEditor({
     setDraft(t);
     jump(editing ? steps.length : index + 1, t);
   }
+  const stock = { ...defaultTheme, style: initial.style };
+  const draftCode = encodeTheme(draft);
+  const selectedPreset = Object.keys(presets).find(name => encodeTheme(presets[name]) === draftCode);
+  function togglePlayback() {
+    const now = performance.now();
+    setAnchor({
+      anchorPositionMs:
+        (anchor.anchorPositionMs + (anchor.isPlaying ? now - anchor.anchorMonotonicMs : 0)) %
+        TOUR_DURATION_MS,
+      anchorMonotonicMs: now,
+      isPlaying: !anchor.isPlaying,
+    });
+  }
+  const dismiss = (
+    <NativeTouchable accessibilityRole="button" accessibilityLabel="Close customization" onPress={close} style={s.icon}>
+      <Ionicons name="close" size={22} color="white" />
+    </NativeTouchable>
+  );
   const preview = (
     <View style={s.flex}>
-      <View style={s.row}>
-        <Image source={cover} style={s.cover} />
-        <View style={s.flex}>
-          <Text style={[s.label, { color: accent }]}>{TOUR_TRACK.title}</Text>
-          <Text style={{ color: accent }}>{TOUR_TRACK.artist}</Text>
-        </View>
-        <Ionicons name="mic" size={20} color={accent} />
-        <SettingsButton
-          hitSlop={10}
-          accessibilityLabel={anchor.isPlaying ? 'Pause preview' : 'Play preview'}
-          onPress={() => {
-            const now = performance.now();
-            setAnchor({
-              anchorPositionMs:
-                (anchor.anchorPositionMs + (anchor.isPlaying ? now - anchor.anchorMonotonicMs : 0)) %
-                TOUR_DURATION_MS,
-              anchorMonotonicMs: now,
-              isPlaying: !anchor.isPlaying,
-            });
-          }}
-        >
-          <Ionicons name={anchor.isPlaying ? 'pause' : 'play'} size={28} color={accent} />
-        </SettingsButton>
-      </View>
+      <TopBar
+        title={TOUR_TRACK.title}
+        artist={TOUR_TRACK.artist}
+        artworkUrl=""
+        accent={accent}
+        lyricsTimingMode="karaoke"
+        lyricsSource="Demo"
+        onMenuPress={() => jump(steps.length)}
+      />
       <PreviewLyrics active={active} anchor={anchor} theme={resolved} />
     </View>
   );
@@ -547,19 +551,12 @@ export function ThemeEditor({
         )}
         <SafeAreaView style={s.flex}>
           <KeyboardAvoidingView style={s.flex} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-            <View style={[s.row, { marginVertical: 6 }]}>
-              <Button plain label="Close" onPress={close} />
-              {!review && (
-                <>
-                  <Button plain label="Skip" onPress={() => next(true)} />
-                  <Text style={s.note}>
-                    {index + 1} / {steps.length}
-                  </Text>
-                  <Button plain label="Review" onPress={() => jump(steps.length)} />
-                </>
-              )}
-              {review && <Text style={s.title}>Review</Text>}
-            </View>
+            {review && (
+              <View style={s.reviewHeader}>
+                <Text style={s.title}>Review</Text>
+                {dismiss}
+              </View>
+            )}
             <View style={[s.flex, landscape && s.horizontal]}>
               {!review && preview}
               <BlurView
@@ -583,7 +580,8 @@ export function ThemeEditor({
                         <Text style={s.label}>Start with a preset</Text>
                         <Button
                           label="Default"
-                          onPress={() => change({ ...defaultTheme, style: initial.style })}
+                          selected={draftCode === encodeTheme(stock)}
+                          onPress={() => change(stock)}
                         />
                         <View style={s.wrap}>
                           {Object.entries(presets).map(([name, p]) => (
@@ -591,28 +589,35 @@ export function ThemeEditor({
                               accessibilityRole="button"
                               key={name}
                               onPress={() => change(p)}
+                              accessibilityState={{ selected: name === selectedPreset }}
                               style={s.tile}
                             >
                               <Text style={s.label}>{name}</Text>
                               <View style={[s.dot, { backgroundColor: p.highlight }]} />
-                              <Ionicons name="musical-note" color={p.accent} size={16} />
+                              <Ionicons
+                                name={name === selectedPreset ? 'checkmark' : 'musical-note'}
+                                color={name === selectedPreset ? 'white' : p.accent}
+                                size={16}
+                              />
                             </SettingsButton>
                           ))}
                         </View>
-                        {steps.map((key, i) => (
-                          <SettingsButton
-                            accessibilityRole="button"
-                            key={key}
-                            style={s.item}
-                            onPress={() => {
-                              setEditing(true);
-                              jump(i);
-                            }}
-                          >
-                            <Text style={settingsButtonStyles.text}>{labels[i]}</Text>
-                            <Text style={s.note}>{values[i]} ›</Text>
-                          </SettingsButton>
-                        ))}
+                        <View style={s.group}>
+                          {steps.map((key, i) => (
+                            <NativeTouchable
+                              accessibilityRole="button"
+                              key={key}
+                              style={({ pressed }) => [s.item, pressed && s.pressed]}
+                              onPress={() => {
+                                setEditing(true);
+                                jump(i);
+                              }}
+                            >
+                              <Text style={settingsButtonStyles.text}>{labels[i]}</Text>
+                              <Text style={s.note}>{values[i]} ›</Text>
+                            </NativeTouchable>
+                          ))}
+                        </View>
                         <View style={s.row}>
                           <Button label="Import" onPress={() => setImporting(!importing)} />
                           <Button
@@ -652,6 +657,7 @@ export function ThemeEditor({
                           </>
                         )}
                         <Button
+                          primary
                           label="Apply theme"
                           onPress={() =>
                             void apply(draft).catch(() =>
@@ -674,8 +680,21 @@ export function ThemeEditor({
                       />
                     ) : (
                       <>
-                        <Text style={s.title}>{labels[index]}</Text>
-                        <Text style={s.note}>{values[index]}</Text>
+                        <View style={s.heading}>
+                          <View style={s.flex}>
+                            <Text style={s.title}>{labels[index]}</Text>
+                            <Text style={s.note}>{editing ? values[index] : `${index + 1} of ${steps.length}  ·  ${values[index]}`}</Text>
+                          </View>
+                          <NativeTouchable
+                            accessibilityRole="button"
+                            accessibilityLabel={anchor.isPlaying ? 'Pause preview' : 'Play preview'}
+                            style={s.icon}
+                            onPress={togglePlayback}
+                          >
+                            <Ionicons name={anchor.isPlaying ? 'pause' : 'play'} size={17} color="white" />
+                          </NativeTouchable>
+                          {dismiss}
+                        </View>
                         {field === 'style' && (
                           <View style={s.row}>
                             {(['spicy', 'amll'] as const).map((style) => (
@@ -750,10 +769,16 @@ export function ThemeEditor({
                             )}
                           </>
                         )}
-                        <Button
-                          label={editing || index === 5 ? 'Review' : 'Continue'}
-                          onPress={() => next()}
-                        />
+                        <View style={s.heading}>
+                          <NativeTouchable accessibilityRole="button" style={s.skip} onPress={() => next(true)}>
+                            <Text style={s.note}>{editing ? 'Cancel' : 'Skip'}</Text>
+                          </NativeTouchable>
+                          <Button
+                            primary
+                            label={editing || index === steps.length - 1 ? 'Review' : 'Continue'}
+                            onPress={() => next()}
+                          />
+                        </View>
                       </>
                     )}
                   </Animated.View>
@@ -791,9 +816,18 @@ const s = StyleSheet.create({
   },
   viewport: { flex: 1, overflow: 'hidden' },
   sample: { justifyContent: 'center', gap: 16, paddingHorizontal: 24 },
-  cover: { width: 46, height: 46, borderRadius: 12 },
+  reviewHeader: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: 22, paddingTop: 12,
+  },
+  heading: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  icon: { width: 44, height: 44, justifyContent: 'center', alignItems: 'center' },
+  skip: { minHeight: 48, paddingHorizontal: 18, justifyContent: 'center' },
+  group: { backgroundColor: '#FFFFFF0D', borderRadius: 18, overflow: 'hidden' },
+  pressed: { backgroundColor: '#FFFFFF18' },
   button: { flexGrow: 1, flexBasis: 0, paddingHorizontal: 10, gap: 4, justifyContent: 'center' },
-  plain: { flexGrow: 0, flexBasis: 'auto', paddingHorizontal: 10, minHeight: 40, paddingVertical: 8 },
+  primary: { backgroundColor: '#8FF0C4' },
+  ink: { color: '#09271D', fontWeight: '700' },
   center: { textAlign: 'center', flex: 0 },
   label: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
   slider: { paddingTop: 20, paddingHorizontal: 14, minHeight: 68 },
@@ -825,7 +859,16 @@ const s = StyleSheet.create({
   color: { ...StyleSheet.absoluteFill, margin: 2, borderRadius: 16 },
   dot: { width: 10, height: 10, borderRadius: 5 },
   tile: { width: '30%', flexGrow: 1, paddingHorizontal: 4, justifyContent: 'center', gap: 3 },
-  item: { justifyContent: 'space-between', gap: 6 },
+  item: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 48,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderColor: '#FFFFFF24',
+  },
   input: {
     paddingHorizontal: 14,
     borderRadius: 14,
