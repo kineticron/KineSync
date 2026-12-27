@@ -732,6 +732,7 @@ const styles = StyleSheet.create({
   },
   card: {
     marginLeft: "auto",
+    backgroundColor: "rgba(16,18,28,0.94)",
     width: 306,
     maxHeight: "78%",
     borderRadius: 18,
