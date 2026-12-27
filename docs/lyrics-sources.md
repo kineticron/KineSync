@@ -10,11 +10,13 @@ Among online providers, `lrc-red-karaoke` has the highest priority, above `spicy
 
 ## Spicy Lyrics
 
-Use a publishable `sl_pk_` client key from the [Spicy developer dashboard](https://developers.spicylyrics.org/dashboard). Enter it in Desktop Bridge's Lyrics Sources settings. Mobile builds use the shared configuration or the mobile environment variable described below. Never embed an `sl_sk_` server key. Spotify credentials are not sent to the Spicy API.
+Use a publishable `sl_pk_` client key from the [Spicy developer dashboard](https://developers.spicylyrics.org/dashboard). Enter it in Desktop Bridge's Lyrics Sources settings. Mobile builds use the shared configuration or the mobile environment variable described below. Never embed an `sl_sk_` server key. By default, KineSync sends only the publishable key to Spicy.
 
 Native requests need no-origin access enabled for the application. Web requests need the actual origin allowlisted. See the [API documentation](https://developers.spicylyrics.org/docs).
 
-Only the official `GET /v1/lyrics/{spotifyTrackId}` developer endpoint is used, with publishable-key authentication. KineSync accepts community syncs from this adapter. Non-community replies fall through to lrc.red and the other online providers. The developer API cannot filter by source before answering.
+The developer API uses GET /v1/lyrics/{spotifyTrackId}. It can return a community sync or another provider. Auto continues with other sources if Spicy fails.
+
+In a native development client, Settings > Advanced lets you share the current Spotify access token with api.spicylyrics.org to try the Spicetify community query first. This grants Spicy access to your Spotify account within the token’s permissions until it expires. The switch starts off and applies only to this token and app session. Desktop Bridge can opt in by supplying a Spotify access token in KINESYNC_SPICY_COMMUNITY_TOKEN for the process. Never commit a token. A missing, queued or invalid community response falls back to the developer API. Vault refresh uses the developer API.
 
 For an application-wide publishable key, set `publishableKey` in [DesktopBridge/src/spicyLyricsConfig.json](../DesktopBridge/src/spicyLyricsConfig.json). Desktop and mobile builds use this shared public configuration. User configuration and environment variables take precedence. Rebuild after changing it. Environment alternatives are `SPICY_LYRICS_PUBLISHABLE_KEY` for desktop and `EXPO_PUBLIC_SPICY_LYRICS_PUBLISHABLE_KEY` for mobile/web.
 

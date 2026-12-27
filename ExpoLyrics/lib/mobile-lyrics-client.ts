@@ -51,7 +51,18 @@ function storedSpotifyToken() {
   return settings.spotifyWebToken;
 }
 
+let sharedSpicyToken = "";
+export function isSpicyCommunityEnabled() {
+  return Boolean(sharedSpicyToken && sharedSpicyToken === storedSpotifyToken());
+}
+
+export function setSpicyCommunityEnabled(enabled: boolean) {
+  sharedSpicyToken = enabled ? storedSpotifyToken() : "";
+  clearMobileLyricsCache();
+}
+
 const mobileLyricsService = createLyricsService({
+  getSpicyCommunityToken: () => isSpicyCommunityEnabled() ? sharedSpicyToken : "",
   getMusixmatchUserToken: () =>
     resolveMobileMusixmatchToken(
       readEnv("EXPO_PUBLIC_MUSIXMATCH_USER_TOKEN", "MUSIXMATCH_USER_TOKEN"),

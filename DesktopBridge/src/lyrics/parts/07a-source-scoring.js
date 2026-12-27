@@ -927,6 +927,7 @@ async function fetchBestSyncedLyrics(
     refreshMusixmatchUserToken = null,
     invalidateMusixmatchUserToken = null,
     spotifyWebToken = "",
+    getSpicyCommunityToken = null,
     spicyLyricsPublishableKey = process.env.SPICY_LYRICS_PUBLISHABLE_KEY || "",
     spotifyAccessToken = "",
     waitForAutoCompletion = false,
@@ -946,7 +947,7 @@ async function fetchBestSyncedLyrics(
     hasSpotifyWebToken:
       Boolean(safeSpotifyWebToken) || Boolean(safeSpotifyAccessToken),
     hasSpotifyTrackId,
-    hasSpicyLyricsPublishableKey: /^sl_pk_\S+$/.test(String(spicyLyricsPublishableKey || "").trim()),
+    hasSpicyLyricsPublishableKey: Boolean(getSpicyCommunityToken?.()) || /^sl_pk_\S+$/.test(String(spicyLyricsPublishableKey || "").trim()),
     track,
   });
   if (!attemptOrder.length) {
@@ -1017,6 +1018,7 @@ async function fetchBestSyncedLyrics(
         musixmatchUserToken: safeMusixmatchUserToken,
         spotifyWebToken: safeSpotifyWebToken,
         spotifyAccessToken: safeSpotifyAccessToken,
+        ...(source === "spicy-lyrics" ? { getSpicyCommunityToken } : {}),
         spicyLyricsPublishableKey,
       });
     try {

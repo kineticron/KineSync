@@ -42,6 +42,61 @@ function load(fetch, mobile = false) {
 }
 
 for (const mobile of [false, true]) {
+  test(`${mobile ? "mobile" : "desktop"} opted-in query publishes packed community syncs and falls back safely`, async () => {
+    const token = "BQ" + "a".repeat(32);
+    const { SLObjPack } = require("../src/slObjPack");
+    for (const mode of ["community", "wrong-track", "queued", "malformed", "revoked", "disabled"]) {
+      const calls = [];
+      const context = load(async (url, options) => {
+        calls.push({ url, options });
+        if (url.endsWith("/version")) {
+          if (mode === "revoked") context.enabled = false;
+          return new Response("6.6.10");
+        }
+        if (url.endsWith("/query")) {
+          const data = mode === "malformed" ? [[], []] : new SLObjPack().pack({
+            ...body, source: "spl", id: mode === "wrong-track" ? "x".repeat(22) : trackId,
+          });
+          return Response.json({ queries: [{ operation: "lyrics", operationId: 0,
+            result: { httpStatus: mode === "queued" ? 503 : 200, data } }] });
+        }
+        return Response.json({ Status: 200, Body: { ...body, source: "apple_music" } });
+      }, mobile);
+      context.track = { trackId, spotifyTrackId: trackId, title: "Hello", artist: "Artist", durationMs: 4000 };
+      context.token = token;
+      context.enabled = mode !== "disabled";
+      const result = await vm.runInContext(`
+        createLyricsService({
+          getSpotifyWebToken: () => token,
+          getSpicyCommunityToken: () => enabled ? token : "",
+          getSpicyLyricsPublishableKey: () => "${key}",
+        }).fetchSyncedLyrics(track, { preferredSource: "spicy-lyrics" })
+      `, context);
+      assert.equal(result.lyrics[0].syllables[0].text, "Hello");
+      assert.equal(result.metadata.attribution.provider, mode === "community" ? "Spicy Lyrics" : "Apple Music");
+      assert.equal(JSON.stringify(result).includes(token), false);
+      if (mode !== "disabled" && mode !== "revoked") {
+        const { url, options } = calls[1];
+        assert.equal(url, "https://api.spicylyrics.org/query");
+        assert.equal(options.headers["SpicyLyrics-WebAuth"], "Bearer " + token);
+        assert.equal(options.redirect, "error");
+        assert.deepEqual(JSON.parse(options.body), {
+          client: { version: "6.6.10" },
+          queries: [{ operation: "lyrics", variables: { id: trackId, auth: "SpicyLyrics-WebAuth" } }],
+        });
+      }
+      if (mode === "community") {
+        assert.equal(result.metadata.attribution.maker.username, "creator");
+        assert.equal(result.metadata.fetchOrigin.url, "https://api.spicylyrics.org/query");
+        assert.equal(calls.length, 2);
+      } else {
+        assert.equal(calls.length, mode === "disabled" ? 1 : mode === "revoked" ? 2 : 3);
+        assert.equal(calls.at(-1).options.headers.Authorization, "Bearer " + key);
+        assert.equal(JSON.stringify(calls.at(-1)).includes(token), false);
+      }
+    }
+  });
+
   test(`${mobile ? "mobile" : "desktop"} keeps fresh Spicy lyrics valid through publication and source-cache reuse`, async () => {
     let requests = 0;
     const context = load(async () => {

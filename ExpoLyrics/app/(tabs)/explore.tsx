@@ -27,7 +27,7 @@ import {
   saveMobileLyricsSettings,
 } from '@/lib/mobile-lyrics-settings';
 import { getMobileMusixmatchTokenStatus } from '@/lib/mobile-musixmatch-token';
-import { clearMobileLyricsCache } from '@/lib/mobile-lyrics-client';
+import { clearMobileLyricsCache, isSpicyCommunityEnabled, setSpicyCommunityEnabled } from '@/lib/mobile-lyrics-client';
 import { usePlaybackStore } from '@/store/playback-store';
 import type { ConnectionStatus } from '@/types/bridge';
 import { requestShowOnboarding } from '@/providers/bridge-provider';
@@ -277,6 +277,7 @@ export default function BridgeSettingsScreen() {
   const setShowTranslatedText = usePlaybackStore(s => s.setShowTranslatedText);
   const translationLanguage = usePlaybackStore(s => s.translationLanguage);
   const setTranslationLanguage = usePlaybackStore(s => s.setTranslationLanguage);
+  const [shareWithSpicy, setShareWithSpicy] = useState(isSpicyCommunityEnabled);
   const [languagePickerOpen, setLanguagePickerOpen] = useState(false);
   const { action } = useLocalSearchParams<{ action?: string }>();
   const serverUrl = usePlaybackStore((s) => s.serverUrl);
@@ -745,6 +746,20 @@ export default function BridgeSettingsScreen() {
                   <Text style={styles.secondaryButtonText}>Spotify player</Text>
                 </Pressable>}
                 {spotifyTokenField}
+                {__DEV__ && Platform.OS !== 'web' && spotifySignedIn && <>
+                  <Text style={styles.onboardingHint}>
+                    Try community syncs first. This sends your current Spotify access token to api.spicylyrics.org on lyric requests. Spicy can use it to access your Spotify account until it expires.
+                  </Text>
+                  <Switch
+                    accessibilityLabel="Share current Spotify token with Spicy Lyrics"
+                    value={shareWithSpicy && isSpicyCommunityEnabled()}
+                    onValueChange={enabled => {
+                      setSpicyCommunityEnabled(enabled);
+                      setShareWithSpicy(isSpicyCommunityEnabled());
+                    }}
+                    trackColor={_stableTrackColor1}
+                  />
+                </>}
                 <FieldRow
                   label="Musixmatch User API Token (Manual Override)"
                   value={musixmatchTokenInput}

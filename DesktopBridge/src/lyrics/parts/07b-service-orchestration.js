@@ -7,6 +7,7 @@ function createLyricsService({
   getGeminiApiKey = () =>
     process.env.GEMINI_API_KEY || process.env.OPENROUTER_API_KEY || "",
   getSpotifyAccessToken = () => "",
+  getSpicyCommunityToken = () => process.env.KINESYNC_SPICY_COMMUNITY_TOKEN || "",
   getSpicyLyricsPublishableKey = () => process.env.SPICY_LYRICS_PUBLISHABLE_KEY || "",
 } = {}) {
   const { selectTtmlTranslationTracks, mergeTtmlTranslationResult } = require("./lyricsTtmlTranslations");
@@ -847,6 +848,7 @@ function createLyricsService({
           refreshMusixmatchUserToken,
           invalidateMusixmatchUserToken,
           spotifyWebToken: String(getSpotifyWebToken() || "").trim(),
+          getSpicyCommunityToken,
           spicyLyricsPublishableKey: resolvedSpicyLyricsPublishableKey,
           waitForAutoCompletion: false,
         });

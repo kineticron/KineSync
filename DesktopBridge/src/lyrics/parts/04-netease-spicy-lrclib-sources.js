@@ -193,7 +193,7 @@ function createSpicyNoMatch(stage) {
 
 async function fetchFromSpicyLyrics(
   track,
-  { spicyLyricsPublishableKey = process.env.SPICY_LYRICS_PUBLISHABLE_KEY || "" } = {},
+  { spicyLyricsPublishableKey = process.env.SPICY_LYRICS_PUBLISHABLE_KEY || "", getSpicyCommunityToken = null } = {},
 ) {
   track = await resolveLyricsTrackMetadata(track, ["spotifyTrackId"]);
   const profile = createSpicyFetchProfiler();
@@ -239,7 +239,8 @@ async function fetchFromSpicyLyrics(
   for (const [candidateIndex, spotifyTrackId] of spotifyTrackIds.entries()) {
     let spicyLyricsData;
     try {
-      spicyLyricsData = await fetchSpicyLyricsByTrackId(spotifyTrackId, publishableKey);
+      spicyLyricsData = (getSpicyCommunityToken && await fetchSpicyCommunity(spotifyTrackId, getSpicyCommunityToken)) ||
+        await fetchSpicyLyricsByTrackId(spotifyTrackId, publishableKey);
     } catch (error) {
       lastHardError = createSourceStageError("spicy", "backend", error);
       continue;
