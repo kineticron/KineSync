@@ -4,7 +4,7 @@ import { fromHex, toHex, brightReveal, backdrop, type HSV } from '@/lib/theme-co
 import { Asset } from 'expo-asset';
 import { BlurView } from 'expo-blur';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
@@ -26,6 +26,7 @@ import {
 } from 'react-native-gesture-handler';
 import { NativeTouchable } from '@/components/ui/native-touchable';
 import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
+import { scheduleOnRN } from 'react-native-worklets';
 import Animated, { FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { DEMO_LYRICS } from '@/lib/onboarding-demo-lyrics';
@@ -91,32 +92,44 @@ function PercentageSlider({
   max: number;
   change: (next: number) => void;
 }) {
-  const width = useRef(0);
+  const width = useSharedValue(0);
+  const fraction = (value - min) / (max - min);
+  const progress = useSharedValue(fraction);
+  useEffect(() => { progress.value = fraction; }, [fraction, progress]);
   const latest = useRef(change);
   latest.current = change;
+  const commit = useCallback((next: number) => latest.current(next), []);
   const gesture = useMemo(() => {
-    function update({ x }: { x: number }) {
-      if (width.current <= 0) return;
-      const fraction = Math.max(0, Math.min(1, (x - 14) / width.current));
-      latest.current(min + Math.round((fraction * (max - min)) / 5) * 5);
+    function move({ x }: { x: number }) {
+      'worklet';
+      if (width.value <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (x - 14) / width.value));
+      progress.value = Math.round(ratio * (max - min) / 5) * 5 / (max - min);
+    }
+    // Move only the compositor layers during a drag. Publish one theme on release.
+    function finish(event: { x: number; y: number }, success: boolean) {
+      'worklet';
+      if (!success || width.value <= 0) {
+        progress.value = fraction;
+        return;
+      }
+      move(event);
+      scheduleOnRN(commit, min + Math.round(progress.value * (max - min)));
     }
     return Gesture.Race(
       Gesture.Pan()
         .minDistance(0)
         .blocksExternalGesture(scrollRef)
-        .runOnJS(true)
-        .onStart(update)
-        .onUpdate(update)
-        .onEnd(update),
+        .onStart(move)
+        .onUpdate(move)
+        .onEnd(finish),
       Gesture.Tap()
         .blocksExternalGesture(scrollRef)
-        .runOnJS(true)
-        .onEnd((event, success) => {
-          if (success) update(event);
-        }),
+        .onEnd(finish),
     );
-  }, [min, max, scrollRef]);
-  const progress = `${(100 * (value - min)) / (max - min)}%` as const;
+  }, [commit, fraction, max, min, progress, scrollRef, width]);
+  const fill = useAnimatedStyle(() => ({ transform: [{ scaleX: progress.value }] }));
+  const thumb = useAnimatedStyle(() => ({ transform: [{ translateX: progress.value * width.value }] }));
   return (
     <GestureDetector gesture={gesture}>
       <View
@@ -133,13 +146,13 @@ function PercentageSlider({
         <View
           style={s.rail}
           onLayout={(e) => {
-            width.current = e.nativeEvent.layout.width;
+            width.value = e.nativeEvent.layout.width;
           }}
         >
-          <View style={[s.fill, { width: progress }]} />
-          <View style={[s.thumb, { left: progress }]}>
+          <Animated.View style={[s.fill, fill]} />
+          <Animated.View style={[s.thumb, thumb]}>
             <BlurView intensity={34} tint="light" style={StyleSheet.absoluteFill} />
-          </View>
+          </Animated.View>
         </View>
         <View style={s.ends}>
           <Text style={s.note}>{min}%</Text>
@@ -196,30 +209,55 @@ function ColorSurface({
   update: (x: number, y: number) => void;
   children: React.ReactNode;
 }) {
-  const bounds = useRef({ width: 1, height: 1 });
+  const bounds = useSharedValue({ width: 0, height: 0 });
+  const position = useSharedValue({ x, y: y ?? 0.5 });
+  useEffect(() => { position.value = { x, y: y ?? 0.5 }; }, [position, x, y]);
   const latest = useRef(update);
   latest.current = update;
+  const commit = useCallback((u: number, v: number) => latest.current(u, v), []);
   const gesture = useMemo(() => {
     function move(e: { x: number; y: number }) {
-      latest.current(
-        Math.min(1, Math.max(0, e.x / bounds.current.width)),
-        Math.min(1, Math.max(0, e.y / bounds.current.height)),
-      );
+      'worklet';
+      const { width, height } = bounds.value;
+      if (!width || !height) return;
+      position.value = {
+        x: Math.min(1, Math.max(0, e.x / width)),
+        y: y === undefined ? 0.5 : Math.min(1, Math.max(0, e.y / height)),
+      };
     }
-    // Keep the enclosing scroll handler pending for the entire color drag.
-    return Gesture.Pan()
-      .minDistance(0)
-      .blocksExternalGesture(scrollRef)
-      .runOnJS(true)
-      .onStart(move)
-      .onUpdate(move)
-      .onEnd(move);
-  }, [scrollRef]);
+    function finish(event: { x: number; y: number }, success: boolean) {
+      'worklet';
+      if (!success || !bounds.value.width || !bounds.value.height) {
+        position.value = { x, y: y ?? 0.5 };
+        return;
+      }
+      move(event);
+      scheduleOnRN(commit, position.value.x, position.value.y);
+    }
+    return Gesture.Race(
+      Gesture.Pan()
+        .minDistance(0)
+        .blocksExternalGesture(scrollRef)
+        .onStart(move)
+        .onUpdate(move)
+        .onEnd(finish),
+      Gesture.Tap()
+        .blocksExternalGesture(scrollRef)
+        .onEnd(finish),
+    );
+  }, [bounds, commit, position, scrollRef, x, y]);
+  const marker = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: position.value.x * bounds.value.width },
+      { translateY: position.value.y * bounds.value.height },
+    ],
+  }));
   return (
     <GestureDetector gesture={gesture}>
       <View
         onLayout={(e) => {
-          bounds.current = e.nativeEvent.layout;
+          const { width, height } = e.nativeEvent.layout;
+          bounds.value = { width, height };
         }}
         style={{ height: y === undefined ? 30 : 124 }}
       >
@@ -235,21 +273,7 @@ function ColorSurface({
         >
           {children}
         </View>
-        <View
-          pointerEvents="none"
-          style={{
-            position: 'absolute',
-            left: `${x * 100}%`,
-            top: `${(y ?? 0.5) * 100}%`,
-            margin: -10,
-            width: 20,
-            height: 20,
-            borderRadius: 10,
-            borderWidth: 3,
-            borderColor: 'white',
-            boxShadow: '0 1px 5px #0009',
-          }}
-        />
+        <Animated.View pointerEvents="none" style={[s.marker, marker]} />
       </View>
     </GestureDetector>
   );
@@ -499,6 +523,11 @@ export function ThemeEditor({
     setDraft(t);
     jump(editing ? steps.length : index + 1, t);
   }
+  const openReview = useCallback(() => {
+    setCustom(null);
+    setIndex(steps.length);
+    setImporting(false);
+  }, []);
   const stock = { ...defaultTheme, style: initial.style };
   const draftCode = encodeTheme(draft);
   const selectedPreset = Object.keys(presets).find(name => encodeTheme(presets[name]) === draftCode);
@@ -526,7 +555,7 @@ export function ThemeEditor({
         accent={accent}
         lyricsTimingMode="karaoke"
         lyricsSource="Demo"
-        onMenuPress={() => jump(steps.length)}
+        onMenuPress={openReview}
       />
       <PreviewLyrics active={active} anchor={anchor} theme={resolved} />
     </View>
@@ -830,9 +859,19 @@ const s = StyleSheet.create({
   ink: { color: '#09271D', fontWeight: '700' },
   center: { textAlign: 'center', flex: 0 },
   label: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
+  marker: {
+    position: 'absolute',
+    margin: -10,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 3,
+    borderColor: 'white',
+    boxShadow: '0 1px 5px #0009',
+  },
   slider: { paddingTop: 20, paddingHorizontal: 14, minHeight: 68 },
   rail: { height: 7, backgroundColor: '#FFFFFF30', borderRadius: 7, justifyContent: 'center' },
-  fill: { height: 7, backgroundColor: '#FFFFFFB8', borderRadius: 7 },
+  fill: { transformOrigin: 'left center', height: 7, backgroundColor: '#FFFFFFB8', borderRadius: 7 },
   thumb: {
     position: 'absolute',
     width: 28,
