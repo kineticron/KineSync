@@ -781,78 +781,207 @@ async function getSpotifyWebAccessToken(rawToken) {
 const { SLObjPack, isSpicyObjPackPayload } = require("./slObjPack.js");
 let spicyVersionCache = null;
 
-async function fetchSpicyCommunity(trackId, getSpicyCommunityToken) {
-  const token = getSpicyCommunityToken();
-  if (!/^[A-Za-z0-9]{22}$/.test(trackId) || !/^BQ[A-Za-z0-9_-]{20,}$/.test(token)) return null;
+async function resolveSpicyCommunityVersion(request) {
+  if (spicyVersionCache?.expiresAt > Date.now()) return spicyVersionCache.version;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2200);
+  const timer = setTimeout(() => controller.abort(), 5_000);
   try {
-    const options = { signal: controller.signal, redirect: "error", credentials: "omit" };
-    const request = typeof isReactNativeRuntime !== "undefined" && isReactNativeRuntime
-      ? require("expo/fetch").fetch : fetch;
-    if (!spicyVersionCache || spicyVersionCache.expiresAt <= Date.now()) {
-      const response = await request(SPICY_LYRICS_API_URL + "/version", options);
-      if (!response.ok) return null;
-      const version = (await response.text()).trim();
-      if (!/^\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$/.test(version)) return null;
-      spicyVersionCache = { version, expiresAt: Date.now() + 15 * 60_000 };
-    }
-    const { version } = spicyVersionCache;
-    const headers = {
-      Accept: "*/*",
-      "Accept-Encoding": "gzip, deflate, br, zstd",
-      "Accept-Language": "en-Latn-US,en-US;q=0.9,en-Latn;q=0.8,en;q=0.7",
-      "Content-Type": "application/json",
-      "SpicyLyrics-Version": version,
-      "X-Mode": "2",
-      Origin: "https://xpui.app.spotify.com",
-      Referer: "https://xpui.app.spotify.com/",
-      Priority: "u=1, i",
-      "Sec-CH-UA": '"Not-A.Brand";v="24", "Chromium";v="146"',
-      "Sec-CH-UA-Mobile": "?0",
-      "Sec-CH-UA-Platform": '"Windows"',
-      "Sec-Fetch-Dest": "empty",
-      "Sec-Fetch-Mode": "cors",
-      "Sec-Fetch-Site": "cross-site",
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.7680.179 Spotify/1.2.94.583 Safari/537.36",
-      "SpicyLyrics-WebAuth": "Bearer " + token,
-    };
-    const url = SPICY_LYRICS_API_URL + "/query";
-    if (getSpicyCommunityToken() !== token) return null;
-    const response = await request(url, {
-      ...options,
-      method: "POST",
-      headers: typeof makeMobileSafeHeaders === "function" ? makeMobileSafeHeaders(headers) : headers,
-      body: JSON.stringify({
-        queries: [{ operation: "lyrics", variables: { id: trackId, auth: "SpicyLyrics-WebAuth" } }],
-        client: { version },
-      }),
-    });
-    if (!response.ok) return null;
-    const { queries } = await response.json();
-    const entry = queries?.[0];
-    if (entry?.operation && entry.operation !== "lyrics") return null;
-    if (String(entry?.operationId ?? 0) !== "0" || Number(entry?.result?.httpStatus) !== 200) return null;
-    const { data } = entry.result;
-    const payload = isSpicyObjPackPayload(data) ? new SLObjPack().unpack(data) : data;
-    if ((payload?.id || payload?.ids?.spotify) !== trackId ||
-        (payload.ids?.spotify && payload.ids.spotify !== trackId) ||
-        !extractSpicyPayloadMetadata(payload).attribution?.community ||
-        !parseSpicyLyrics(payload).length) return null;
-    return {
-      ...payload,
-      kinesyncSpicyOrigin: {
-        provider: "Spicy Lyrics", source: "spicy-lyrics-api", host: "api.spicylyrics.org",
-        url, spotifyTrackId: trackId, isrc: String(payload.ids?.isrc || "").trim(),
+    const response = await request(SPICY_LYRICS_API_URL + "/version", {
+      method: "GET",
+      headers: {
+        Accept: "text/plain,*/*",
+        Origin: "https://xpui.app.spotify.com",
+        Referer: "https://xpui.app.spotify.com/",
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.7680.179 Spotify/1.2.94.583 Safari/537.36",
       },
-    };
+      signal: controller.signal, redirect: "error", credentials: "omit",
+    });
+    if (!response.ok) throw new Error("Spicy version unavailable");
+    const version = (await response.text()).trim();
+    if (!/^\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$/.test(version)) throw new Error("Invalid Spicy version");
+    spicyVersionCache = { version, expiresAt: Date.now() + 15 * 60_000 };
   } catch {
-    // Keep the developer API and the normal picker available on every query failure.
-    return null;
+    spicyVersionCache = { version: "6.3.1", expiresAt: Date.now() + 2 * 60_000 };
   } finally {
     clearTimeout(timer);
   }
+  return spicyVersionCache.version;
+}
+
+const SPICY_QUEUE_BASE_DELAY_MS = 2_000;
+const SPICY_QUEUE_MAX_DELAY_MS = 10_000;
+const SPICY_QUEUE_BACKOFF_FACTOR = 1.5;
+const SPICY_QUEUE_MAX_WAIT_MS = 12 * 60 * 1000;
+const SPICY_QUEUE_MAX_ATTEMPTS = 120;
+const SPICY_DIRECT_429_MAX_RETRIES = 2;
+const SPICY_DIRECT_429_BASE_DELAY_MS = 2_500;
+
+function buildSpicyLyricsQueryVariables(spotifyTrackId) {
+  return {
+    id: String(spotifyTrackId || "").trim(),
+    auth: "SpicyLyrics-WebAuth",
+  };
+}
+
+function computeSpicyQueueDelayMs(attempt) {
+  const scaled =
+    SPICY_QUEUE_BASE_DELAY_MS * SPICY_QUEUE_BACKOFF_FACTOR ** attempt;
+  return Math.min(SPICY_QUEUE_MAX_DELAY_MS, Math.round(scaled));
+}
+
+function getSpicyLyricsQueryHttpStatus(
+  queryResults,
+  {
+    expectedOperation = "lyrics",
+    expectedOperationId = "0",
+    expectedTrackId = "",
+  } = {},
+) {
+  const entry = selectSpicyQueryResult(queryResults, {
+    expectedOperation,
+    expectedOperationId,
+    expectedTrackId,
+  });
+  return Number(entry?.result?.httpStatus || 0);
+}
+
+function resolveSpicyResultTrackId(data) {
+  if (!data) {
+    return "";
+  }
+  if (!isSpicyObjPackPayload(data)) {
+    return String(data?.id || "").trim();
+  }
+  try {
+    return String(new SLObjPack().unpack(data)?.id || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function selectSpicyQueryResult(
+  queryResults,
+  {
+    expectedOperation = "",
+    expectedOperationId = "",
+    expectedTrackId = "",
+  } = {},
+) {
+  const entries = Array.isArray(queryResults) ? queryResults : [];
+  if (!entries.length) {
+    return null;
+  }
+
+  const normalizedOperation = String(expectedOperation || "")
+    .trim()
+    .toLowerCase();
+  const normalizedOperationId = String(expectedOperationId || "").trim();
+  const normalizedTrackId = String(expectedTrackId || "").trim();
+
+  const hasResult = (entry) => Boolean(entry?.result);
+  const matchesOperation = (entry) =>
+    Boolean(normalizedOperation) &&
+    String(entry?.operation || "")
+      .trim()
+      .toLowerCase() === normalizedOperation;
+  const matchesOperationId = (entry) =>
+    Boolean(normalizedOperationId) &&
+    String(entry?.operationId || "").trim() === normalizedOperationId;
+  const matchesTrackId = (entry) =>
+    Boolean(normalizedTrackId) &&
+    resolveSpicyResultTrackId(entry?.result?.data) === normalizedTrackId;
+
+  return (
+    entries.find(
+      (entry) =>
+        hasResult(entry) && matchesOperation(entry) && matchesTrackId(entry),
+    ) ||
+    entries.find(
+      (entry) =>
+        hasResult(entry) && matchesOperationId(entry) && matchesTrackId(entry),
+    ) ||
+    entries.find((entry) => hasResult(entry) && matchesOperation(entry)) ||
+    entries.find((entry) => hasResult(entry) && matchesOperationId(entry)) ||
+    entries.find((entry) => hasResult(entry) && matchesTrackId(entry)) ||
+    entries.find((entry) => hasResult(entry)) ||
+    null
+  );
+}
+
+async function fetchSpicyLyricsQuery(queries, authHeaders, stillAuthorized) {
+  const native = typeof isReactNativeRuntime !== "undefined" && isReactNativeRuntime;
+  const request = native ? require("expo/fetch").fetch : fetch;
+  const version = await resolveSpicyCommunityVersion(request);
+  const headers = {
+    Accept: "*/*",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Accept-Language": "en-Latn-US,en-US;q=0.9,en-Latn;q=0.8,en;q=0.7",
+    "Content-Type": "application/json",
+    "SpicyLyrics-Version": version,
+    "X-Mode": "2",
+    Origin: "https://xpui.app.spotify.com",
+    Referer: "https://xpui.app.spotify.com/",
+    Priority: "u=1, i",
+    "Sec-CH-UA": '"Not-A.Brand";v="24", "Chromium";v="146"',
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "cross-site",
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.7680.179 Spotify/1.2.94.583 Safari/537.36",
+    ...authHeaders,
+  };
+  // The historical native client let the transport negotiate compression.
+  // makeMobileSafeHeaders would also drop Priority and every Sec-* header.
+  if (native) delete headers["Accept-Encoding"];
+  const url = SPICY_LYRICS_API_URL + "/query";
+  const body = JSON.stringify({ queries, client: { version } });
+  for (let attempt = 0; ; attempt++) {
+    if (!stillAuthorized()) throw new Error("authorization changed");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    let delayMs;
+    try {
+      const response = await request(url, {
+        method: "POST", headers, body, signal: controller.signal,
+        redirect: "error", credentials: "omit",
+      });
+      if (response.ok) {
+        const payload = parseJsonLenient(await response.text());
+        const entries = Array.isArray(payload?.queries) ? payload.queries : [];
+        if (!entries.some(entry => entry?.result) && entries.some(entry => entry?._notice)) {
+          throw new Error("Spicy returned a service notice without lyrics");
+        }
+        return entries;
+      }
+      if (response.status !== 429 || attempt >= SPICY_DIRECT_429_MAX_RETRIES) {
+        throw new Error("HTTP " + response.status);
+      }
+      const retryAfter = Number(response.headers.get("retry-after")) || 0;
+      delayMs = Math.min(45_000, Math.max(retryAfter * 1000, SPICY_DIRECT_429_BASE_DELAY_MS * (attempt + 1)));
+    } finally {
+      clearTimeout(timer);
+    }
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
+}
+
+async function fetchSpicyLyricsQueryWithQueueRetry(
+  queries,
+  headers,
+  { maxAttempts = SPICY_QUEUE_MAX_ATTEMPTS, maxWaitMs = SPICY_QUEUE_MAX_WAIT_MS, stillAuthorized, ...expected },
+) {
+  const startedAt = Date.now();
+  let results = [];
+  for (let attempt = 0; attempt < maxAttempts && Date.now() - startedAt < maxWaitMs; attempt++) {
+    if (!stillAuthorized()) throw new Error("authorization changed");
+    results = await fetchSpicyLyricsQuery(queries, headers, stillAuthorized);
+    if (getSpicyLyricsQueryHttpStatus(results, expected) !== 503) break;
+    await new Promise(resolve => setTimeout(resolve, computeSpicyQueueDelayMs(attempt)));
+  }
+  return results;
 }
 
 // Official API: only publishable keys may be used in apps shipped to users.

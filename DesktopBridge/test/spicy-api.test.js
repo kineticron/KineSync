@@ -17,15 +17,20 @@ const body = {
     Syllables: [{ Text: "Hello", StartTime: 1, EndTime: 4, IsPartOfWord: false }] } }],
 };
 
-function load(fetch, mobile = false) {
+function load(fetch, mobile = false, native = false) {
   const src = path.resolve(__dirname, "../src");
   const module = { exports: {} };
   const context = vm.createContext({
+    navigator: native ? { product: "ReactNative" } : {},
     AbortController, Buffer, clearTimeout, setTimeout, clearInterval, setInterval,
     TextDecoder, URL, URLSearchParams, console, fetch, global: {}, module,
     exports: module.exports, process: { env: {} },
     require: createRequire(path.join(src, "lyricsService.js")),
   });
+  if (native) {
+    const localRequire = context.require;
+    context.require = id => id === "expo/fetch" ? { fetch } : localRequire(id);
+  }
   if (mobile) {
     let source = fs.readFileSync(path.resolve(src, "../../ExpoLyrics/lib/mobile-lyrics-service.js"), "utf8");
     source = source.replace(/^import .*;\r?\n/gm, "");
@@ -42,10 +47,10 @@ function load(fetch, mobile = false) {
 }
 
 for (const mobile of [false, true]) {
-  test(`${mobile ? "mobile" : "desktop"} opted-in query publishes packed community syncs and falls back safely`, async () => {
-    const token = "BQ" + "a".repeat(32);
+  test(`${mobile ? "mobile" : "desktop"} opted-in playback tries the direct query before publishable-key fallback`, async () => {
+    const token = "opaque.test+token/with-padding==";
     const { SLObjPack } = require("../src/slObjPack");
-    for (const mode of ["community", "wrong-track", "queued", "malformed", "revoked", "disabled"]) {
+    for (const mode of ["community", "wrong-track", "queued", "notice", "non-community", "malformed", "revoked", "disabled"]) {
       const calls = [];
       const context = load(async (url, options) => {
         calls.push({ url, options });
@@ -54,16 +59,19 @@ for (const mobile of [false, true]) {
           return new Response("6.6.10");
         }
         if (url.endsWith("/query")) {
+          if (mode === "notice") return Response.json({ queries: [{ _notice: "Only official clients" }] });
           const data = mode === "malformed" ? [[], []] : new SLObjPack().pack({
-            ...body, source: "spl", id: mode === "wrong-track" ? "x".repeat(22) : trackId,
+            ...body, source: mode === "non-community" ? "apple_music" : "spl", id: mode === "wrong-track" ? "x".repeat(22) : trackId,
           });
-          return Response.json({ queries: [{ operation: "lyrics", operationId: 0,
-            result: { httpStatus: mode === "queued" ? 503 : 200, data } }] });
+          return Response.json({ queries: [{ _notice: "Service notice" }, { operation: "lyrics", operationId: 0,
+            result: { httpStatus: mode === "queued" && calls.length === 2 ? 503 : 200, data } }] });
         }
         return Response.json({ Status: 200, Body: { ...body, source: "apple_music" } });
-      }, mobile);
+      }, mobile, mobile);
       context.track = { trackId, spotifyTrackId: trackId, title: "Hello", artist: "Artist", durationMs: 4000 };
       context.token = token;
+      const warnings = [];
+      context.console = { ...console, warn: (...args) => warnings.push(args.join(" ")) };
       context.enabled = mode !== "disabled";
       const result = await vm.runInContext(`
         createLyricsService({
@@ -72,24 +80,38 @@ for (const mobile of [false, true]) {
           getSpicyLyricsPublishableKey: () => "${key}",
         }).fetchSyncedLyrics(track, { preferredSource: "spicy-lyrics" })
       `, context);
-      assert.equal(result.lyrics[0].syllables[0].text, "Hello");
-      assert.equal(result.metadata.attribution.provider, mode === "community" ? "Spicy Lyrics" : "Apple Music");
       assert.equal(JSON.stringify(result).includes(token), false);
+      assert.equal(warnings.join(" ").includes(token), false);
+      if (mode === "notice") assert.match(warnings.join(" "), /service notice without lyrics/);
       if (mode !== "disabled" && mode !== "revoked") {
         const { url, options } = calls[1];
         assert.equal(url, "https://api.spicylyrics.org/query");
         assert.equal(options.headers["SpicyLyrics-WebAuth"], "Bearer " + token);
         assert.equal(options.redirect, "error");
+        assert.equal(options.method, "POST");
+        assert.equal(options.headers.Authorization, undefined);
+        assert.equal(options.headers["X-Mode"], "2");
+        assert.equal(options.headers["SpicyLyrics-Version"], "6.6.10");
+        assert.equal(options.headers.Priority, "u=1, i");
+        assert.equal(options.headers["Sec-Fetch-Site"], "cross-site");
+        assert.equal(options.headers["Sec-CH-UA-Platform"], '"Windows"');
+        assert.equal(options.headers["Accept-Encoding"], mobile ? undefined : "gzip, deflate, br, zstd");
+        assert.equal(calls[0].options.headers.Accept, "text/plain,*/*");
+        assert.equal(calls[0].options.headers.Origin, "https://xpui.app.spotify.com");
+        assert.equal(calls[0].options.headers["User-Agent"], options.headers["User-Agent"]);
         assert.deepEqual(JSON.parse(options.body), {
           client: { version: "6.6.10" },
           queries: [{ operation: "lyrics", variables: { id: trackId, auth: "SpicyLyrics-WebAuth" } }],
         });
       }
-      if (mode === "community") {
+      if (mode === "community" || mode === "queued") {
+        assert.equal(result.lyrics[0].syllables[0].text, "Hello");
+        assert.equal(result.metadata.attribution.provider, "Spicy Lyrics");
         assert.equal(result.metadata.attribution.maker.username, "creator");
         assert.equal(result.metadata.fetchOrigin.url, "https://api.spicylyrics.org/query");
-        assert.equal(calls.length, 2);
+        assert.equal(calls.length, mode === "queued" ? 3 : 2);
       } else {
+        assert.equal(result.metadata.attribution.provider, "Apple Music");
         assert.equal(calls.length, mode === "disabled" ? 1 : mode === "revoked" ? 2 : 3);
         assert.equal(calls.at(-1).options.headers.Authorization, "Bearer " + key);
         assert.equal(JSON.stringify(calls.at(-1)).includes(token), false);

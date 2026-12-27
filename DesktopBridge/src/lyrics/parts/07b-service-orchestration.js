@@ -848,7 +848,7 @@ function createLyricsService({
           refreshMusixmatchUserToken,
           invalidateMusixmatchUserToken,
           spotifyWebToken: String(getSpotifyWebToken() || "").trim(),
-          getSpicyCommunityToken,
+          getSpicyCommunityToken: () => isCurrentSelection() ? getSpicyCommunityToken() : "",
           spicyLyricsPublishableKey: resolvedSpicyLyricsPublishableKey,
           waitForAutoCompletion: false,
         });
