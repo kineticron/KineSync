@@ -15,7 +15,6 @@
     {"args":["scripts/check-native-inactive-work.cjs"]},
     {"args":["scripts/check-native-glyph-idle.cjs"]},
     {"args":["scripts/check-spicy-attribution.cjs"]},
-    {"args":["scripts/check-spicy-client-check.cjs"]},
     {"args":["scripts/check-lyrics-renderers.cjs"]},
     {"args":["--experimental-strip-types","scripts/check-lyric-theme.cjs"]},
     {"args":["scripts/check-static-lyrics.cjs"]},

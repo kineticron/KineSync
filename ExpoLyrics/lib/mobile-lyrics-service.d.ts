@@ -48,7 +48,6 @@ export function createLyricsService(options?: {
   getSpotifyWebToken?: () => string;
   getGeminiApiKey?: () => string;
   getSpotifyAccessToken?: () => string | Promise<string>;
-  getSpicyCommunityToken?: () => string;
   getSpicyLyricsPublishableKey?: () => string | Promise<string>;
 }): {
   fetchSyncedLyrics(

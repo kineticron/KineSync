@@ -1,4 +1,3 @@
-import { SpicyConsent } from '@/lib/spicy-client-check/view';
 import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
 import Ionicons from '@react-native-vector-icons/ionicons';
 import { Image } from 'expo-image';
@@ -28,7 +27,7 @@ import {
   saveMobileLyricsSettings,
 } from '@/lib/mobile-lyrics-settings';
 import { getMobileMusixmatchTokenStatus } from '@/lib/mobile-musixmatch-token';
-import { clearMobileLyricsCache, isSpicyCommunityEnabled, setSpicyCommunityEnabled } from '@/lib/mobile-lyrics-client';
+import { clearMobileLyricsCache } from '@/lib/mobile-lyrics-client';
 import { usePlaybackStore } from '@/store/playback-store';
 import type { ConnectionStatus } from '@/types/bridge';
 import { requestShowOnboarding } from '@/providers/bridge-provider';
@@ -278,7 +277,6 @@ export default function BridgeSettingsScreen() {
   const setShowTranslatedText = usePlaybackStore(s => s.setShowTranslatedText);
   const translationLanguage = usePlaybackStore(s => s.translationLanguage);
   const setTranslationLanguage = usePlaybackStore(s => s.setTranslationLanguage);
-  const [shareWithSpicy, setShareWithSpicy] = useState(isSpicyCommunityEnabled);
   const [languagePickerOpen, setLanguagePickerOpen] = useState(false);
   const { action } = useLocalSearchParams<{ action?: string }>();
   const serverUrl = usePlaybackStore((s) => s.serverUrl);
@@ -747,12 +745,6 @@ export default function BridgeSettingsScreen() {
                   <Text style={styles.secondaryButtonText}>Spotify player</Text>
                 </Pressable>}
                 {spotifyTokenField}
-                {__DEV__ && Platform.OS !== 'web' && spotifySignedIn && (
-                  <SpicyConsent enabled={shareWithSpicy && isSpicyCommunityEnabled()} change={enabled => {
-                    setSpicyCommunityEnabled(enabled);
-                    setShareWithSpicy(isSpicyCommunityEnabled());
-                  }} />
-                )}
                 <FieldRow
                   label="Musixmatch User API Token (Manual Override)"
                   value={musixmatchTokenInput}
