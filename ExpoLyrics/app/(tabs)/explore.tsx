@@ -1,3 +1,4 @@
+import { SpicyConsent } from '@/lib/spicy-client-check/view';
 import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
 import Ionicons from '@react-native-vector-icons/ionicons';
 import { Image } from 'expo-image';
@@ -746,20 +747,12 @@ export default function BridgeSettingsScreen() {
                   <Text style={styles.secondaryButtonText}>Spotify player</Text>
                 </Pressable>}
                 {spotifyTokenField}
-                {__DEV__ && Platform.OS !== 'web' && spotifySignedIn && <>
-                  <Text style={styles.onboardingHint}>
-                    Try community syncs first. This sends your current Spotify access token to api.spicylyrics.org on lyric requests. Spicy can use it to access your Spotify account until it expires.
-                  </Text>
-                  <Switch
-                    accessibilityLabel="Share current Spotify token with Spicy Lyrics"
-                    value={shareWithSpicy && isSpicyCommunityEnabled()}
-                    onValueChange={enabled => {
-                      setSpicyCommunityEnabled(enabled);
-                      setShareWithSpicy(isSpicyCommunityEnabled());
-                    }}
-                    trackColor={_stableTrackColor1}
-                  />
-                </>}
+                {__DEV__ && Platform.OS !== 'web' && spotifySignedIn && (
+                  <SpicyConsent enabled={shareWithSpicy && isSpicyCommunityEnabled()} change={enabled => {
+                    setSpicyCommunityEnabled(enabled);
+                    setShareWithSpicy(isSpicyCommunityEnabled());
+                  }} />
+                )}
                 <FieldRow
                   label="Musixmatch User API Token (Manual Override)"
                   value={musixmatchTokenInput}

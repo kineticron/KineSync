@@ -1,3 +1,4 @@
+import { SpicyVerification } from '@/lib/spicy-client-check/view';
 import MaskedView from "@react-native-masked-view/masked-view";
 import { controlsAppIsForeground, controlsShowEdge } from '@/lib/controls-motion';
 import { RustLyricsView } from "@/components/lyrics/rust/rust-lyrics-view";
@@ -2084,6 +2085,7 @@ export default function HomeScreen() {
         ? <SpotifyNativeDetector ref={spotifyBrowserRef} />
         : <SpotifyBrowserFallback ref={spotifyBrowserRef} />)}
 
+      {__DEV__ && Platform.OS !== "web" && <SpicyVerification />}
       <SettingsMenu
         editor={customizing && ThemeEditor ? (
           <ThemeEditor initial={theme} close={closeMenu}

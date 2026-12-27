@@ -6275,13 +6275,7 @@ async function resolveSpicyCommunityVersion(request) {
   try {
     const response = await request(SPICY_LYRICS_API_URL + "/version", {
       method: "GET",
-      headers: {
-        Accept: "text/plain,*/*",
-        Origin: "https://xpui.app.spotify.com",
-        Referer: "https://xpui.app.spotify.com/",
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.7680.179 Spotify/1.2.94.583 Safari/537.36",
-      },
+      headers: { Accept: "text/plain,*/*" },
       signal: controller.signal, redirect: "error", credentials: "omit",
     });
     if (!response.ok) throw new Error("Spicy version unavailable");
@@ -6397,36 +6391,22 @@ function selectSpicyQueryResult(
 }
 
 async function fetchSpicyLyricsQuery(queries, authHeaders, stillAuthorized) {
-  const native = typeof isReactNativeRuntime !== "undefined" && isReactNativeRuntime;
-  const request = native ? require("expo/fetch").fetch : fetch;
+  const request = require("expo/fetch").fetch;
+  const { spicyCheck } = require("./spicy-client-check/index");
   const version = await resolveSpicyCommunityVersion(request);
-  const headers = {
-    Accept: "*/*",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
-    "Accept-Language": "en-Latn-US,en-US;q=0.9,en-Latn;q=0.8,en;q=0.7",
-    "Content-Type": "application/json",
-    "SpicyLyrics-Version": version,
-    "X-Mode": "2",
-    Origin: "https://xpui.app.spotify.com",
-    Referer: "https://xpui.app.spotify.com/",
-    Priority: "u=1, i",
-    "Sec-CH-UA": '"Not-A.Brand";v="24", "Chromium";v="146"',
-    "Sec-CH-UA-Mobile": "?0",
-    "Sec-CH-UA-Platform": '"Windows"',
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "cross-site",
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.7680.179 Spotify/1.2.94.583 Safari/537.36",
-    ...authHeaders,
-  };
-  // The historical native client let the transport negotiate compression.
-  // makeMobileSafeHeaders would also drop Priority and every Sec-* header.
-  if (native) delete headers["Accept-Encoding"];
+  const bearer = authHeaders["SpicyLyrics-WebAuth"].slice(7);
+  let rechecked = false;
   const url = SPICY_LYRICS_API_URL + "/query";
   const body = JSON.stringify({ queries, client: { version } });
   for (let attempt = 0; ; attempt++) {
     if (!stillAuthorized()) throw new Error("authorization changed");
+    const validation = await spicyCheck.validation(request, version, bearer);
+    if (!stillAuthorized()) throw new Error("authorization changed");
+    if (!validation) throw new Error("verification unavailable");
+    const headers = {
+      "X-Mode": "2", "Content-Type": "application/json", "SpicyLyrics-Version": version,
+      "SL-ClientValidation": validation, ...authHeaders,
+    };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12_000);
     let delayMs;
@@ -6438,6 +6418,12 @@ async function fetchSpicyLyricsQuery(queries, authHeaders, stillAuthorized) {
       if (response.ok) {
         const payload = parseJsonLenient(await response.text());
         const entries = Array.isArray(payload?.queries) ? payload.queries : [];
+        if (entries.some(entry => entry?.result?.clientValidationState === 0)) {
+          spicyCheck.denied(validation, rechecked);
+          if (rechecked) throw new Error("verification denied");
+          rechecked = true;
+          continue;
+        }
         if (!entries.some(entry => entry?.result) && entries.some(entry => entry?._notice)) {
           throw new Error("Spicy returned a service notice without lyrics");
         }
@@ -8701,7 +8687,7 @@ async function fetchFromSpicyLyrics(
         } catch (error) {
           // Never log raw fetch errors, response text, headers or tokens.
           const message = String(error?.message || "");
-          const reason = /^(?:HTTP \d{3}|query status \d{1,3}|authorization changed|Spicy returned a service notice without lyrics|invalid track or bearer|track mismatch|non-community source|empty lyrics)$/.test(message)
+          const reason = /^(?:HTTP \d{3}|query status \d{1,3}|authorization changed|verification denied|verification unavailable|Spicy returned a service notice without lyrics|invalid track or bearer|track mismatch|non-community source|empty lyrics)$/.test(message)
             ? message : error?.name === "AbortError" ? "timeout" : "network or decoding error";
           console.warn("[spicy] Community query failed, trying developer API", reason);
         }

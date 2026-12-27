@@ -275,7 +275,7 @@ async function fetchFromSpicyLyrics(
         } catch (error) {
           // Never log raw fetch errors, response text, headers or tokens.
           const message = String(error?.message || "");
-          const reason = /^(?:HTTP \d{3}|query status \d{1,3}|authorization changed|Spicy returned a service notice without lyrics|invalid track or bearer|track mismatch|non-community source|empty lyrics)$/.test(message)
+          const reason = /^(?:HTTP \d{3}|query status \d{1,3}|authorization changed|verification denied|verification unavailable|Spicy returned a service notice without lyrics|invalid track or bearer|track mismatch|non-community source|empty lyrics)$/.test(message)
             ? message : error?.name === "AbortError" ? "timeout" : "network or decoding error";
           console.warn("[spicy] Community query failed, trying developer API", reason);
         }

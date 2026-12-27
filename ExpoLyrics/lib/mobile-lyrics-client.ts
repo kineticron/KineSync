@@ -58,6 +58,7 @@ export function isSpicyCommunityEnabled() {
 
 export function setSpicyCommunityEnabled(enabled: boolean) {
   sharedSpicyToken = enabled ? storedSpotifyToken() : "";
+  require("./spicy-client-check/index").spicyCheck.reset(sharedSpicyToken ? isSpicyCommunityEnabled : undefined);
   clearMobileLyricsCache();
 }
 

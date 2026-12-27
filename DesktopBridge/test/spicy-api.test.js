@@ -29,7 +29,8 @@ function load(fetch, mobile = false, native = false) {
   });
   if (native) {
     const localRequire = context.require;
-    context.require = id => id === "expo/fetch" ? { fetch } : localRequire(id);
+    context.require = id => id === "expo/fetch" ? { fetch } :
+      id === "./spicy-client-check/index" ? { spicyCheck: { validation: async () => "test-validation" } } : localRequire(id);
   }
   if (mobile) {
     let source = fs.readFileSync(path.resolve(src, "../../ExpoLyrics/lib/mobile-lyrics-service.js"), "utf8");
@@ -92,13 +93,18 @@ for (const mobile of [false, true]) {
         assert.equal(options.headers.Authorization, undefined);
         assert.equal(options.headers["X-Mode"], "2");
         assert.equal(options.headers["SpicyLyrics-Version"], "6.6.10");
-        assert.equal(options.headers.Priority, "u=1, i");
-        assert.equal(options.headers["Sec-Fetch-Site"], "cross-site");
-        assert.equal(options.headers["Sec-CH-UA-Platform"], '"Windows"');
-        assert.equal(options.headers["Accept-Encoding"], mobile ? undefined : "gzip, deflate, br, zstd");
+        if (mobile) {
+          assert.equal(options.headers["SL-ClientValidation"], "test-validation");
+          assert.equal(options.headers.Origin, undefined);
+        } else {
+          assert.equal(options.headers.Priority, "u=1, i");
+          assert.equal(options.headers["Sec-Fetch-Site"], "cross-site");
+          assert.equal(options.headers["Sec-CH-UA-Platform"], '"Windows"');
+          assert.equal(options.headers["Accept-Encoding"], mobile ? undefined : "gzip, deflate, br, zstd");
+          assert.equal(calls[0].options.headers.Origin, "https://xpui.app.spotify.com");
+          assert.equal(calls[0].options.headers["User-Agent"], options.headers["User-Agent"]);
+        }
         assert.equal(calls[0].options.headers.Accept, "text/plain,*/*");
-        assert.equal(calls[0].options.headers.Origin, "https://xpui.app.spotify.com");
-        assert.equal(calls[0].options.headers["User-Agent"], options.headers["User-Agent"]);
         assert.deepEqual(JSON.parse(options.body), {
           client: { version: "6.6.10" },
           queries: [{ operation: "lyrics", variables: { id: trackId, auth: "SpicyLyrics-WebAuth" } }],
