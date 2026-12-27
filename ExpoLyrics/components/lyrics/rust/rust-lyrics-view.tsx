@@ -213,12 +213,13 @@ const emptyScrubPreview: ScrubPreviewSource = {
 };
 
 export const RustLyricsView = memo(function RustLyricsView({ active, deferPlaybackAnchors = false, albumWakeID = null, onAlbumWakeReady, onWakeDrawSupported, previewPositionMs: seekPreviewPositionMs, previewPositionSource, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
-  theme, demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
+  theme, onDemoPresented, demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
   active: boolean; deferPlaybackAnchors?: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
   albumWakeID?: number | null; onAlbumWakeReady?: (wakeID: number) => void; onWakeDrawSupported?: (supported: boolean) => void;
   theme?: {highlight: string; size: number; surrounding: number};
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
   demoInteractive?: boolean;
+  onDemoPresented?: (presented: boolean) => void;
   fontScale?: number; showTranslatedText?: boolean;
   shouldRevealTap?: (pageY: number) => boolean;
   onRevealOwnershipChange?: (ownsReveal: boolean) => void;
@@ -589,6 +590,9 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
       latest.current.onAutoFollowChange?.(true);
       return;
     }
+    if (isDemo && (nativeEvent.state === 'presented' || nativeEvent.state === 'error' || nativeEvent.state === 'waiting')) {
+      onDemoPresented?.(nativeEvent.state === 'presented');
+    }
     if (nativeEvent.message !== undefined) setStatus(nativeEvent.message);
     setFailed(nativeEvent.state === 'error');
     if (nativeEvent.state === 'error') setReadySurface(null);
@@ -601,7 +605,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
       sendFollow(command);
       currentAnchorSender.current?.(true);
     }
-  }, [arrival, follow, isDemo, renderKey, revision.epoch, revision.generation, sendFollow, surfaceEpoch, trackIdentity]);
+  }, [arrival, follow, isDemo, onDemoPresented, renderKey, revision.epoch, revision.generation, sendFollow, surfaceEpoch, trackIdentity]);
   const onFrameTrace = useCallback(({ nativeEvent }: { nativeEvent: TraceEvent }) => {
     const capture = activeTrace.current;
     if (!mounted.current || identity.current.surfaceEpoch !== surfaceEpoch || nativeEvent.surface !== surfaceEpoch ||

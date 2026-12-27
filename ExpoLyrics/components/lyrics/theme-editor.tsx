@@ -26,7 +26,7 @@ import {
   LegacyScrollView as ScrollView,
 } from 'react-native-gesture-handler';
 import { SettingsButton, settingsButtonStyles } from '@/components/ui/settings-button';
-import Animated, { FadeIn } from 'react-native-reanimated';
+import Animated, { FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { DEMO_LYRICS } from '@/lib/onboarding-demo-lyrics';
 import {
@@ -330,6 +330,87 @@ function ColorPicker({
   );
 }
 
+// Keep the sample mounted until a real presentation, not merely a loaded track.
+function PreviewLyrics({
+  active,
+  anchor,
+  theme,
+}: {
+  active: boolean;
+  anchor: { anchorPositionMs: number; anchorMonotonicMs: number; isPlaying: boolean };
+  theme: ReturnType<typeof useAlbumColors>;
+}) {
+  const [presented, setPresented] = useState(false);
+  const [current, setCurrent] = useState(0);
+  useEffect(() => {
+    if (!active || presented) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function syncLine() {
+      const elapsed = anchor.isPlaying ? performance.now() - anchor.anchorMonotonicMs : 0;
+      const position = anchor.anchorPositionMs + elapsed;
+      const next = DEMO_LYRICS.findIndex(line => line.lineStartTime > position);
+      setCurrent(next < 0 ? DEMO_LYRICS.length - 1 : Math.max(0, next - 1));
+      if (!anchor.isPlaying || next < 0) return;
+      timer = setTimeout(syncLine, Math.ceil(DEMO_LYRICS[next].lineStartTime - position));
+    }
+    syncLine();
+    return () => clearTimeout(timer);
+  }, [active, anchor, presented]);
+  const blend = useSharedValue(0);
+  useEffect(() => {
+    blend.value = withTiming(presented ? 1 : 0, { duration: 220 });
+  }, [blend, presented]);
+  const sampleStyle = useAnimatedStyle(() => ({ opacity: 1 - blend.value }));
+  // Keep the TextureView drawable while waiting for its first frame on Android.
+  const nativeStyle = useAnimatedStyle(() => ({ opacity: Math.max(0.01, blend.value) }));
+  return (
+    <View style={s.viewport} pointerEvents="none">
+      <Animated.View
+        style={[StyleSheet.absoluteFill, sampleStyle]}
+        accessibilityElementsHidden={presented}
+        importantForAccessibility={presented ? 'no-hide-descendants' : 'auto'}
+      >
+        <Animated.View
+          key={current}
+          entering={FadeIn.duration(220)}
+          exiting={FadeOut.duration(220)}
+          style={[StyleSheet.absoluteFill, s.sample]}
+        >
+          {[-1, 0, 1].map(offset => {
+            const line = DEMO_LYRICS[(current + offset + DEMO_LYRICS.length) % DEMO_LYRICS.length];
+            return (
+              <Text
+                key={offset}
+                numberOfLines={2}
+                style={{
+                  fontSize: (theme.style === 'spicy' ? 29 : 26) * theme.size / 100,
+                  fontWeight: theme.style === 'spicy' ? '800' : '700',
+                  color: offset === 0 ? theme.highlight : '#FFFFFF',
+                  opacity: offset === 0 ? 1 : theme.surrounding / 100,
+                }}
+              >
+                {line.syllables.map(word => word.text).join('')}
+              </Text>
+            );
+          })}
+        </Animated.View>
+      </Animated.View>
+      <Animated.View style={[s.flex, nativeStyle]}>
+        <RustLyricsView
+          active={active}
+          demoLyrics={DEMO_LYRICS}
+          demoPlayback={anchor}
+          demoDurationMs={TOUR_DURATION_MS}
+          demoStyle={theme.style}
+          theme={theme.renderer}
+          onDemoPresented={setPresented}
+          tapToSeekEnabled={false}
+        />
+      </Animated.View>
+    </View>
+  );
+}
+
 export function ThemeEditor({
   initial,
   close,
@@ -443,17 +524,7 @@ export function ThemeEditor({
           <Ionicons name={anchor.isPlaying ? 'pause' : 'play'} size={28} color={accent} />
         </SettingsButton>
       </View>
-      <View style={s.flex}>
-        <RustLyricsView
-          active={active && !review}
-          demoLyrics={DEMO_LYRICS}
-          demoPlayback={anchor}
-          demoDurationMs={TOUR_DURATION_MS}
-          demoStyle={draft.style}
-          theme={resolved.renderer}
-          tapToSeekEnabled={false}
-        />
-      </View>
+      <PreviewLyrics active={active} anchor={anchor} theme={resolved} />
     </View>
   );
   return (
@@ -718,6 +789,8 @@ const s = StyleSheet.create({
     borderColor: '#FFFFFF26',
     borderWidth: 1,
   },
+  viewport: { flex: 1, overflow: 'hidden' },
+  sample: { justifyContent: 'center', gap: 16, paddingHorizontal: 24 },
   cover: { width: 46, height: 46, borderRadius: 12 },
   button: { flexGrow: 1, flexBasis: 0, paddingHorizontal: 10, gap: 4, justifyContent: 'center' },
   plain: { flexGrow: 0, flexBasis: 'auto', paddingHorizontal: 10, minHeight: 40, paddingVertical: 8 },
