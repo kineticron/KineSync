@@ -25,6 +25,12 @@ function Sparkle({
   const pointLength = size * 0.54;
   const pointWidth = Math.max(1.1, size * 0.19);
 
+  const arm = {
+    width: pointWidth,
+    height: pointLength,
+    borderRadius: pointWidth * 0.12,
+    backgroundColor: color,
+  };
   return (
     <View
       style={[
@@ -32,21 +38,8 @@ function Sparkle({
         { width: size, height: size },
         style,
       ]}>
-      {[0, 90].map((deg) => (
-        <View
-          key={deg}
-          style={[
-            styles.sparkleArm,
-            {
-              width: pointWidth,
-              height: pointLength,
-              borderRadius: pointWidth * 0.12,
-              backgroundColor: color,
-              transform: [{ rotate: `${deg}deg` }],
-            },
-          ]}
-        />
-      ))}
+      <View style={[styles.sparkleArm, arm]} />
+      <View style={[styles.sparkleArm, arm, { transform: [{ rotate: "90deg" }] }]} />
     </View>
   );
 }
