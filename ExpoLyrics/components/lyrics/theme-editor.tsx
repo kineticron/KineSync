@@ -501,7 +501,11 @@ export function ThemeEditor({
     );
     return () => clearTimeout(timer);
   }, [active, anchor, review]);
-  function change(next: Theme) {
+  function change(next: Theme, onAccepted?: () => void) {
+    function accept() {
+      setDraft(next);
+      onAccepted?.();
+    }
     const background = resolved.coverBackground
       ? backdrop(resolved.coverBackground, next.dynamic, next.overlay)
       : next.tint === 'native'
@@ -516,10 +520,10 @@ export function ThemeEditor({
           next.overlay !== draft.overlay) &&
         contrast(next[k], background) < (k === 'highlight' ? 4.5 : 3),
     );
-    if (!poor.length) return setDraft(next);
+    if (!poor.length) return accept();
     Alert.alert('Low contrast', 'The ' + poor.join(' and ') + ' may be hard to see against the background.', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Keep anyway', onPress: () => setDraft(next) },
+      { text: 'Keep anyway', onPress: accept },
     ]);
   }
   function jump(i: number, t = draft) {
@@ -686,8 +690,7 @@ export function ThemeEditor({
                               label="Load theme"
                               onPress={() => {
                                 try {
-                                  change(decodeTheme(code));
-                                  setImporting(false);
+                                  change(decodeTheme(code), () => setImporting(false));
                                 } catch (error) {
                                   Alert.alert('Could not import', String((error as Error).message));
                                 }
@@ -711,10 +714,7 @@ export function ThemeEditor({
                         initial={custom}
                         label={labels[index]}
                         preview={setCustom}
-                        confirm={(value) => {
-                          change({ ...draft, [field]: value });
-                          setCustom(null);
-                        }}
+                        confirm={(value) => change({ ...draft, [field]: value }, () => setCustom(null))}
                         cancel={() => setCustom(null)}
                       />
                     ) : (
