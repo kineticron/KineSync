@@ -45,6 +45,8 @@ import { TopBar } from './top-bar';
 import { RustLyricsView } from './rust/rust-lyrics-view';
 import { useAlbumColors } from './use-lyric-theme';
 
+const fadeIn = FadeIn.duration(220);
+const fadeOut = FadeOut.duration(220);
 const cover = require('@/assets/images/R.png');
 const steps = ['style', 'size', 'highlight', 'accent', 'dynamic', 'surrounding'] as const;
 const labels = [
@@ -366,7 +368,9 @@ function PreviewLyrics({
   theme: ReturnType<typeof useAlbumColors>;
 }) {
   const [presented, setPresented] = useState(false);
-  const [current, setCurrent] = useState(0);
+  // The first sample is already visible. Later cues, including loop-back, crossfade.
+  const [cue, setCue] = useState<number | null>(null);
+  const current = cue ?? 0;
   useEffect(() => {
     if (!active || presented) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -374,7 +378,8 @@ function PreviewLyrics({
       const elapsed = anchor.isPlaying ? performance.now() - anchor.anchorMonotonicMs : 0;
       const position = anchor.anchorPositionMs + elapsed;
       const next = DEMO_LYRICS.findIndex(line => line.lineStartTime > position);
-      setCurrent(next < 0 ? DEMO_LYRICS.length - 1 : Math.max(0, next - 1));
+      const index = next < 0 ? DEMO_LYRICS.length - 1 : Math.max(0, next - 1);
+      setCue(old => (old ?? 0) === index ? old : index);
       if (!anchor.isPlaying || next < 0) return;
       timer = setTimeout(syncLine, Math.ceil(DEMO_LYRICS[next].lineStartTime - position));
     }
@@ -382,8 +387,13 @@ function PreviewLyrics({
     return () => clearTimeout(timer);
   }, [active, anchor, presented]);
   const blend = useSharedValue(0);
+  const previousPresentation = useRef(false);
   useEffect(() => {
-    blend.value = withTiming(presented ? 1 : 0, { duration: 220 });
+    // Start fully readable. Only animate an actual handoff between surfaces.
+    if (previousPresentation.current !== presented) {
+      previousPresentation.current = presented;
+      blend.value = withTiming(presented ? 1 : 0, { duration: 220 });
+    }
   }, [blend, presented]);
   const sampleStyle = useAnimatedStyle(() => ({ opacity: 1 - blend.value }));
   // Keep the TextureView drawable while waiting for its first frame on Android.
@@ -397,8 +407,8 @@ function PreviewLyrics({
       >
         <Animated.View
           key={current}
-          entering={FadeIn.duration(220)}
-          exiting={FadeOut.duration(220)}
+          entering={cue === null ? undefined : fadeIn}
+          exiting={fadeOut}
           style={[StyleSheet.absoluteFill, s.sample]}
         >
           {[-1, 0, 1].map(offset => {
@@ -603,7 +613,7 @@ export function ThemeEditor({
                   keyboardShouldPersistTaps="handled"
                   contentContainerStyle={s.content}
                 >
-                  <Animated.View entering={FadeIn.duration(220)} style={s.stack}>
+                  <Animated.View entering={fadeIn} style={s.stack}>
                     {review ? (
                       <>
                         <Text style={s.label}>Start with a preset</Text>
