@@ -21,7 +21,7 @@ function load(entry, dependencies = {}, contents, globals = {}) {
   return module.exports;
 }
 
-const { colorCoverage, coverPalette, brightReveal, readableSwatch, staticShade, fromHex, toHex } = load('lib/theme-colors.ts');
+const { colorCoverage, coverPalette, albumSwatch, brightReveal, readableSwatch, staticShade, fromHex, toHex } = load('lib/theme-colors.ts');
 const { presets, contrast } = load('lib/lyric-theme.ts');
 // Offline cover regressions. Each [r,g,b,count] row summarizes a cluster
 // of the actual 40x40 Spotify thumbnail. Swatches were measured separately
@@ -69,8 +69,19 @@ const speckColors = { ...jetColors, vibrant: '#FF0000', lightVibrant: '#00A0C8' 
 assert.equal(coverPalette(speckColors, colorCoverage(almostBlack)), null,
   'no individual hue covers 1% of the image even though red covers 6.25% of visible pixels');
 almostBlack.set([0,160,200,255], 0);
-assert.equal(toHex(coverPalette(speckColors, colorCoverage(almostBlack)).highlight), '#00A0C8',
-  'the populated hue wins over a single vibrant speck');
+assert.equal(colorCoverage(almostBlack), null, 'one percent color on black is still neutral');
+const redDetail = coverSamples([[5,5,5,1200], [222,222,222,300], [255,0,0,100]]);
+const neutral = coverPalette(speckColors, colorCoverage(redDetail));
+assert.equal(neutral, null, 'black must count toward the neutral area of the cover');
+for (const field of ['accent', 'highlight']) {
+  for (const dynamic of [true, false]) {
+    assert.equal(albumSwatch(neutral, [30,30,30], dynamic, 'native', field), '#FFFFFF');
+    assert.equal(albumSwatch(coverPalette(jetColors, colorCoverage(jet)), [30,30,30], dynamic, 'native', field), '#FFFFFF');
+  }
+}
+const populated = coverSamples([[0,0,0,1359], [0,160,200,240], [255,0,0,1]]);
+assert.equal(toHex(coverPalette(speckColors, colorCoverage(populated)).highlight), '#00A0C8',
+  'at 15% whole-cover support the populated hue wins over a single vibrant speck');
 
 const gray = new Uint8Array(40 * 40 * 4).fill(126);
 const androidColors = { platform: 'android', vibrant: '#00A0C8', lightVibrant: '#E8601E',

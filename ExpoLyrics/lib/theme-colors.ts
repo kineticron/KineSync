@@ -46,10 +46,10 @@ export function colorCoverage(pixels: Uint8Array | Float32Array) {
     colorful++;
     hues[Math.round(rgbToHsv(r,g,b).h*36)%36]++;
   }
-  // Require some absolute area too, even on almost entirely black artwork.
-  const minimumArea = (pixels.length / 4) * 0.01;
-  if (colorful < Math.max(visible * 0.15, minimumArea)) return null;
-  return { hues, minimumSupport: Math.max(visible * 0.06, minimumArea) };
+  // Dark pixels cannot nominate a hue, but still count as cover area.
+  const area = pixels.length / 4;
+  if (!area || colorful < area * 0.15) return null;
+  return { hues, minimumSupport: Math.max(visible * 0.06, area * 0.01) };
 }
 
 export function coverPalette(colors: ImageColorsResult, coverage: ReturnType<typeof colorCoverage>) {
@@ -105,6 +105,16 @@ export function backdrop(background: number[], dynamic: boolean, overlay: string
       .join('');
   return bg;
 }
+export function albumSwatch(
+  palette: ReturnType<typeof coverPalette>,
+  background: number[],
+  dynamic: boolean,
+  overlay: string,
+  field: 'highlight' | 'accent',
+) {
+  return palette ? readableSwatch(palette[field], background, dynamic, overlay, field) : '#FFFFFF';
+}
+
 export function readableSwatch(
   swatch: HSV,
   background: number[],

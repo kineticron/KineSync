@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { useEffect, useState } from 'react';
-import { brightReveal, readableSwatch, coverPalette, type colorCoverage } from '@/lib/theme-colors';
+import { brightReveal, albumSwatch, coverPalette, type colorCoverage } from '@/lib/theme-colors';
 import { rendererTheme, decodeTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
 
 const key = 'kinesync_theme';
@@ -73,8 +73,8 @@ export function useAlbumColors(theme: Theme, uri: string, preview = false) {
   function resolve(field: 'highlight' | 'accent') {
     if (theme[field] === 'native') return '#FFFFFF';
     if (theme[field] !== 'album') return theme[field];
-    if (!current?.palette) return '#F8F7F2';
-    return readableSwatch(current.palette[field], current.background, theme.dynamic, theme.overlay, field);
+    if (!current) return '#FFFFFF';
+    return albumSwatch(current.palette, current.background, theme.dynamic, theme.overlay, field);
   }
   const highlight = brightReveal(resolve('highlight'));
   return {
