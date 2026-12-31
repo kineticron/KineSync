@@ -5,6 +5,7 @@ import { BlurView } from "expo-blur";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Modal,
+  Platform,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -12,7 +13,7 @@ import {
 } from "react-native";
 import { GestureHandlerRootView, ScrollView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import type { ComponentProps, ReactNode } from "react";
+import type { ComponentProps, ComponentRef, ReactNode, RefObject } from "react";
 import { getLyricsTimingLabel } from "@/lib/lyrics-timing";
 import type { PlaybackMode } from "@/lib/playback-source";
 import type { LyricsSourcePreference } from "@/lib/lyrics-sync";
@@ -59,6 +60,7 @@ type SettingsMenuProps = {
   onRefetchLyricsFromSource: (source: LyricsSourcePreference) => void;
   onOpenBridgeSettings: () => void;
   editor?: React.ReactElement | null;
+  blurTarget?: RefObject<ComponentRef<typeof View> | null>;
   onCustomize: () => void;
   onOpenButtonTutorial: () => void;
   lyricsStyle: LyricsStyle;
@@ -399,6 +401,7 @@ export const SettingsMenu = memo(function SettingsMenu({
   onRefetchLyricsFromSource,
   onOpenBridgeSettings,
   editor,
+  blurTarget,
   onCustomize,
   onOpenButtonTutorial,
   lyricsStyle,
@@ -521,6 +524,9 @@ export const SettingsMenu = memo(function SettingsMenu({
       }
     : null;
 
+  const target = Platform.OS === "android" && Number(Platform.Version) >= 31 ? blurTarget : undefined;
+  const useAndroidBlurFallback = Platform.OS === "android" && !target?.current;
+
   return (
     <>
       <Modal
@@ -550,6 +556,7 @@ export const SettingsMenu = memo(function SettingsMenu({
             entering={menuEntrance}
             style={[
               styles.card,
+              useAndroidBlurFallback && styles.cardFallback,
               { width: Math.min(width - 28, 306) },
               isLandscape && styles.cardLandscape,
             ]}
@@ -558,6 +565,8 @@ export const SettingsMenu = memo(function SettingsMenu({
               pointerEvents="none"
               intensity={34}
               tint="dark"
+              blurTarget={target}
+              blurMethod={target?.current ? "dimezisBlurViewSdk31Plus" : undefined}
               style={StyleSheet.absoluteFill}
             />
             <View style={styles.header}>
@@ -732,13 +741,15 @@ const styles = StyleSheet.create({
   },
   card: {
     marginLeft: "auto",
-    backgroundColor: "rgba(16,18,28,0.94)",
     width: 306,
     maxHeight: "78%",
     borderRadius: 18,
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.16)",
     overflow: "hidden",
+  },
+  cardFallback: {
+    backgroundColor: "rgba(14,17,26,0.88)",
   },
   cardLandscape: {
     marginLeft: 0,

@@ -35,6 +35,10 @@ type TopBarProps = {
   onMenuPress: () => void;
   tourHighlight?: boolean;
   fitTitle?: boolean;
+  /** Customization mode replaces mic with play/pause and ellipsis with close (X). */
+  customizing?: boolean;
+  isPlaying?: boolean;
+  onTogglePlay?: () => void;
 };
 
 export const TopBar = memo(function TopBar({
@@ -51,12 +55,24 @@ export const TopBar = memo(function TopBar({
   onMenuPress,
   tourHighlight = false,
   fitTitle = false,
+  customizing = false,
+  isPlaying = false,
+  onTogglePlay,
 }: TopBarProps) {
   const menuScale = useSharedValue(1);
+  const playScale = useSharedValue(1);
   const menuAnimatedStyle = useAnimatedStyle(() => ({
     transform: [{ scale: menuScale.value }],
     opacity: interpolate(
       menuScale.value,
+      [1, ICON_BUTTON_PRESS_SCALE],
+      [1, 0.86],
+    ),
+  }));
+  const playAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: playScale.value }],
+    opacity: interpolate(
+      playScale.value,
       [1, ICON_BUTTON_PRESS_SCALE],
       [1, 0.86],
     ),
@@ -101,7 +117,32 @@ export const TopBar = memo(function TopBar({
       </NativeTouchable>
 
       <View style={styles.actionRow}>
-        {lyricsTimingMode !== "unknown" ? (
+        {customizing ? (
+          <Reanimated.View style={playAnimatedStyle}>
+            <NativeTouchable
+              accessibilityRole="button"
+              accessibilityLabel={isPlaying ? "Pause preview" : "Play preview"}
+              hitSlop={5}
+              style={({ pressed }) => [
+                styles.iconButton,
+                pressed && styles.iconButtonPressed,
+              ]}
+              onPressIn={() => {
+                animateIconButtonPressIn(playScale);
+              }}
+              onPressOut={() => {
+                animateIconButtonPressOut(playScale);
+              }}
+              onPress={onTogglePlay}>
+              <Ionicons
+                name={isPlaying ? "pause" : "play"}
+                size={18}
+                color={accent ?? "#F9FAFC"}
+                style={!isPlaying ? { marginLeft: 1 } : undefined}
+              />
+            </NativeTouchable>
+          </Reanimated.View>
+        ) : lyricsTimingMode !== "unknown" ? (
           <LyricsTypeIconButton
             mode={lyricsTimingMode}
             lyricsSource={lyricsSource}
@@ -114,7 +155,7 @@ export const TopBar = memo(function TopBar({
           <BlurView intensity={34} tint="light" style={styles.iconCapsule}>
             <NativeTouchable
               accessibilityRole="button"
-              accessibilityLabel="Open player menu"
+              accessibilityLabel={customizing ? "Close customization" : "Open player menu"}
               hitSlop={5}
               style={({ pressed }) => [
                 styles.iconButton,
@@ -127,7 +168,11 @@ export const TopBar = memo(function TopBar({
                 animateIconButtonPressOut(menuScale);
               }}
               onPress={onMenuPress}>
-              <Ionicons name="ellipsis-horizontal" size={17} color={accent ?? "#F9FAFC"} />
+              <Ionicons
+                name={customizing ? "close" : "ellipsis-horizontal"}
+                size={customizing ? 18 : 17}
+                color={accent ?? "#F9FAFC"}
+              />
             </NativeTouchable>
           </BlurView>
         </Reanimated.View>

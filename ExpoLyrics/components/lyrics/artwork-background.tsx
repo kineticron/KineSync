@@ -1,3 +1,4 @@
+import { coverOpacity } from '@/lib/theme-colors';
 import { Canvas, Fill, FilterMode, Image, ImageShader, MipmapMode, Shader, Skia, type SkData } from '@shopify/react-native-skia';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AccessibilityInfo, AppState, Image as StaticImage, PixelRatio, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
@@ -17,21 +18,68 @@ const SAMPLING = { filter: FilterMode.Linear, mipmap: MipmapMode.None } as const
 const TRANSITION_EASE = Easing.bezier(0.45, 0, 0.55, 1);
 
 export const StaticArtworkBackground = memo(function StaticArtworkBackground({
-  uri, active, fallback,
-}: { uri: string; active: boolean; fallback: string }) {
-  const [ready, setReady] = useState<{ cover: string; source: { uri: string } } | null>(null);
+  uri,
+  active,
+  fallback,
+  staticStyle = 'cover',
+  staticBlur = 60,
+  staticDim = 50,
+}: {
+  uri: string;
+  active: boolean;
+  fallback: string;
+  staticStyle?: 'cover' | 'solid';
+  staticBlur?: number;
+  staticDim?: number;
+}) {
+  const [ready, setReady] = useState<{ cover: string; background?: number[]; source: { uri: string } } | null>(null);
+  const useWorkerFrame = staticStyle !== 'solid' && staticBlur === 60 && staticDim === 50;
   useEffect(() => {
-    if (!active || !uri || ready?.cover === uri) return;
+    if (staticStyle === 'solid' || !active || !uri || ready?.cover === uri) return;
     let current = true;
     void staticArtwork(uri).then(frame => {
-      if (current) setReady({ cover: uri, source: { uri: frame.uri } });
+      if (current) setReady({ cover: uri, background: frame.sample?.background, source: { uri: frame.uri } });
     }).catch(() => { /* Keep the no-art fallback on a broken cover. */ });
     return () => { current = false; };
-  }, [active, uri, ready]);
-  return <View pointerEvents="none" aria-hidden style={[styles.root, { backgroundColor: fallback }]}>
-    {ready?.cover === uri && <StaticImage key={uri} source={ready.source} resizeMode="cover"
-      fadeDuration={0} style={StyleSheet.absoluteFill} />}
-  </View>;
+  }, [active, uri, ready, staticStyle]);
+  // Preserve exact legacy worker-shaded baseline at default blur=60/dim=50.
+  // For custom blur values, render directly from the source URI so Blur 0 is truly sharp.
+  const dimAlpha = useWorkerFrame ? 0 : 1 - coverOpacity(ready?.cover === uri ? ready.background : undefined, staticDim);
+  const customBlurRadius = Math.round(Math.max(0, Math.min(100, staticBlur)) * 0.45);
+  return (
+    <View pointerEvents="none" aria-hidden style={[styles.root, { backgroundColor: fallback }]}>
+      {staticStyle !== 'solid' && (
+        useWorkerFrame
+          ? ready?.cover === uri && (
+              <StaticImage
+                key={uri}
+                source={ready.source}
+                resizeMode="cover"
+                fadeDuration={0}
+                style={StyleSheet.absoluteFill}
+              />
+            )
+          : !!uri && (
+              <StaticImage
+                key={`${uri}-custom`}
+                source={{ uri }}
+                resizeMode="cover"
+                blurRadius={customBlurRadius}
+                fadeDuration={0}
+                style={StyleSheet.absoluteFill}
+              />
+            )
+      )}
+      {staticStyle !== 'solid' && dimAlpha > 0 && (
+        <View
+          style={[
+            StyleSheet.absoluteFill,
+            { backgroundColor: `rgba(0,0,0,${dimAlpha.toFixed(3)})` },
+          ]}
+        />
+      )}
+    </View>
+  );
 });
 
 export const ArtworkBackground = memo(function ArtworkBackground({ uri, playing, active }: ArtworkBackgroundProps) {

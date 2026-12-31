@@ -10,6 +10,51 @@ export type Theme = {
   surrounding: number;
   /** Distinguish an explicit slider setting from stock renderer opacity. */
   explicitBrightness?: true;
+  /** Static background presentation mode, inspired by Spicy Lyrics. */
+  staticStyle?: 'cover' | 'solid';
+  /** Static cover blur strength (0-100, default 60). */
+  staticBlur?: number;
+  /** Static cover dim scrim (0-90, default 50). */
+  staticDim?: number;
+};
+
+/** Curated coolors.co-inspired swatch palettes with pure white included for reveal & UI accent. */
+export const HIGHLIGHT_SWATCHES = [
+  '#FFFFFF',
+  '#7CF5D8',
+  '#A8DADC',
+  '#F4D35E',
+  '#F7B267',
+  '#F28482',
+  '#C8B6FF',
+] as const;
+
+export const ACCENT_SWATCHES = [
+  '#FFFFFF',
+  '#56CFE1',
+  '#4EA8DE',
+  '#90BE6D',
+  '#F9C74F',
+  '#F28482',
+  '#B8C0FF',
+] as const;
+
+export const OVERLAY_SWATCHES = [
+  '#0B132B',
+  '#1C2541',
+  '#231942',
+  '#1B263B',
+  '#2B1B17',
+  '#0F2A24',
+] as const;
+
+export const presetDescriptions: Record<string, string> = {
+  Tide: 'Wade in the water',
+  Dusk: 'After the last light',
+  Moon: 'Quiet silver glow',
+  Ember: 'Warmth after midnight',
+  Orchid: 'Velvet neon bloom',
+  Pure: 'Clean timeless ink',
 };
 
 export const defaultTheme: Theme = {
@@ -112,9 +157,12 @@ export function encodeTheme(t: Theme) {
     'a=' + color(t.accent),
     'd=' + Number(t.dynamic),
     'b=' + color(t.tint),
-    ...(t.overlay === 'native' ? [] : ['o=' + color(t.overlay)]),
+    ...(t.overlay === 'native' ? [] : ['o=' + color(t.overlay).toUpperCase()]),
     'l=' + t.surrounding,
     ...(t.explicitBrightness ? ['u=1'] : []),
+    ...(t.staticStyle === 'solid' ? ['ss=o'] : []),
+    ...(t.staticBlur !== undefined && t.staticBlur !== 60 ? ['sb=' + t.staticBlur] : []),
+    ...(t.staticDim !== undefined && t.staticDim !== 50 ? ['sd=' + t.staticDim] : []),
   ].join(';');
 }
 
@@ -148,6 +196,15 @@ export function decodeTheme(code: string): Theme {
         if (v !== '1') invalid();
         t.explicitBrightness = true;
         break;
+      case 'ss':
+        t.staticStyle = v === 'o' ? 'solid' : v === 'c' ? 'cover' : invalid();
+        break;
+      case 'sb':
+        t.staticBlur = number(v, 0, 100);
+        break;
+      case 'sd':
+        t.staticDim = number(v, 0, 90);
+        break;
       case 'd':
         t.dynamic = v === '1' ? true : v === '0' ? false : invalid();
         break;
@@ -156,6 +213,8 @@ export function decodeTheme(code: string): Theme {
       case 'o':
       case 'b': {
         const value = '#' + v.toUpperCase();
+        // Before custom overlays, six-digit palette tints also shipped in mixed case.
+        if (k === 'o' && v !== v.toUpperCase() && !Object.values(presets).some(p => p.tint === value)) invalid();
         t[k === 'h' ? 'highlight' : k === 'a' ? 'accent' : k === 'o' ? 'overlay' : 'tint'] =
           v === '-'
             ? 'native'
@@ -172,6 +231,11 @@ export function decodeTheme(code: string): Theme {
     seen.add(k);
   }
   const paletteColor = (v: string) => v === 'native' || Object.values(presets).some((p) => p.tint === v);
-  if (!seen.size || !paletteColor(t.tint) || !paletteColor(t.overlay)) invalid();
+  if (!seen.size || !paletteColor(t.tint)) invalid();
   return t;
+}
+
+// Preserve locally saved codes from versions that wrote mixed-case overlays.
+export function decodeStoredTheme(code: string): Theme {
+  return decodeTheme(code.replace(/;o=([a-f0-9]{6})(?=;|$)/gi, (_, hex: string) => ';o=' + hex.toUpperCase()));
 }

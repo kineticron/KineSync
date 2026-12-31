@@ -457,11 +457,14 @@ const ancestors = [];
 for (let node = dock.parent.parent; node; node = node.parent) {
   if (ts.isJsxElement(node)) ancestors.push(node.openingElement);
 }
-assert.deepEqual(ancestors.map(node => node.tagName.getText(ast)), ['SafeAreaView', 'View']);
-assert.ok(ancestors[1].attributes.getText(ast).includes('style={styles.screen}'));
+assert.deepEqual(ancestors.map(node => node.tagName.getText(ast)), ['SafeAreaView', 'BlurTargetView', 'View']);
+assert.ok(ancestors[1].attributes.getText(ast).includes('style={styles.blurTarget}'));
+assert.ok(ancestors[1].attributes.getText(ast).includes('ref={playerBlur.ref}'));
+assert.ok(ancestors[2].attributes.getText(ast).includes('style={styles.screen}'));
 const safeArea = ancestors[0];
 const styleObject = declarations.styles.arguments[0];
 const style = name => evaluate(styleObject.properties.find(p => p.name.getText(ast) === name).initializer.getText(ast), { StyleSheet: { absoluteFill: {} } });
+assert.deepEqual({ ...style('blurTarget') }, { flex: 1 }, 'the blur target must not add insets or clipping');
 const bottomStyle = style('bottomArea');
 assert.equal(bottomStyle.position, 'absolute');
 assert.equal(bottomStyle.overflow, 'visible');

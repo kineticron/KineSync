@@ -90,17 +90,36 @@ export function staticShade(background: number[]) {
   return Math.min(0.72, 72 / Math.max(1, 0.213 * r + 0.715 * g + 0.072 * b));
 }
 
-export function backdrop(background: number[], dynamic: boolean, overlay: string) {
+// Dim 50 preserves the legacy adaptive shade. Dim 0 shows the source.
+export function coverOpacity(background: number[] | undefined, dim = 50) {
+  const baseline = background ? staticShade(background) : 0.72;
+  return dim <= 50 ? 1 - (1 - baseline) * dim / 50 : baseline * (100 - dim) / 50;
+}
+
+export function backdrop(
+  background: number[],
+  dynamic: boolean,
+  overlay: string,
+  staticStyle?: 'cover' | 'solid',
+  staticDim?: number,
+  solidTint = '#0A0B11',
+) {
+  if (!dynamic && staticStyle === 'solid') {
+    return solidTint;
+  }
+  const opacity = coverOpacity(background, staticDim);
   const bg =
     '#' +
     background
       .map((c, i) => {
-        const shaded = dynamic ? c * 0.42 + [5, 5, 8][i] : c * staticShade(background);
+        const shaded = dynamic
+          ? c * 0.42 + [5, 5, 8][i]
+          : c * opacity;
         const channel =
           dynamic && overlay !== 'native'
             ? shaded * 0.4 + parseInt(overlay.slice(1 + i * 2, 3 + i * 2), 16) * 0.6
             : shaded;
-        return Math.round(channel).toString(16).padStart(2, '0');
+        return Math.round(Math.max(0, Math.min(255, channel))).toString(16).padStart(2, '0');
       })
       .join('');
   return bg;
@@ -111,8 +130,13 @@ export function albumSwatch(
   dynamic: boolean,
   overlay: string,
   field: 'highlight' | 'accent',
+  staticStyle?: 'cover' | 'solid',
+  staticDim?: number,
+  solidTint?: string,
 ) {
-  return palette ? readableSwatch(palette[field], background, dynamic, overlay, field) : '#FFFFFF';
+  return palette
+    ? readableSwatch(palette[field], background, dynamic, overlay, field, staticStyle, staticDim, solidTint)
+    : '#FFFFFF';
 }
 
 export function readableSwatch(
@@ -121,8 +145,11 @@ export function readableSwatch(
   dynamic: boolean,
   overlay: string,
   field: 'highlight' | 'accent',
+  staticStyle?: 'cover' | 'solid',
+  staticDim?: number,
+  solidTint?: string,
 ) {
-  const bg = backdrop(background, dynamic, overlay);
+  const bg = backdrop(background, dynamic, overlay, staticStyle, staticDim, solidTint);
   const saturation = Math.max(0.55, swatch.s);
   const target = field === 'highlight' ? 7 : 5;
   let best = '',

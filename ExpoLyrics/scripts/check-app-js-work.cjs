@@ -343,6 +343,42 @@ function checkClosedMenu() {
   for (let i = 0; i < 600; i++) for (const selector of closed) selector(state);
   assert.equal(reads, 0, 'A closed menu cannot read lyric/diagnostic packets on store updates');
   h.run(() => SettingsMenu({ open: true })); assert.ok(reads >= 4, 'Opening the menu subscribes to current diagnostics');
+  // Exercise the actual owner callback and Settings output while open. A
+  // single mutable RefObject would make Expo see equal previous/current nodes.
+  const owner = hooks();
+  const { useAndroidBlurTarget } = load('components/lyrics/use-android-blur-target.ts', owner.mocks);
+  function checkTarget(os, version, fallback, expected) {
+    for (const runtime of [owner, h]) Object.assign(runtime.native.Platform, { OS: os, Version: version });
+    const handle = owner.run(useAndroidBlurTarget);
+    const tree = h.run(() => SettingsMenu({ open: true, blurTarget: handle.target }));
+    const glass = nodes(tree, 'BlurView').find(n => n.props.intensity === 34);
+    const card = nodes(tree, 'AnimatedView').find(n => Array.isArray(n.props.style) && n.props.style[0]?.width === 306);
+    assert.ok(card && glass);
+    assert.equal(Boolean(card.props.style[1]), fallback);
+    assert.equal(glass.props.tint, 'dark');
+    assert.equal(glass.props.blurTarget?.current, expected);
+    assert.equal(glass.props.blurMethod, expected ? 'dimezisBlurViewSdk31Plus' : undefined);
+    return handle;
+  }
+  assert.equal(checkTarget('ios', 18, false).ref, undefined);
+  assert.equal(checkTarget('android', 30, true).ref, undefined);
+  const detached = checkTarget('android', 36, true);
+  const a = {}, b = {};
+  owner.advance(250);
+  detached.ref(a);
+  const attached = checkTarget('android', 36, false, a);
+  detached.ref(b);
+  const replaced = checkTarget('android', 36, false, b);
+  assert.notEqual(attached.target, replaced.target);
+  assert.equal(attached.target.current, a);
+  detached.ref(null);
+  checkTarget('android', 36, true);
+  assert.equal(replaced.target.current, b);
+  detached.ref(a);
+  checkTarget('android', 36, false, a);
+  checkTarget('android', 30, true);
+  checkTarget('ios', 18, false);
+  owner.unmount();
   h.unmount();
   console.log('Closed settings: zero lyric/diagnostic reads across 600 playback updates; fresh subscriptions on open passed.');
 }

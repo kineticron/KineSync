@@ -41,7 +41,9 @@ function click(target, optional = false) {
 }
 
 test('Robo targets the player style radios and checks Advanced without editing API settings', () => {
-  const openMenu = topBar.match(/accessibilityRole="button"\s+accessibilityLabel="(Open player menu)"/)[1];
+  const menuLabel = topBar.match(/accessibilityRole="button"\s+accessibilityLabel=\{customizing \? "Close customization" : "(Open player menu)"\}/);
+  assert.ok(menuLabel, 'The button closes customization only in editor mode and opens the player menu otherwise');
+  const openMenu = menuLabel[1];
   const open = click({ className: button, description: openMenu });
   assert.ok(menu.includes('accessibilityLabel={`${title} lyrics renderer${active ? ", selected" : ""}`}'));
   const styleSelectors = [...menu.matchAll(/title: "(AMLL|Spicy Lyrics)"/g)].map(([, style]) => {

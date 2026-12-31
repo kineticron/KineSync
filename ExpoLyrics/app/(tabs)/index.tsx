@@ -3,7 +3,8 @@ import { controlsAppIsForeground, controlsShowEdge } from '@/lib/controls-motion
 import { RustLyricsView } from "@/components/lyrics/rust/rust-lyrics-view";
 import { useSpotifyConnectionStore } from '@/store/spotify-connection-store';
 import { SpotifyConnectionStrip } from '@/components/lyrics/spotify-connection-strip';
-import { BlurView } from "expo-blur";
+import { BlurView, BlurTargetView } from "expo-blur";
+import { useAndroidBlurTarget } from "@/components/lyrics/use-android-blur-target";
 import { Asset } from "expo-asset";
 import { LyricsTypeIcon } from "@/components/lyrics/lyrics-type-icon";
 import { NativeTouchable } from "@/components/ui/native-touchable";
@@ -511,8 +512,22 @@ export default function HomeScreen() {
   }, [cancelAlbumWake]);
   const [ThemeEditor, setEditor] = useState<typeof import('@/components/lyrics/theme-editor').ThemeEditor | null>(null);
   const [editorRequested, setEditorRequested] = useState(false);
+  const [editorMode, setEditorMode] = useState<'tour' | 'manager'>('manager');
   const customizing = menuOpen && editorRequested && !!ThemeEditor;
   const closeMenu = () => { setEditorRequested(false); setMenuOpen(false); };
+  const openThemeEditor = useCallback((mode: 'tour' | 'manager') => {
+    setEditorMode(mode);
+    setEditorRequested(true);
+    setMenuOpen(true);
+    if (!ThemeEditor) {
+      void import('@/components/lyrics/theme-editor')
+        .then(module => setEditor(() => module.ThemeEditor))
+        .catch(() => {
+          setEditorRequested(false);
+          Alert.alert('Could not open the theme editor');
+        });
+    }
+  }, [ThemeEditor]);
   const playerVisible = isScreenFocused && !scannerCoversPlayer && !customizing;
   const [fullscreenAlbumMode, setFullscreenAlbumMode] = useState(false);
   const [albumLyricsParked, setAlbumLyricsParked] = useState(false);
@@ -602,6 +617,7 @@ export default function HomeScreen() {
   const controlsIntent = useRef({ shown: true, generation: 0 });
   const dockHideGeneration = useSharedValue(0);
   const reducedMotion = useReducedMotion();
+  const playerBlur = useAndroidBlurTarget();
   const [liveReducedMotion, setLiveReducedMotion] = useState(reducedMotion);
   const [controlsInteractive, setControlsInteractive] = useState(true);
   const [dockClockParked, setDockClockParkedState] = useState(false);
@@ -1655,13 +1671,21 @@ export default function HomeScreen() {
         if (!controlsTouchActive.current) scheduleControlsHide();
       }}
     >
+      <BlurTargetView ref={playerBlur.ref} style={styles.blurTarget}>
       {playerVisible && isPlaying && lyrics.length > 0 ? (
         <LyricsPlaybackWakeLock />
       ) : null}
       {theme.dynamic ? (
         <ArtworkBackground uri={resolvedArtworkUrl} playing={isPlaying && !showEmptyState} active={playerVisible} />
       ) : (
-        <StaticArtworkBackground uri={resolvedArtworkUrl} active={playerVisible} fallback={resolvedTheme.tint} />
+        <StaticArtworkBackground
+          uri={resolvedArtworkUrl}
+          active={playerVisible}
+          fallback={resolvedTheme.tint}
+          staticStyle={theme.staticStyle}
+          staticBlur={theme.staticBlur}
+          staticDim={theme.staticDim}
+        />
       )}
       {theme.dynamic && theme.overlay !== 'native' && <View pointerEvents="none"
         style={[StyleSheet.absoluteFill, { backgroundColor: theme.overlay + '99' }]} />}
@@ -2083,27 +2107,19 @@ export default function HomeScreen() {
       {!tour.active && !tour.pending && (Platform.OS === 'ios' || Platform.OS === 'android'
         ? <SpotifyNativeDetector ref={spotifyBrowserRef} />
         : <SpotifyBrowserFallback ref={spotifyBrowserRef} />)}
+      </BlurTargetView>
 
       <SettingsMenu
+        blurTarget={playerBlur.target}
         editor={customizing && ThemeEditor ? (
-          <ThemeEditor initial={theme} close={closeMenu}
+          <ThemeEditor initial={theme} mode={editorMode} close={closeMenu}
             apply={async next => {
               await save(next);
               setLyricsStyle(next.style);
               closeMenu();
             }} />
         ) : null}
-        onCustomize={() => {
-          setEditorRequested(true);
-          if (!ThemeEditor) {
-            void import('@/components/lyrics/theme-editor')
-              .then(module => setEditor(() => module.ThemeEditor))
-              .catch(() => {
-                setEditorRequested(false);
-                Alert.alert('Could not open the theme editor');
-              });
-          }
-        }}
+        onCustomize={() => openThemeEditor('manager')}
         open={menuOpen}
         onScannerCoverageChange={handleScannerCoverageChange}
         landscapeAnchorWidth={isLandscape ? landscapeLeftPaneWidth : undefined}
@@ -2144,6 +2160,9 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: "#0A0B11",
+  },
+  blurTarget: {
+    flex: 1,
   },
   landscapeRoot: {
     flex: 1,

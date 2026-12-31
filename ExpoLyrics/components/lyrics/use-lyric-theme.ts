@@ -2,31 +2,37 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { useEffect, useState } from 'react';
 import { brightReveal, albumSwatch, coverPalette, type colorCoverage } from '@/lib/theme-colors';
-import { rendererTheme, decodeTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
+import { rendererTheme, decodeStoredTheme, encodeTheme, defaultTheme, type Theme } from '@/lib/lyric-theme';
 
 const key = 'kinesync_theme';
+// Setup and the mounted player can both own an editor.
+const subscribers = new Set<(next: Theme) => void>();
 
 export function useLyricTheme(style: Theme['style']) {
   const [theme, setTheme] = useState(defaultTheme);
-  const [changed, setChanged] = useState(false);
+
   useEffect(() => {
-    if (changed) return;
     let live = true;
+    const receive = (next: Theme) => {
+      live = false;
+      setTheme(next);
+    };
+    subscribers.add(receive);
     AsyncStorage.getItem(key)
       .then((code) => {
-        if (live && code) setTheme(decodeTheme(code));
+        if (live && code) setTheme(decodeStoredTheme(code));
       })
       .catch(() => {});
     return () => {
+      subscribers.delete(receive);
       live = false;
     };
-  }, [changed]);
+  }, []);
   return {
     theme: { ...theme, style },
     async save(next: Theme) {
       await AsyncStorage.setItem(key, encodeTheme(next));
-      setChanged(true);
-      setTheme(next);
+      subscribers.forEach(receive => receive(next));
     },
   };
 }
@@ -51,30 +57,63 @@ function albumPalette(cover: Cover) {
 }
 
 export function useAlbumColors(theme: Theme, uri: string, preview = false) {
-  const [sample, setSample] = useState<Sample>();
   const match = theme.highlight === 'album' || theme.accent === 'album';
-  const source = preview || match ? uri : '';
+  const sample = useAlbumSample(preview || match ? uri : '', match);
+  return resolveAlbumColors(theme, sample);
+}
+
+export function useAlbumSample(source: string, match = true) {
+  const [sample, setSample] = useState<Sample>();
   useEffect(() => {
     if (!source) return;
     let live = true;
-    void import('./kawarp-artwork-loader')
-      .then(({ staticArtwork }) => (live ? staticArtwork(source) : null))
-      .then(async (result) => {
-        if (!live || !result?.sample) return;
-        const palette = match ? await albumPalette(result.sample) : null;
-        if (live) setSample({ uri: source, background: result.sample.background, palette });
-      })
-      .catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function load(attempt: number) {
+      try {
+        const { staticArtwork } = await import('./kawarp-artwork-loader');
+        if (!live) return;
+        const { sample } = await staticArtwork(source);
+        if (!live) return;
+        if (!sample) {
+          if (attempt < 2) timer = setTimeout(() => load(attempt + 1), 500);
+          return;
+        }
+        const palette = match ? await albumPalette(sample) : null;
+        if (!live) return;
+        if (match && sample.coverage && !palette && attempt < 2) {
+          palettes.delete(sample);
+          timer = setTimeout(() => load(attempt + 1), 500);
+          return;
+        }
+        setSample({ uri: source, background: sample.background, palette });
+      } catch {
+        if (live && attempt < 2) timer = setTimeout(() => load(attempt + 1), 500);
+      }
+    }
+    void load(0);
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [source, match]);
-  const current = sample?.uri === source ? sample : undefined;
+  return sample?.uri === source ? sample : undefined;
+}
+
+export function resolveAlbumColors(theme: Theme, current?: Sample) {
   function resolve(field: 'highlight' | 'accent') {
     if (theme[field] === 'native') return '#FFFFFF';
     if (theme[field] !== 'album') return theme[field];
     if (!current) return '#FFFFFF';
-    return albumSwatch(current.palette, current.background, theme.dynamic, theme.overlay, field);
+    return albumSwatch(
+      current.palette,
+      current.background,
+      theme.dynamic,
+      theme.overlay,
+      field,
+      theme.staticStyle,
+      theme.staticDim,
+      theme.tint === 'native' ? '#0A0B11' : theme.tint,
+    );
   }
   const highlight = brightReveal(resolve('highlight'));
   return {

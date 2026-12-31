@@ -23,6 +23,8 @@ import {
 } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Reanimated, {
+  cancelAnimation,
+  Easing,
   Extrapolation,
   interpolate,
   FadeInUp,
@@ -31,6 +33,8 @@ import Reanimated, {
   useAnimatedStyle,
   useSharedValue,
   useReducedMotion,
+  withRepeat,
+  withTiming,
   type SharedValue,
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -46,6 +50,8 @@ import {
 } from "@/lib/network";
 import { cancelSpotifyLogin, useSpotifySessionStore } from "@/store/spotify-session-store";
 import { usePlaybackStore } from "@/store/playback-store";
+import { normalizeBridgeArtworkUri } from "@/lib/artwork";
+import { useAlbumColors, useLyricTheme } from "@/components/lyrics/use-lyric-theme";
 import { saveBridgeSettings, type BridgeSettings } from "@/lib/bridge-settings";
 import { saveMobileLyricsSettings } from "@/lib/mobile-lyrics-settings";
 import {
@@ -129,6 +135,130 @@ const ONBOARDING_STEPS: {
     description: "Choose a playback source.",
   },
 ];
+
+const tourHeight = 50;
+const shimmerWidth = 112;
+const _tourBorderLocations = [0, 0.36, 0.5, 0.64, 1] as const;
+const _tourGlassFill = ["rgba(255,255,255,0.18)", "rgba(255,255,255,0.06)"] as const;
+const _tourShimmerColors = [
+  "rgba(255,255,255,0)",
+  "rgba(255,255,255,0.16)",
+  "rgba(255,255,255,0)",
+] as const;
+
+function CustomizeTourButton({
+  active,
+  accent,
+  onPress,
+}: {
+  active: boolean;
+  accent: string;
+  onPress: () => void;
+}) {
+  const reduceMotion = useReducedMotion();
+  const borderAccent = /^#[\da-f]{6}$/i.test(accent) ? accent : Design.accent;
+  const borderColors = [
+    `${borderAccent}29`,
+    `${borderAccent}7A`,
+    "rgba(255,255,255,0.92)",
+    `${borderAccent}85`,
+    `${borderAccent}29`,
+  ] as const;
+  const angle = useSharedValue(0);
+  const shimmer = useSharedValue(-1);
+  const [width, setWidth] = useState(0);
+  // A square covering the diagonal keeps the gradient behind all four corners.
+  const diameter = Math.ceil(Math.hypot(width, tourHeight)) + 2;
+
+  useEffect(() => {
+    if (!active || reduceMotion || !width) {
+      cancelAnimation(angle);
+      cancelAnimation(shimmer);
+      angle.value = 0.12;
+      shimmer.value = -1;
+      return;
+    }
+    angle.value = 0;
+    angle.value = withRepeat(
+      withTiming(1, { duration: 4800, easing: Easing.linear, reduceMotion: ReduceMotion.System }),
+      -1,
+      false,
+    );
+    shimmer.value = -1;
+    shimmer.value = withRepeat(
+      withTiming(1, { duration: 5400, easing: Easing.linear, reduceMotion: ReduceMotion.System }),
+      -1,
+      false,
+    );
+    return () => {
+      cancelAnimation(angle);
+      cancelAnimation(shimmer);
+    };
+  }, [active, angle, reduceMotion, shimmer, width]);
+
+  const borderStyle = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${angle.value * 360}deg` }],
+  }));
+  const shimmerStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: interpolate(shimmer.value, [-1, 0, 1], [-shimmerWidth - 20, width + 20, width + 20]) }, { skewX: "-18deg" }],
+  }));
+  return (
+    <View style={styles.customizeOuter} onLayout={event => setWidth(event.nativeEvent.layout.width)}>
+      <Reanimated.View
+        pointerEvents="none"
+        style={[styles.customizeBorderRotator, {
+          width: diameter,
+          height: diameter,
+          left: (width - diameter) / 2,
+          top: (tourHeight - diameter) / 2,
+        }, borderStyle]}
+      >
+        <LinearGradient
+          colors={borderColors}
+          locations={_tourBorderLocations}
+          start={{ x: 0, y: 0.5 }}
+          end={{ x: 1, y: 0.5 }}
+          style={StyleSheet.absoluteFill}
+        />
+      </Reanimated.View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Begin Customization Tour"
+        onPress={onPress}
+        style={styles.customizeInner}
+      >
+        <BlurView
+          pointerEvents="none"
+          intensity={Platform.OS === "android" ? 16 : 36}
+          tint="light"
+          style={StyleSheet.absoluteFill}
+        />
+        <LinearGradient
+          pointerEvents="none"
+          colors={_tourGlassFill}
+          start={_stableStart6}
+          end={_stableEnd7}
+          style={StyleSheet.absoluteFill}
+        />
+        {!reduceMotion && (
+          <Reanimated.View pointerEvents="none" style={[styles.customizeShimmer, shimmerStyle]}>
+            <LinearGradient
+              colors={_tourShimmerColors}
+              start={{ x: 0, y: 0.5 }}
+              end={{ x: 1, y: 0.5 }}
+              style={StyleSheet.absoluteFill}
+            />
+          </Reanimated.View>
+        )}
+        <View style={styles.customizeIconChip}>
+          <Ionicons name="color-wand" size={19} color="#FFFFFF" />
+        </View>
+        <Text style={styles.customizeButtonText}>Begin Customization Tour</Text>
+        <Ionicons name="chevron-forward" size={15} color="rgba(245,247,252,0.72)" />
+      </Pressable>
+    </View>
+  );
+}
 
 function GlassIcon({ icon, active }: { icon: IoniconName; active?: boolean }) {
   return (
@@ -293,6 +423,27 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const setServerUrlStore = usePlaybackStore((s) => s.setServerUrl);
   const setHandshakeKeyStore = usePlaybackStore((s) => s.setHandshakeKey);
   const setPlaybackModeStore = usePlaybackStore((s) => s.setPlaybackMode);
+  const lyricsStyle = usePlaybackStore((s) => s.lyricsStyle);
+  const setLyricsStyle = usePlaybackStore((s) => s.setLyricsStyle);
+  const { theme: lyricTheme, save: saveLyricTheme } = useLyricTheme(lyricsStyle);
+  const artwork = usePlaybackStore(state => state.currentTrack?.artworkUrl);
+  const tourColors = useAlbumColors(
+    lyricTheme,
+    step === 1 && lyricTheme.accent === "album" ? normalizeBridgeArtworkUri(artwork ?? "") : "",
+  );
+  const [TourEditor, setTourEditor] = useState<typeof import('@/components/lyrics/theme-editor').ThemeEditor | null>(null);
+  const [tourOpen, setTourOpen] = useState(false);
+  const openCustomizationTour = useCallback(() => {
+    setTourOpen(true);
+    if (!TourEditor) {
+      void import('@/components/lyrics/theme-editor')
+        .then((module) => setTourEditor(() => module.ThemeEditor))
+        .catch(() => {
+          setTourOpen(false);
+          Alert.alert('Could not open customization tour');
+        });
+    }
+  }, [TourEditor]);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
   const closeSpotifyLogin = useCallback(() => {
@@ -545,7 +696,19 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
                 </View>
               </>}
 
-              {index === 1 ? <RendererPreview active={step === 1} sideBySide={threeColumns} /> : null}
+              {index === 1 ? (
+                <View style={styles.appearanceExtras}>
+                  <RendererPreview active={step === 1 && !tourOpen} sideBySide={threeColumns} />
+                  <View style={styles.customizeCtaWrap}>
+                    <CustomizeTourButton
+                      active={step === 1 && !tourOpen}
+                      accent={lyricTheme.accent === "native" || (lyricTheme.accent === "album" && !tourColors.coverBackground) ? Design.accent : tourColors.accent}
+                      onPress={openCustomizationTour}
+                    />
+                    <Text style={styles.customizeSubtitle}>Want to customize more?</Text>
+                  </View>
+                </View>
+              ) : null}
 
               {index === 2 && playbackMode === "unset" ? (
                 <BlurView intensity={30} tint="dark" style={[styles.inlinePanel, landscape && styles.inlinePanelLandscape]}>
@@ -728,6 +891,27 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
           </View>
         </View>
 
+        {/* Customization Tour overlay — suspends RendererPreview and returns to page 2 on X or Apply */}
+        <Modal
+          animationType="fade"
+          visible={tourOpen && !!TourEditor}
+          onRequestClose={() => setTourOpen(false)}
+          supportedOrientations={['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right']}
+        >
+          {tourOpen && TourEditor ? (
+            <TourEditor
+              initial={lyricTheme}
+              mode="tour"
+              close={() => setTourOpen(false)}
+              apply={async (next) => {
+                await saveLyricTheme(next);
+                setLyricsStyle(next.style);
+                setTourOpen(false);
+              }}
+            />
+          ) : null}
+        </Modal>
+
         {/* Spotify sign-in — cookies are shared with the background player */}
         <SpotifyLoginModal
           visible={loginOpen}
@@ -904,6 +1088,67 @@ const styles = StyleSheet.create({
   },
   appearanceDescription: {
     marginBottom: 20,
+  },
+  appearanceExtras: {
+    width: "100%",
+    gap: 8,
+  },
+  customizeCtaWrap: {
+    width: "100%",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 4,
+  },
+  customizeSubtitle: {
+    color: "rgba(248,248,254,0.62)",
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  customizeOuter: {
+    width: "100%",
+    height: tourHeight,
+    borderRadius: 14,
+    padding: 1.5,
+    overflow: "hidden",
+    position: "relative",
+    backgroundColor: "rgba(255,255,255,0.14)",
+  },
+  customizeBorderRotator: {
+    position: "absolute",
+  },
+  customizeInner: {
+    flex: 1,
+    borderRadius: 12.5,
+    paddingHorizontal: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 9,
+    backgroundColor: Platform.OS === "android" ? "#131722" : "rgba(19,23,34,0.9)",
+    overflow: "hidden",
+  },
+  customizeShimmer: {
+    position: "absolute",
+    top: -12,
+    bottom: -12,
+    left: 0,
+    width: shimmerWidth,
+  },
+  customizeIconChip: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: "rgba(255,255,255,0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.22)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  customizeButtonText: {
+    color: "#F5F7FC",
+    fontSize: 14,
+    fontWeight: "700",
+    letterSpacing: 0.1,
   },
   inlinePanel: {
     width: "100%",
