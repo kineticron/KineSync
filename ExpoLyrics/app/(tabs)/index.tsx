@@ -1792,7 +1792,8 @@ export default function HomeScreen() {
           <AnimatedBridgedArtwork
             staticUri={resolvedArtworkUrl}
             animatedUri={resolvedAnimatedSquareUrl}
-            active={playerVisible && !albumArtworkMorphing}
+            // Lyrics mode shrinks this to a 56 pt thumbnail. The still cover is enough there.
+            active={playerVisible && fullscreenAlbumMode && !albumArtworkMorphing}
             style={styles.animatedAlbumArtwork}
           />
         ) : null}
