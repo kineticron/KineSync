@@ -581,17 +581,9 @@ function createLyricsService({
         if (!safeCandidate.lyrics.length) {
           return false;
         }
-        if (!bestBasePacket?.lyrics?.length) {
-          bestBasePacket = safeCandidate;
-          return true;
-        }
-        if (
-          shouldUpgradeLyricsCandidate(matchTrack, bestBasePacket, safeCandidate)
-        ) {
-          bestBasePacket = safeCandidate;
-          return true;
-        }
-        return false;
+        // The source race has already compared this with every earlier arrival.
+        bestBasePacket = safeCandidate;
+        return true;
       };
 
       // A translation belongs to immutable content, not just its endpoint times.
@@ -872,11 +864,8 @@ function createLyricsService({
         ...base,
         lyrics: Array.isArray(base.lyrics) ? base.lyrics : [],
       };
-      if (!bestBasePacket?.lyrics?.length) {
-        registerCandidate(initialBaseCandidate);
-      } else {
-        registerCandidate(initialBaseCandidate);
-      }
+      // Progress may already be ahead of the first delivered result.
+      if (!bestBasePacket?.lyrics?.length) registerCandidate(initialBaseCandidate);
 
       initialBase = bestBasePacket || initialBaseCandidate;
       emitPacket(initialBase);

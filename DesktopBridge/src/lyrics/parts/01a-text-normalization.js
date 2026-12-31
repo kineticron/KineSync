@@ -8,7 +8,7 @@ const crypto = require("node:crypto");
 const { qqKaraokeDecryptHex } = require("./qqBuggyDes");
 
 const featuringRegex = /(?:^|[\s([{,-])(?:feat\.?|ft\.?|featuring)\s+.+$/i;
-const artistSplitRegex = /\b(?:feat\.?|ft\.?|featuring)\b|,|;|&|\/|\||\s+x\s+/i;
+const artistSplitRegex = /\b(?:feat\.?|ft\.?|featuring)\b|[,\u3001\uff0c;&/|]|\s+x\s+/i;
 const LEADING_PREFIX_MERGE_THRESHOLD_MS = 50;
 const MATCH_ACCEPTANCE_THRESHOLD = 5;
 const MATCH_CONFIDENCE_SCORE = 7;

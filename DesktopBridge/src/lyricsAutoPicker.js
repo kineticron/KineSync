@@ -58,6 +58,8 @@ function sourcePriority(packetOrSource) {
   if (source.includes("local-vault-karaoke")) return 720
   if (source.includes("local-vault-line")) return 380
   if (source.includes("spicy-lyrics-syllable")) return 680
+  // Below every untouched online word-synced source.
+  if (source.includes("-salvaged")) return 490
   if (source.includes("kugou-krc")) return 620
   if (source.includes("qq-musicu-qrc")) return 600
   if (source.includes("netease-yrc")) return 560
@@ -73,6 +75,57 @@ function sourcePriority(packetOrSource) {
   return 200
 }
 
+const isSalvaged = packet => String(packet?.source || "").toLowerCase().includes("-salvaged")
+const isVault = packet => String(packet?.source || "").toLowerCase().includes("local-vault")
+
+// Time between the first and last timed lyric. A few lines near the end of a
+// song have a late last point but still cover almost none of it.
+function timedSpanMs(lyrics) {
+  let first = Infinity
+  let last = 0
+  for (const line of lyrics || []) {
+    first = Math.min(first, Number(line?.lineStartTime) || 0)
+    last = Math.max(last, Number(line?.lineEndTime) || 0)
+  }
+  return Math.max(0, last - first)
+}
+
+// Used only to keep looking. Sparse songs and long intros exist, so this never
+// rejects lyrics.
+function mayBePartialLyrics(lyrics, durationMs) {
+  const duration = Number(durationMs) || 0
+  const start = Math.min(...lyrics.map(line => Number(line?.lineStartTime) || 0))
+  return timedSpanMs(lyrics) * 2 < duration || lyrics.length * 10_000 < duration || start * 5 > duration
+}
+
+/** Lyrics replace a salvage unless they are only a fragment beside it. */
+function canReplaceSalvagedLyrics(candidate, salvaged) {
+  return Boolean(candidate?.lyrics?.length) &&
+    candidate.lyrics.length * 2 >= salvaged.lyrics.length &&
+    timedSpanMs(candidate.lyrics) * 2 >= timedSpanMs(salvaged.lyrics)
+}
+
+/**
+ * Drops fragments, then prefers match score, line count, span and source name.
+ * Full ties keep the earlier entry, so pass candidates in rank order.
+ */
+function pickSalvagedLyrics(candidates) {
+  const whole = candidates.filter(candidate =>
+    candidates.every(other => canReplaceSalvagedLyrics(candidate, other)))
+  const compare = (a, b) => Number(b.score || 0) - Number(a.score || 0) ||
+    b.lyrics.length - a.lyrics.length || timedSpanMs(b.lyrics) - timedSpanMs(a.lyrics) ||
+    String(a.source || "").localeCompare(String(b.source || ""))
+  return [...(whole.length ? whole : candidates)].sort(compare)[0] || null
+}
+
+/** Remove what the fullest salvage rules out, whatever order it arrived in. */
+function filterAutoCandidates(candidates) {
+  const salvaged = pickSalvagedLyrics(candidates.filter(isSalvaged))
+  if (!salvaged) return candidates
+  return candidates.filter(candidate => candidate === salvaged || (!isSalvaged(candidate) &&
+    (isVault(candidate) || isCommunitySpicy(candidate) || canReplaceSalvagedLyrics(candidate, salvaged))))
+}
+
 function shouldPreferAutoCandidate(track, current, candidate) {
   if (!candidate?.lyrics?.length) return false
   if (!current?.lyrics?.length) return true
@@ -84,6 +137,10 @@ function shouldPreferAutoCandidate(track, current, candidate) {
   const currentCommunity = isCommunitySpicy(current)
   const candidateCommunity = isCommunitySpicy(candidate)
   if (currentCommunity || candidateCommunity) return candidateCommunity && !currentCommunity
+  if (isSalvaged(current) || isSalvaged(candidate)) {
+    const kept = filterAutoCandidates([current, candidate])
+    if (kept.length === 1) return kept[0] === candidate
+  }
 
   const currentLrcKaraoke = currentSource.includes("lrc-red-karaoke")
   const candidateLrcKaraoke = candidateSource.includes("lrc-red-karaoke")
@@ -116,10 +173,22 @@ function autoCandidateCouldOutrank(track, current, source) {
   if (!current?.lyrics?.length) return true
   const normalized = String(source || "").toLowerCase()
   if (isCommunitySpicy(current)) return normalized === "local-vault"
+  // A pending salvage may turn out to be the only complete result.
+  if ((normalized === "kugou" || normalized === "qq-direct") && !isVault(current) &&
+      mayBePartialLyrics(current.lyrics, track?.durationMs)) return true
   // Pending Spicy can be community syllable, or non-equivalent Apple Music.
   if (normalized === "spicy-lyrics") return true
   const bounds = { "local-vault": 720, "lrc-red": 700, kugou: 620, "qq-direct": 600, netease: 560, musixmatch: 520, lrclib: 500 }
   return (bounds[normalized] ?? 200) >= sourcePriority(current)
 }
 
-module.exports = { pickAutoLyrics, timingRank, shouldPreferAutoCandidate, autoCandidateCouldOutrank, sourcePriority, isCommunitySpicy }
+/**
+ * A pending Kugou or QQ salvage can overrule any online winner, whatever its
+ * priority, because the comparison depends on lyrics that have not arrived.
+ */
+function pendingSalvageCouldOverrule(current, source) {
+  return (source === "kugou" || source === "qq-direct") && !isVault(current) && !isCommunitySpicy(current)
+}
+
+module.exports = { pickAutoLyrics, timingRank, shouldPreferAutoCandidate, autoCandidateCouldOutrank, sourcePriority, isCommunitySpicy,
+  pendingSalvageCouldOverrule, mayBePartialLyrics, canReplaceSalvagedLyrics, pickSalvagedLyrics, filterAutoCandidates }

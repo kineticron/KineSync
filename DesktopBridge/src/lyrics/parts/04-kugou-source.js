@@ -767,6 +767,13 @@ function rankKugouLyricCandidate(track, candidate) {
   return score;
 }
 
+function pickCleanKugouLyrics(cleanResults, salvaged) {
+  const { canReplaceSalvagedLyrics } = require("./lyricsAutoPicker");
+  return cleanResults
+    .filter(result => canReplaceSalvagedLyrics(result, salvaged))
+    .reduce((best, result) => !best || result.coverage > best.coverage ? result : best, null);
+}
+
 async function fetchKugouKaraokeLyricsForSong(track, song, matchScore) {
   const lyricSearchPayload = await searchKugouLyricCandidates(song);
   const lyricCandidates = Array.isArray(lyricSearchPayload?.candidates)
@@ -783,14 +790,17 @@ async function fetchKugouKaraokeLyricsForSong(track, song, matchScore) {
       const downloadPayload = await downloadKugouLyric(entry);
       const encodedContent = String(downloadPayload?.content || "").trim();
       if (!encodedContent) return null;
-      const karaokeLyrics = stripLeadingMetadataLines(
+      const parsedLyrics = stripLeadingMetadataLines(
         parseKugouKrc(decodeKugouKrc(encodedContent)),
         track,
       );
+      const salvagedLyrics = salvageInterleavedLyrics(parsedLyrics, track);
+      const karaokeLyrics = salvagedLyrics || parsedLyrics;
       if (!karaokeLyrics.length) return null;
       return {
         lyrics: karaokeLyrics,
-        source: "kugou-krc",
+        source: salvagedLyrics ? "kugou-krc-salvaged" : "kugou-krc",
+        salvaged: Boolean(salvagedLyrics),
         coverage: scoreLyricsCoverage(karaokeLyrics, track.durationMs),
         coverageRatio: getLyricsCoverageRatio(karaokeLyrics, track.durationMs),
         matchScore,
@@ -799,12 +809,27 @@ async function fetchKugouKaraokeLyricsForSong(track, song, matchScore) {
       return null;
     }
   });
+  const { canReplaceSalvagedLyrics, mayBePartialLyrics, pickSalvagedLyrics } = require("./lyricsAutoPicker");
+  const cleanResults = [];
+  const salvagedResults = [];
   try {
     for (let index = 0; index < rankedLyrics.length; index += 1) {
       const result = await downloads.read(index);
-      if (result?.lyrics?.length) return result;
+      if (!result?.lyrics?.length) continue;
+      if (result.salvaged) {
+        salvagedResults.push(result);
+        continue;
+      }
+      cleanResults.push(result);
+      // After a doubtful first entry, look at every entry for a salvage.
+      if ((cleanResults.length === 1 || salvagedResults.length) &&
+          !mayBePartialLyrics(result.lyrics, track.durationMs) &&
+          salvagedResults.every(salvaged => canReplaceSalvagedLyrics(result, salvaged))) break;
     }
-    return null;
+    const salvaged = pickSalvagedLyrics(salvagedResults);
+    const best = salvaged ? pickCleanKugouLyrics(cleanResults, salvaged) || salvaged : cleanResults[0];
+    // Another song may hold the salvage these entries must be compared with.
+    return best && { ...best, cleanResults };
   } finally { downloads.stop(); }
 }
 
@@ -944,19 +969,37 @@ async function fetchFromKugou(
   });
   let bestResult = null;
   let bestScore = -1;
+  let firstConfident = null;
+  const cleanResults = [];
+  const salvagedResults = [];
+  const { canReplaceSalvagedLyrics, mayBePartialLyrics, pickSalvagedLyrics } = require("./lyricsAutoPicker");
   try {
     for (let index = 0; index < likelyCandidates.length; index += 1) {
       const candidate = likelyCandidates[index];
       const probe = await probes.read(index);
       if (!probe?.lyrics?.length) continue;
+      cleanResults.push(...(probe.cleanResults || []));
+      if (probe.salvaged) {
+        salvagedResults.push({ lyrics: probe.lyrics, source: probe.source, score: candidate.score });
+        continue;
+      }
       if (probe.coverage > bestScore) {
         bestScore = probe.coverage;
         bestResult = { lyrics: probe.lyrics, source: probe.source };
       }
       if (candidate.score >= MATCH_CONFIDENCE_SCORE && probe.coverageRatio >= EARLY_RETURN_COVERAGE_RATIO) {
-        return { lyrics: probe.lyrics, source: probe.source };
+        const result = { lyrics: probe.lyrics, source: probe.source };
+        firstConfident ||= result;
+        // After a doubtful first result, look at every candidate for a salvage.
+        if ((firstConfident === result || salvagedResults.length) &&
+            !mayBePartialLyrics(result.lyrics, lookupTrack.durationMs) &&
+            salvagedResults.every(salvaged => canReplaceSalvagedLyrics(result, salvaged))) return result;
       }
     }
-    return bestResult;
+    // Without a salvage to compare against, the first confident result stands.
+    const salvaged = pickSalvagedLyrics(salvagedResults);
+    if (!salvaged) return firstConfident || bestResult;
+    const { lyrics, source } = pickCleanKugouLyrics(cleanResults, salvaged) || salvaged;
+    return { lyrics, source };
   } finally { probes.stop(); }
 }

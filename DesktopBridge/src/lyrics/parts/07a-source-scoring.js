@@ -830,6 +830,10 @@ function getSourcePriorityBucket(sourceLabel) {
   if (source.includes("spicy-lyrics-syllable")) {
     return 680;
   }
+  // Below every untouched online word-synced source.
+  if (source.includes("-salvaged")) {
+    return 490;
+  }
   if (source.includes("kugou-krc")) {
     return 620;
   }
@@ -1047,7 +1051,7 @@ async function fetchBestSyncedLyrics(
   };
 
   if (preferred === "auto") {
-    const { autoCandidateCouldOutrank } = require("./lyricsAutoPicker");
+    const { autoCandidateCouldOutrank, filterAutoCandidates, pendingSalvageCouldOverrule } = require("./lyricsAutoPicker");
     const cachedDecision = sourceCache?.get?.("auto");
     if (cachedDecision?.lyrics?.length && isValidLyricsCandidate(track, cachedDecision)) {
       onAutoComplete?.();
@@ -1059,6 +1063,7 @@ async function fetchBestSyncedLyrics(
     const outcomes = new Map();
     const timers = new Map();
     let best = null;
+    const candidates = [];
     let allStarted = false;
     let initialResolved = false;
     let completionResolved = false;
@@ -1087,8 +1092,12 @@ async function fetchBestSyncedLyrics(
       onAutoComplete?.();
     };
     const consider = candidate => {
-      if (!shouldUpgradeLyricsCandidate(track, best, candidate)) return;
-      best = candidate;
+      candidates.push(candidate);
+      // A salvage can rule out an earlier choice, so decide over every arrival.
+      const next = filterAutoCandidates(candidates).reduce((winner, item) =>
+        shouldUpgradeLyricsCandidate(track, winner, item) ? item : winner, null);
+      if (!next || next === best) return;
+      best = next;
       // First usable lyrics are delivered immediately; pending superior sources
       // affect finalization only, and may publish a later guarded upgrade.
       if (typeof onProgress === "function") onProgress(best);
@@ -1101,12 +1110,17 @@ async function fetchBestSyncedLyrics(
         const transientSuperiorFailure = [...outcomes.values()].some(outcome => !outcome.ok &&
           !outcome.instrumental && !outcome.permanentNoMatch && outcome.failureReason !== `${outcome.source}:no-match` &&
           autoCandidateCouldOutrank(track, best, outcome.source));
-        if (!finalCached && !transientSuperiorFailure) {
-          finalCached = true;
-          sourceCache?.set?.("auto", best);
+        const overrulable = [...pending].some(source => pendingSalvageCouldOverrule(best, source));
+        // Only the final choice is cached, and callers can join until then.
+        if (!overrulable) {
+          if (!finalCached && !transientSuperiorFailure) {
+            finalCached = true;
+            sourceCache?.set?.("auto", best);
+          }
+          settle();
         }
-        complete(best);
-        settle();
+        // A Kugou or QQ winner waits for the other. Higher sources need not.
+        if (!overrulable || !/kugou|qq-/.test(best.source)) complete(best);
       }
       if (!boundedPending.size) {
         const result = best || unavailable();

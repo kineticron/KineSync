@@ -117,7 +117,7 @@ for (const mobile of [false, true]) {
   test(`${label}: exact buckets and original line/vault exceptions are preserved in both directions`, () => {
     const { context } = load(mobile);
     const buckets = { 'local-vault-karaoke':720, 'lrc-red-karaoke':700, 'spicy-lyrics-syllable':680, 'kugou-krc':620,
-      'qq-musicu-qrc':600, 'netease-yrc':560, 'musixmatch-richsync':520, 'local-vault-line':380, 'lrc-red-line':370,
+      'qq-musicu-qrc':600, 'netease-yrc':560, 'musixmatch-richsync':520, 'kugou-krc-salvaged':490, 'qq-musicu-qrc-salvaged':490, 'local-vault-line':380, 'lrc-red-line':370,
       'spicy-lyrics-line':360, lrclib:320, 'netease-lrc':300, 'musixmatch-line':280, 'qq-other':240, other:200, 'spicy-lyrics-static':180 };
     for (const [source, expected] of Object.entries(buckets)) {
       context.source = source;

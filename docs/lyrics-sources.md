@@ -24,6 +24,8 @@ Maintainers can submit KineSync as an application template in the developer dash
 
 Musixmatch anonymous access is configured automatically in desktop and phone-only modes, with a user-token override available. Source availability, throttling, and provider changes can interrupt lookup. QQ Music, NetEase, Kugou, and LRCLIB fallbacks are implemented in the shared lyric service. See its [module layout](../DesktopBridge/src/lyrics/README.md) when changing adapters.
 
+Some Kugou and QQ Music entries interleave a Chinese translation after every original line. KineSync looks for another matching candidate first. If none is usable, it removes only the strictly alternating translations and keeps the original line timings. The result is labelled `kugou-krc-salvaged` or `qq-musicu-qrc-salvaged` and ranks below other word-synced sources in Auto mode, unless those contain only a fragment of the song. Lyrics that do not alternate on every line are left unchanged.
+
 Gemini translation is optional and requires a configured API key. Lyrics are sent to the translation service when requested. Target-language selection is separate from UI localization. Keep API keys out of issues, screenshots, and source control.
 
 ## Attribution, caching, and export

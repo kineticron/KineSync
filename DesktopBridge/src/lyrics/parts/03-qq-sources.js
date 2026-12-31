@@ -435,7 +435,7 @@ function createQQDirectSongAccessors() {
     song?.songname || song?.name || song?.title || "";
   const getSongArtist = (song) => {
     if (Array.isArray(song?.singer)) {
-      return song.singer.map((s) => s?.name || "").join(" ");
+      return song.singer.map((s) => s?.name || "").join("/");
     }
     return song?.singer_name || song?.singer || song?.artist || "";
   };
@@ -565,6 +565,28 @@ function createRankedProbePool(items, limit, mapper) {
   };
 }
 
+const MIN_INTERLEAVED_TRANSLATION_PAIRS = 6;
+
+/**
+ * Returns the original lines when every line of the body strictly alternates
+ * original, Chinese translation, original, and so on. Returns null otherwise,
+ * so irregular, mixed-script, Japanese and Chinese-led lyrics stay untouched.
+ */
+function salvageInterleavedLyrics(lyrics, track) {
+  if (lyrics.length < MIN_INTERLEAVED_TRANSLATION_PAIRS * 2) return null;
+  // Chinese credits suggest that the Chinese lines belong to the song.
+  if (/\p{Script=Han}/u.test(`${track?.title || ""} ${track?.artist || ""}`)) return null;
+  const alternates = lyrics.every((line, index) => {
+    const text = (line?.syllables || []).map(part => part?.text || "").join("");
+    // Kanji-only lines are ordinary in Japanese lyrics.
+    if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return false;
+    const hasHan = /\p{Script=Han}/u.test(text);
+    const hasOther = /(?!\p{Script=Han})\p{L}/u.test(text);
+    return index % 2 ? hasHan && !hasOther : hasOther && !hasHan;
+  });
+  return alternates ? lyrics.filter((_, index) => index % 2 === 0) : null;
+}
+
 async function mapWithConcurrency(items, limit, mapper) {
   if (!Array.isArray(items) || !items.length) {
     return [];
@@ -653,6 +675,8 @@ function createQQDirectAggregateState(track, seededKaraokeResult = null) {
     bestKaraokeResult: seededKaraokeResult,
     bestKaraokeCoverageScore: seededKaraokeCoverageScore,
     bestKaraokeSelection: seededSelection,
+    cleanResults: [],
+    salvagedResults: [],
   };
 }
 
@@ -661,7 +685,20 @@ function applyQQDirectCandidateProbe(track, state, candidate, probe) {
     return;
   }
   const { selection, karaokeResult, directResult } = probe;
+  if (karaokeResult?.salvaged) {
+    // Held back until every other candidate has been considered.
+    state.salvagedResults.push({
+      candidate,
+      lyrics: karaokeResult.lyrics,
+      source: "qq-musicu-qrc-salvaged",
+      score: candidate.score,
+    });
+    return;
+  }
   if (karaokeResult?.lyrics?.length) {
+    state.cleanResults.push({
+      candidate, selection, lyrics: karaokeResult.lyrics, coverage: karaokeResult.coverage,
+    });
     if (
       !state.bestSelection ||
       shouldPreferLyricsCandidate(
@@ -813,20 +850,24 @@ async function probeQQDirectCandidate(track, candidate, accessors, operation = c
     const karaokeBody = decodeQQKaraokePayload(
       musicuData?.req_1?.data?.lyric || "",
     );
-    const karaokeLyrics = stripLeadingMetadataLines(
+    const parsedLyrics = stripLeadingMetadataLines(
       trimLeadingMetaLines(
         parseLrc(karaokeBody),
         Number(musicuData?.req_1?.data?.startTs || 0),
       ),
       track,
     );
+    const salvagedLyrics = salvageInterleavedLyrics(parsedLyrics, track);
+    const karaokeLyrics = salvagedLyrics || parsedLyrics;
     if (karaokeLyrics.length) {
       const coverage = scoreLyricsCoverage(karaokeLyrics, track.durationMs);
       const coverageRatio = getLyricsCoverageRatio(
         karaokeLyrics,
         track.durationMs,
       );
-      probe.karaokeResult = { lyrics: karaokeLyrics, coverage, coverageRatio };
+      probe.karaokeResult = {
+        lyrics: karaokeLyrics, coverage, coverageRatio, salvaged: Boolean(salvagedLyrics),
+      };
     }
   } catch {
     // Try standard lyric endpoint below for confident matches.
@@ -875,7 +916,10 @@ async function fetchQQDirectCandidateLyricsParallel(
     0,
     QQ_DIRECT_CANDIDATE_PROBE_CAP,
   );
+  state.candidates = candidatesToProbe;
   const shared = { earlyExit: null };
+  let heldExit = null;
+  const { canReplaceSalvagedLyrics, mayBePartialLyrics } = require("./lyricsAutoPicker");
 
   const considerProbe = (candidate, probe) => {
     if (!probe || shared.earlyExit) {
@@ -884,6 +928,7 @@ async function fetchQQDirectCandidateLyricsParallel(
     applyQQDirectCandidateProbe(track, state, candidate, probe);
     if (
       probe.karaokeResult &&
+      !probe.karaokeResult.salvaged &&
       shouldEarlyExitQQDirectCandidate(
         track,
         candidate,
@@ -892,10 +937,14 @@ async function fetchQQDirectCandidateLyricsParallel(
         state.bestSelection,
       )
     ) {
-      shared.earlyExit = {
-        lyrics: probe.karaokeResult.lyrics,
-        source: "qq-musicu-qrc",
-      };
+      const result = { lyrics: probe.karaokeResult.lyrics, source: "qq-musicu-qrc" };
+      heldExit ||= result;
+      // After a doubtful first result, look at every candidate for a salvage.
+      if ((heldExit === result || state.salvagedResults.length) &&
+          !mayBePartialLyrics(result.lyrics, track.durationMs) &&
+          state.salvagedResults.every(salvaged => canReplaceSalvagedLyrics(result, salvaged))) {
+        shared.earlyExit = result;
+      }
       return;
     }
     // Do not early-exit on the plain direct LRC result. Later candidates may
@@ -939,11 +988,27 @@ async function fetchQQDirectCandidateLyricsParallel(
   if (shared.earlyExit) {
     return { earlyExit: shared.earlyExit, state };
   }
-  return { earlyExit: null, state };
+  // Without a salvage to compare against, the first confident result stands.
+  return { earlyExit: state.salvagedResults.length ? null : heldExit, state };
 }
 
 function resolveQQDirectAggregatedResults(track, state) {
-  const { bestResult, bestKaraokeResult } = state;
+  const { bestResult, bestKaraokeResult, candidates, cleanResults, salvagedResults } = state;
+
+  if (salvagedResults.length) {
+    const { canReplaceSalvagedLyrics, pickSalvagedLyrics } = require("./lyricsAutoPicker");
+    // Probes finish in any order. Decide in candidate rank order.
+    const byRank = (left, right) => candidates.indexOf(left.candidate) - candidates.indexOf(right.candidate);
+    const salvaged = pickSalvagedLyrics(salvagedResults.sort(byRank));
+    const clean = cleanResults.sort(byRank)
+      .filter(result => canReplaceSalvagedLyrics(result, salvaged))
+      .reduce((best, result) => !best || shouldPreferLyricsCandidate(
+        track, best.selection, result.selection, best.coverage, result.coverage,
+      ) ? result : best, null);
+    return clean
+      ? { lyrics: clean.lyrics, source: "qq-musicu-qrc" }
+      : { lyrics: salvaged.lyrics, source: salvaged.source };
+  }
 
   if (bestKaraokeResult?.lyrics?.length) {
     return bestKaraokeResult;
@@ -1021,7 +1086,7 @@ async function fetchFromQQOpenApiMirrorFallback(track, operation = createQQReque
     song?.songname || song?.name || song?.title || "";
   const getSongArtist = (song) => {
     if (Array.isArray(song?.singer)) {
-      return song.singer.map((s) => s?.name || "").join(" ");
+      return song.singer.map((s) => s?.name || "").join("/");
     }
     return song?.singer_name || song?.singer || song?.artist || "";
   };
@@ -1380,8 +1445,14 @@ async function fetchFromQQ(track, { spotifyAccessToken = "" } = {}) {
     if (direct?.lyrics?.length) return direct;
   }
   const direct = await fetchFromQQDirect(track, operation).catch(() => null);
-  if (direct?.lyrics?.length) return direct;
+  const salvaged = direct?.source === "qq-musicu-qrc-salvaged" ? direct : null;
+  if (direct?.lyrics?.length && !salvaged) return direct;
   const alias = await fetchQQRecordingAliasLyrics(track, { spotifyAccessToken }, operation).catch(() => null);
+  if (salvaged) {
+    const { canReplaceSalvagedLyrics, pickSalvagedLyrics } = require("./lyricsAutoPicker");
+    if (alias?.source === salvaged.source) return pickSalvagedLyrics([salvaged, alias]);
+    return alias?.source === "qq-musicu-qrc" && canReplaceSalvagedLyrics(alias, salvaged) ? alias : salvaged;
+  }
   if (alias?.lyrics?.length) return alias;
 
   // These routes are independent. Preserve route preference while the bounded

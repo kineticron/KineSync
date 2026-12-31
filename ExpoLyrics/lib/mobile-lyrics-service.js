@@ -852,7 +852,7 @@ function qqKaraokeDecryptHex(hexLyrics) {
 
 
 const featuringRegex = /(?:^|[\s([{,-])(?:feat\.?|ft\.?|featuring)\s+.+$/i;
-const artistSplitRegex = /\b(?:feat\.?|ft\.?|featuring)\b|,|;|&|\/|\||\s+x\s+/i;
+const artistSplitRegex = /\b(?:feat\.?|ft\.?|featuring)\b|[,\u3001\uff0c;&/|]|\s+x\s+/i;
 const LEADING_PREFIX_MERGE_THRESHOLD_MS = 50;
 const MATCH_ACCEPTANCE_THRESHOLD = 5;
 const MATCH_CONFIDENCE_SCORE = 7;
@@ -7237,7 +7237,7 @@ function createQQDirectSongAccessors() {
     song?.songname || song?.name || song?.title || "";
   const getSongArtist = (song) => {
     if (Array.isArray(song?.singer)) {
-      return song.singer.map((s) => s?.name || "").join(" ");
+      return song.singer.map((s) => s?.name || "").join("/");
     }
     return song?.singer_name || song?.singer || song?.artist || "";
   };
@@ -7367,6 +7367,28 @@ function createRankedProbePool(items, limit, mapper) {
   };
 }
 
+const MIN_INTERLEAVED_TRANSLATION_PAIRS = 6;
+
+/**
+ * Returns the original lines when every line of the body strictly alternates
+ * original, Chinese translation, original, and so on. Returns null otherwise,
+ * so irregular, mixed-script, Japanese and Chinese-led lyrics stay untouched.
+ */
+function salvageInterleavedLyrics(lyrics, track) {
+  if (lyrics.length < MIN_INTERLEAVED_TRANSLATION_PAIRS * 2) return null;
+  // Chinese credits suggest that the Chinese lines belong to the song.
+  if (/\p{Script=Han}/u.test(`${track?.title || ""} ${track?.artist || ""}`)) return null;
+  const alternates = lyrics.every((line, index) => {
+    const text = (line?.syllables || []).map(part => part?.text || "").join("");
+    // Kanji-only lines are ordinary in Japanese lyrics.
+    if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return false;
+    const hasHan = /\p{Script=Han}/u.test(text);
+    const hasOther = /(?!\p{Script=Han})\p{L}/u.test(text);
+    return index % 2 ? hasHan && !hasOther : hasOther && !hasHan;
+  });
+  return alternates ? lyrics.filter((_, index) => index % 2 === 0) : null;
+}
+
 async function mapWithConcurrency(items, limit, mapper) {
   if (!Array.isArray(items) || !items.length) {
     return [];
@@ -7455,6 +7477,8 @@ function createQQDirectAggregateState(track, seededKaraokeResult = null) {
     bestKaraokeResult: seededKaraokeResult,
     bestKaraokeCoverageScore: seededKaraokeCoverageScore,
     bestKaraokeSelection: seededSelection,
+    cleanResults: [],
+    salvagedResults: [],
   };
 }
 
@@ -7463,7 +7487,20 @@ function applyQQDirectCandidateProbe(track, state, candidate, probe) {
     return;
   }
   const { selection, karaokeResult, directResult } = probe;
+  if (karaokeResult?.salvaged) {
+    // Held back until every other candidate has been considered.
+    state.salvagedResults.push({
+      candidate,
+      lyrics: karaokeResult.lyrics,
+      source: "qq-musicu-qrc-salvaged",
+      score: candidate.score,
+    });
+    return;
+  }
   if (karaokeResult?.lyrics?.length) {
+    state.cleanResults.push({
+      candidate, selection, lyrics: karaokeResult.lyrics, coverage: karaokeResult.coverage,
+    });
     if (
       !state.bestSelection ||
       shouldPreferLyricsCandidate(
@@ -7615,20 +7652,24 @@ async function probeQQDirectCandidate(track, candidate, accessors, operation = c
     const karaokeBody = decodeQQKaraokePayload(
       musicuData?.req_1?.data?.lyric || "",
     );
-    const karaokeLyrics = stripLeadingMetadataLines(
+    const parsedLyrics = stripLeadingMetadataLines(
       trimLeadingMetaLines(
         parseLrc(karaokeBody),
         Number(musicuData?.req_1?.data?.startTs || 0),
       ),
       track,
     );
+    const salvagedLyrics = salvageInterleavedLyrics(parsedLyrics, track);
+    const karaokeLyrics = salvagedLyrics || parsedLyrics;
     if (karaokeLyrics.length) {
       const coverage = scoreLyricsCoverage(karaokeLyrics, track.durationMs);
       const coverageRatio = getLyricsCoverageRatio(
         karaokeLyrics,
         track.durationMs,
       );
-      probe.karaokeResult = { lyrics: karaokeLyrics, coverage, coverageRatio };
+      probe.karaokeResult = {
+        lyrics: karaokeLyrics, coverage, coverageRatio, salvaged: Boolean(salvagedLyrics),
+      };
     }
   } catch {
     // Try standard lyric endpoint below for confident matches.
@@ -7677,7 +7718,10 @@ async function fetchQQDirectCandidateLyricsParallel(
     0,
     QQ_DIRECT_CANDIDATE_PROBE_CAP,
   );
+  state.candidates = candidatesToProbe;
   const shared = { earlyExit: null };
+  let heldExit = null;
+  const { canReplaceSalvagedLyrics, mayBePartialLyrics } = require("../../DesktopBridge/src/lyricsAutoPicker");
 
   const considerProbe = (candidate, probe) => {
     if (!probe || shared.earlyExit) {
@@ -7686,6 +7730,7 @@ async function fetchQQDirectCandidateLyricsParallel(
     applyQQDirectCandidateProbe(track, state, candidate, probe);
     if (
       probe.karaokeResult &&
+      !probe.karaokeResult.salvaged &&
       shouldEarlyExitQQDirectCandidate(
         track,
         candidate,
@@ -7694,10 +7739,14 @@ async function fetchQQDirectCandidateLyricsParallel(
         state.bestSelection,
       )
     ) {
-      shared.earlyExit = {
-        lyrics: probe.karaokeResult.lyrics,
-        source: "qq-musicu-qrc",
-      };
+      const result = { lyrics: probe.karaokeResult.lyrics, source: "qq-musicu-qrc" };
+      heldExit ||= result;
+      // After a doubtful first result, look at every candidate for a salvage.
+      if ((heldExit === result || state.salvagedResults.length) &&
+          !mayBePartialLyrics(result.lyrics, track.durationMs) &&
+          state.salvagedResults.every(salvaged => canReplaceSalvagedLyrics(result, salvaged))) {
+        shared.earlyExit = result;
+      }
       return;
     }
     // Do not early-exit on the plain direct LRC result. Later candidates may
@@ -7741,11 +7790,27 @@ async function fetchQQDirectCandidateLyricsParallel(
   if (shared.earlyExit) {
     return { earlyExit: shared.earlyExit, state };
   }
-  return { earlyExit: null, state };
+  // Without a salvage to compare against, the first confident result stands.
+  return { earlyExit: state.salvagedResults.length ? null : heldExit, state };
 }
 
 function resolveQQDirectAggregatedResults(track, state) {
-  const { bestResult, bestKaraokeResult } = state;
+  const { bestResult, bestKaraokeResult, candidates, cleanResults, salvagedResults } = state;
+
+  if (salvagedResults.length) {
+    const { canReplaceSalvagedLyrics, pickSalvagedLyrics } = require("../../DesktopBridge/src/lyricsAutoPicker");
+    // Probes finish in any order. Decide in candidate rank order.
+    const byRank = (left, right) => candidates.indexOf(left.candidate) - candidates.indexOf(right.candidate);
+    const salvaged = pickSalvagedLyrics(salvagedResults.sort(byRank));
+    const clean = cleanResults.sort(byRank)
+      .filter(result => canReplaceSalvagedLyrics(result, salvaged))
+      .reduce((best, result) => !best || shouldPreferLyricsCandidate(
+        track, best.selection, result.selection, best.coverage, result.coverage,
+      ) ? result : best, null);
+    return clean
+      ? { lyrics: clean.lyrics, source: "qq-musicu-qrc" }
+      : { lyrics: salvaged.lyrics, source: salvaged.source };
+  }
 
   if (bestKaraokeResult?.lyrics?.length) {
     return bestKaraokeResult;
@@ -7823,7 +7888,7 @@ async function fetchFromQQOpenApiMirrorFallback(track, operation = createQQReque
     song?.songname || song?.name || song?.title || "";
   const getSongArtist = (song) => {
     if (Array.isArray(song?.singer)) {
-      return song.singer.map((s) => s?.name || "").join(" ");
+      return song.singer.map((s) => s?.name || "").join("/");
     }
     return song?.singer_name || song?.singer || song?.artist || "";
   };
@@ -8182,8 +8247,14 @@ async function fetchFromQQ(track, { spotifyAccessToken = "" } = {}) {
     if (direct?.lyrics?.length) return direct;
   }
   const direct = await fetchFromQQDirect(track, operation).catch(() => null);
-  if (direct?.lyrics?.length) return direct;
+  const salvaged = direct?.source === "qq-musicu-qrc-salvaged" ? direct : null;
+  if (direct?.lyrics?.length && !salvaged) return direct;
   const alias = await fetchQQRecordingAliasLyrics(track, { spotifyAccessToken }, operation).catch(() => null);
+  if (salvaged) {
+    const { canReplaceSalvagedLyrics, pickSalvagedLyrics } = require("../../DesktopBridge/src/lyricsAutoPicker");
+    if (alias?.source === salvaged.source) return pickSalvagedLyrics([salvaged, alias]);
+    return alias?.source === "qq-musicu-qrc" && canReplaceSalvagedLyrics(alias, salvaged) ? alias : salvaged;
+  }
   if (alias?.lyrics?.length) return alias;
 
   // These routes are independent. Preserve route preference while the bounded
@@ -9732,6 +9803,13 @@ function rankKugouLyricCandidate(track, candidate) {
   return score;
 }
 
+function pickCleanKugouLyrics(cleanResults, salvaged) {
+  const { canReplaceSalvagedLyrics } = require("../../DesktopBridge/src/lyricsAutoPicker");
+  return cleanResults
+    .filter(result => canReplaceSalvagedLyrics(result, salvaged))
+    .reduce((best, result) => !best || result.coverage > best.coverage ? result : best, null);
+}
+
 async function fetchKugouKaraokeLyricsForSong(track, song, matchScore) {
   const lyricSearchPayload = await searchKugouLyricCandidates(song);
   const lyricCandidates = Array.isArray(lyricSearchPayload?.candidates)
@@ -9748,14 +9826,17 @@ async function fetchKugouKaraokeLyricsForSong(track, song, matchScore) {
       const downloadPayload = await downloadKugouLyric(entry);
       const encodedContent = String(downloadPayload?.content || "").trim();
       if (!encodedContent) return null;
-      const karaokeLyrics = stripLeadingMetadataLines(
+      const parsedLyrics = stripLeadingMetadataLines(
         parseKugouKrc(decodeKugouKrc(encodedContent)),
         track,
       );
+      const salvagedLyrics = salvageInterleavedLyrics(parsedLyrics, track);
+      const karaokeLyrics = salvagedLyrics || parsedLyrics;
       if (!karaokeLyrics.length) return null;
       return {
         lyrics: karaokeLyrics,
-        source: "kugou-krc",
+        source: salvagedLyrics ? "kugou-krc-salvaged" : "kugou-krc",
+        salvaged: Boolean(salvagedLyrics),
         coverage: scoreLyricsCoverage(karaokeLyrics, track.durationMs),
         coverageRatio: getLyricsCoverageRatio(karaokeLyrics, track.durationMs),
         matchScore,
@@ -9764,12 +9845,27 @@ async function fetchKugouKaraokeLyricsForSong(track, song, matchScore) {
       return null;
     }
   });
+  const { canReplaceSalvagedLyrics, mayBePartialLyrics, pickSalvagedLyrics } = require("../../DesktopBridge/src/lyricsAutoPicker");
+  const cleanResults = [];
+  const salvagedResults = [];
   try {
     for (let index = 0; index < rankedLyrics.length; index += 1) {
       const result = await downloads.read(index);
-      if (result?.lyrics?.length) return result;
+      if (!result?.lyrics?.length) continue;
+      if (result.salvaged) {
+        salvagedResults.push(result);
+        continue;
+      }
+      cleanResults.push(result);
+      // After a doubtful first entry, look at every entry for a salvage.
+      if ((cleanResults.length === 1 || salvagedResults.length) &&
+          !mayBePartialLyrics(result.lyrics, track.durationMs) &&
+          salvagedResults.every(salvaged => canReplaceSalvagedLyrics(result, salvaged))) break;
     }
-    return null;
+    const salvaged = pickSalvagedLyrics(salvagedResults);
+    const best = salvaged ? pickCleanKugouLyrics(cleanResults, salvaged) || salvaged : cleanResults[0];
+    // Another song may hold the salvage these entries must be compared with.
+    return best && { ...best, cleanResults };
   } finally { downloads.stop(); }
 }
 
@@ -9909,20 +10005,38 @@ async function fetchFromKugou(
   });
   let bestResult = null;
   let bestScore = -1;
+  let firstConfident = null;
+  const cleanResults = [];
+  const salvagedResults = [];
+  const { canReplaceSalvagedLyrics, mayBePartialLyrics, pickSalvagedLyrics } = require("../../DesktopBridge/src/lyricsAutoPicker");
   try {
     for (let index = 0; index < likelyCandidates.length; index += 1) {
       const candidate = likelyCandidates[index];
       const probe = await probes.read(index);
       if (!probe?.lyrics?.length) continue;
+      cleanResults.push(...(probe.cleanResults || []));
+      if (probe.salvaged) {
+        salvagedResults.push({ lyrics: probe.lyrics, source: probe.source, score: candidate.score });
+        continue;
+      }
       if (probe.coverage > bestScore) {
         bestScore = probe.coverage;
         bestResult = { lyrics: probe.lyrics, source: probe.source };
       }
       if (candidate.score >= MATCH_CONFIDENCE_SCORE && probe.coverageRatio >= EARLY_RETURN_COVERAGE_RATIO) {
-        return { lyrics: probe.lyrics, source: probe.source };
+        const result = { lyrics: probe.lyrics, source: probe.source };
+        firstConfident ||= result;
+        // After a doubtful first result, look at every candidate for a salvage.
+        if ((firstConfident === result || salvagedResults.length) &&
+            !mayBePartialLyrics(result.lyrics, lookupTrack.durationMs) &&
+            salvagedResults.every(salvaged => canReplaceSalvagedLyrics(result, salvaged))) return result;
       }
     }
-    return bestResult;
+    // Without a salvage to compare against, the first confident result stands.
+    const salvaged = pickSalvagedLyrics(salvagedResults);
+    if (!salvaged) return firstConfident || bestResult;
+    const { lyrics, source } = pickCleanKugouLyrics(cleanResults, salvaged) || salvaged;
+    return { lyrics, source };
   } finally { probes.stop(); }
 }
 
@@ -14054,6 +14168,10 @@ function getSourcePriorityBucket(sourceLabel) {
   if (source.includes("spicy-lyrics-syllable")) {
     return 680;
   }
+  // Below every untouched online word-synced source.
+  if (source.includes("-salvaged")) {
+    return 490;
+  }
   if (source.includes("kugou-krc")) {
     return 620;
   }
@@ -14271,7 +14389,7 @@ async function fetchBestSyncedLyrics(
   };
 
   if (preferred === "auto") {
-    const { autoCandidateCouldOutrank } = require("../../DesktopBridge/src/lyricsAutoPicker");
+    const { autoCandidateCouldOutrank, filterAutoCandidates, pendingSalvageCouldOverrule } = require("../../DesktopBridge/src/lyricsAutoPicker");
     const cachedDecision = sourceCache?.get?.("auto");
     if (cachedDecision?.lyrics?.length && isValidLyricsCandidate(track, cachedDecision)) {
       onAutoComplete?.();
@@ -14283,6 +14401,7 @@ async function fetchBestSyncedLyrics(
     const outcomes = new Map();
     const timers = new Map();
     let best = null;
+    const candidates = [];
     let allStarted = false;
     let initialResolved = false;
     let completionResolved = false;
@@ -14311,8 +14430,12 @@ async function fetchBestSyncedLyrics(
       onAutoComplete?.();
     };
     const consider = candidate => {
-      if (!shouldUpgradeLyricsCandidate(track, best, candidate)) return;
-      best = candidate;
+      candidates.push(candidate);
+      // A salvage can rule out an earlier choice, so decide over every arrival.
+      const next = filterAutoCandidates(candidates).reduce((winner, item) =>
+        shouldUpgradeLyricsCandidate(track, winner, item) ? item : winner, null);
+      if (!next || next === best) return;
+      best = next;
       // First usable lyrics are delivered immediately; pending superior sources
       // affect finalization only, and may publish a later guarded upgrade.
       if (typeof onProgress === "function") onProgress(best);
@@ -14325,12 +14448,17 @@ async function fetchBestSyncedLyrics(
         const transientSuperiorFailure = [...outcomes.values()].some(outcome => !outcome.ok &&
           !outcome.instrumental && !outcome.permanentNoMatch && outcome.failureReason !== `${outcome.source}:no-match` &&
           autoCandidateCouldOutrank(track, best, outcome.source));
-        if (!finalCached && !transientSuperiorFailure) {
-          finalCached = true;
-          sourceCache?.set?.("auto", best);
+        const overrulable = [...pending].some(source => pendingSalvageCouldOverrule(best, source));
+        // Only the final choice is cached, and callers can join until then.
+        if (!overrulable) {
+          if (!finalCached && !transientSuperiorFailure) {
+            finalCached = true;
+            sourceCache?.set?.("auto", best);
+          }
+          settle();
         }
-        complete(best);
-        settle();
+        // A Kugou or QQ winner waits for the other. Higher sources need not.
+        if (!overrulable || !/kugou|qq-/.test(best.source)) complete(best);
       }
       if (!boundedPending.size) {
         const result = best || unavailable();
@@ -15022,17 +15150,9 @@ function createLyricsService({
         if (!safeCandidate.lyrics.length) {
           return false;
         }
-        if (!bestBasePacket?.lyrics?.length) {
-          bestBasePacket = safeCandidate;
-          return true;
-        }
-        if (
-          shouldUpgradeLyricsCandidate(matchTrack, bestBasePacket, safeCandidate)
-        ) {
-          bestBasePacket = safeCandidate;
-          return true;
-        }
-        return false;
+        // The source race has already compared this with every earlier arrival.
+        bestBasePacket = safeCandidate;
+        return true;
       };
 
       // A translation belongs to immutable content, not just its endpoint times.
@@ -15313,11 +15433,8 @@ function createLyricsService({
         ...base,
         lyrics: Array.isArray(base.lyrics) ? base.lyrics : [],
       };
-      if (!bestBasePacket?.lyrics?.length) {
-        registerCandidate(initialBaseCandidate);
-      } else {
-        registerCandidate(initialBaseCandidate);
-      }
+      // Progress may already be ahead of the first delivered result.
+      if (!bestBasePacket?.lyrics?.length) registerCandidate(initialBaseCandidate);
 
       initialBase = bestBasePacket || initialBaseCandidate;
       emitPacket(initialBase);
