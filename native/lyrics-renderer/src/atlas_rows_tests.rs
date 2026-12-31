@@ -11,15 +11,17 @@ use crate::{
 const SIZE: (u32, u32) = (390, 640);
 
 /// Ten lines, five seconds apart.
-fn track(style: Style) -> TrackScene {
+fn track(style: Style, translated: bool) -> TrackScene {
     let packets: serde_json::Value =
         serde_json::from_str(include_str!("../test/credits-switch-track.json")).unwrap();
     let mut packet = packets[usize::from(style == Style::Amll)].clone();
-    for line in packet["lines"].as_array_mut().unwrap() {
-        line["paint"]["translation"] = serde_json::Value::Null;
-        let backgrounds = line.get_mut("backgrounds").and_then(|b| b.as_array_mut());
-        for voice in backgrounds.into_iter().flatten() {
-            voice["translation"] = serde_json::Value::Null;
+    if !translated {
+        for line in packet["lines"].as_array_mut().unwrap() {
+            line["paint"]["translation"] = serde_json::Value::Null;
+            let backgrounds = line.get_mut("backgrounds").and_then(|b| b.as_array_mut());
+            for voice in backgrounds.into_iter().flatten() {
+                voice["translation"] = serde_json::Value::Null;
+            }
         }
     }
     let packet = TrackPacket::parse(&serde_json::to_vec(&packet).unwrap()).unwrap();
@@ -51,7 +53,7 @@ fn compose(track: &mut TrackScene, time: f64) -> (vello::Scene, (f32, f32), Atla
 #[test]
 fn rows_reach_the_atlas_without_layers() {
     for style in [Style::Spicy, Style::Amll] {
-        let (_, _, atlas) = compose(&mut track(style), 7000.0);
+        let (_, _, atlas) = compose(&mut track(style, false), 7000.0);
         assert!(atlas.groups.is_empty());
         let waiting = |g: &&crate::glyph_atlas::AtlasGlyph| g.bright_alpha < 1.0;
         assert!(atlas.glyphs.iter().filter(waiting).count() > 40);
@@ -59,11 +61,28 @@ fn rows_reach_the_atlas_without_layers() {
 }
 
 #[test]
+fn translations_reach_the_atlas() {
+    for style in [Style::Spicy, Style::Amll] {
+        let mut shown = track(style, true);
+        let (_, _, with) = compose(&mut shown, 7000.0);
+        let (_, _, without) = compose(&mut track(style, false), 7000.0);
+        let translated = with.glyphs.len() - without.glyphs.len();
+        // "Test un deux trois" alone has 15 letters.
+        assert!(translated > 40, "{style:?}: {translated}");
+    }
+}
+
+#[test]
 #[ignore = "requires a working Vulkan adapter; run explicitly for atlas pixel proof"]
 fn atlas_rows_match_vello() {
     let mut gpu = pollster::block_on(Gpu::new_scaled(SIZE.0, SIZE.1, 1.0)).unwrap();
-    for style in [Style::Spicy, Style::Amll] {
-        let mut track = track(style);
+    for (style, translated) in [
+        (Style::Spicy, false),
+        (Style::Amll, false),
+        (Style::Spicy, true),
+        (Style::Amll, true),
+    ] {
+        let mut track = track(style, translated);
         for time in [4900.0, 7000.0, 9700.0, 12000.0] {
             let (scene, band, atlas) = compose(&mut track, time);
             let [expected, actual] = [false, true].map(|on| {
@@ -94,8 +113,9 @@ fn atlas_rows_match_vello() {
                 .map(|(x, y)| average(&expected, x, y).abs_diff(average(&actual, x, y)))
                 .max()
                 .unwrap();
-            println!("{style:?} at {time}: worst average {worst}");
-            assert!(worst <= 12, "{style:?} at {time}: {worst}");
+            let case = format!("{style:?}, translated {translated}, at {time}");
+            println!("{case}: worst average {worst}");
+            assert!(worst <= 12, "{case}: {worst}");
         }
     }
 }

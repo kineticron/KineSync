@@ -1,7 +1,8 @@
 //! Translations are shaped only with their owning row.
 use crate::{
+    glyph_atlas::{AtlasFrame, AtlasGlyph, GlyphEncodeMode},
     style_timing::bezier,
-    timed_scene::{Glyphs, encoded},
+    timed_scene::{Glyphs, affine_arr, encoded},
     typography::{Fonts, PaintVoice, Settings, Style},
 };
 use parley::{Alignment, AlignmentOptions, LayoutContext, PositionedLayoutItem};
@@ -25,6 +26,7 @@ use vello::{
 const TRANSITION_MS: f64 = 300.0;
 const FUTURE_OPACITY: f64 = 0.51;
 const SUNG_OPACITY: f64 = 0.497;
+const AMLL_ALPHA: f64 = 0.3;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct Policy {
@@ -392,6 +394,7 @@ fn prepare_words(layout: &parley::Layout<()>, text: &str, source: &PaintVoice) -
 enum Ink {
     Amll {
         scene: Box<Scene>,
+        runs: Vec<Glyphs>,
         bounds: Rect,
     },
     Spicy {
@@ -535,13 +538,20 @@ impl Translation {
                             glyphs: glyphs.collect(),
                         });
                     } else {
+                        let glyphs: Vec<_> = glyphs.collect();
                         scene
                             .draw_glyphs(run.font())
                             .font_size(run.font_size())
                             .normalized_coords(&coords)
                             .transform(origin)
-                            .brush(encoded(0.3, 0.0, 0.0, 1.0))
-                            .draw(Fill::NonZero, glyphs);
+                            .brush(encoded(AMLL_ALPHA, 0.0, 0.0, 1.0))
+                            .draw(Fill::NonZero, glyphs.iter().copied());
+                        runs.push(Glyphs {
+                            font: run.font().clone(),
+                            size: run.font_size(),
+                            coords,
+                            glyphs,
+                        });
                     }
                 }
             }
@@ -565,6 +575,7 @@ impl Translation {
         } else {
             Ink::Amll {
                 scene: Box::new(scene),
+                runs,
                 bounds: Rect::new(
                     -64.0,
                     y - 64.0,
@@ -657,7 +668,9 @@ impl Translation {
         source: Option<(&PaintVoice, Option<&crate::appearance::RowVoice>)>,
     ) {
         match &self.ink {
-            Ink::Amll { scene: ink, bounds } => {
+            Ink::Amll {
+                scene: ink, bounds, ..
+            } => {
                 scene.push_layer(
                     Fill::NonZero,
                     BlendMode::default(),
@@ -735,6 +748,80 @@ impl Translation {
                 paint_mask(scene, transform, *bounds, brush, runs, fallback.as_deref());
             }
         }
+    }
+
+    /// Adds the ink `draw` just painted at this time as atlas glyphs.
+    /// `opacity` is that of the layer `draw` paints into. Here it is part of the
+    /// encoded color. Returns false when only Vello can paint it.
+    pub(crate) fn push_atlas(
+        &self,
+        atlas: &mut AtlasFrame,
+        transform: Affine,
+        opacity: f64,
+        time: f64,
+        interval: (f64, f64),
+        glow: bool,
+    ) -> bool {
+        let xf = affine_arr(transform * self.origin);
+        let mut push = |runs: &[Glyphs], fill: &Ramp, mode| {
+            for run in runs {
+                for g in &run.glyphs {
+                    atlas.glyphs.push(AtlasGlyph {
+                        font: run.font.clone(),
+                        font_size: run.size,
+                        coords: run.coords.clone(),
+                        glyph_id: g.id,
+                        x: g.x,
+                        y: g.y,
+                        transform: xf,
+                        grad_x0: fill.from as f32,
+                        grad_x1: fill.to as f32,
+                        bright_alpha: (fill.bright * opacity) as f32,
+                        dark_alpha: (fill.dark * opacity) as f32,
+                        glow_bright_near: 0.0,
+                        glow_bright_far: (fill.glow * opacity) as f32,
+                        glow_dark_near: 0.0,
+                        glow_dark_far: (fill.glow * opacity) as f32,
+                        clip_rect: None,
+                        mode,
+                        group_id: 0,
+                    });
+                }
+            }
+        };
+        match &self.ink {
+            Ink::Amll { runs, .. } => push(
+                runs,
+                &Ramp::solid(AMLL_ALPHA, 0.0),
+                GlyphEncodeMode::EncodedAppearance,
+            ),
+            Ink::Spicy {
+                words: Some(words),
+                background,
+                ..
+            } => {
+                let history = words.history.lock().unwrap();
+                if history.time != time || words.pieces.iter().any(|p| p.fallback.is_some()) {
+                    return false;
+                }
+                let (opacity, active) = spicy_levels(time, interval);
+                let glow = if glow { active } else { 0.0 };
+                for piece in &words.pieces {
+                    let fill = piece.fill(
+                        history.gradients[piece.index],
+                        time,
+                        interval,
+                        opacity,
+                        glow,
+                        *background,
+                    );
+                    push(&piece.runs, &fill, GlyphEncodeMode::EncodedAppearance);
+                }
+            }
+            // The app always times the words of a translated voice.
+            Ink::Spicy { words: None, .. } => return false,
+        }
+        true
     }
 
     pub(crate) fn reset_word_fill(&mut self) {
@@ -822,9 +909,66 @@ fn word_style(position: f64, active: bool, sung: bool, background: bool) -> (f64
     (bright, dim, opacity, glow)
 }
 
+/// Paint of one translated word or line: a gradient from `bright` at `from` to
+/// `dark` at `to`, or one level when both are equal.
+struct Ramp {
+    from: f64,
+    to: f64,
+    bright: f64,
+    dark: f64,
+    glow: f64,
+}
+
+impl Ramp {
+    fn solid(alpha: f64, glow: f64) -> Self {
+        Self {
+            from: 0.0,
+            to: 1.0,
+            bright: alpha,
+            dark: alpha,
+            glow,
+        }
+    }
+
+    // Select the widest existing glow basis (about 2.4pt sigma before
+    // reconstruction). It approximates the wider CSS halo.
+    fn color(&self, alpha: f64) -> Color {
+        encoded(alpha, self.glow, 6.0, 1.0)
+    }
+}
+
 impl WordInk {
     fn gradient_start(&self, position: f64) -> f64 {
         self.rect.x0 - self.inline_offset + position * 0.01 * self.inline_width
+    }
+
+    fn fill(
+        &self,
+        position: f64,
+        time: f64,
+        interval: (f64, f64),
+        opacity: f64,
+        glow: f64,
+        background: bool,
+    ) -> Ramp {
+        let active = time >= interval.0 && time <= interval.1;
+        let (bright, dim, word_opacity, emission) =
+            word_style(position, active, time > interval.1, background);
+        let level = |alpha: f64| alpha * opacity * word_opacity;
+        if position <= -20.0 || self.inline_width <= 0.0 {
+            Ramp::solid(level(dim), emission * glow)
+        } else if position >= 100.0 {
+            Ramp::solid(level(bright), emission * glow)
+        } else {
+            let from = self.gradient_start(position);
+            Ramp {
+                from,
+                to: from + 0.2 * self.inline_width,
+                bright: level(bright),
+                dark: level(dim),
+                glow: emission * glow,
+            }
+        }
     }
 }
 
@@ -899,20 +1043,20 @@ impl WordFill {
             history.time = time;
         }
         for piece in &self.pieces {
-            let position = history.gradients[piece.index];
-            let (bright, dim, word_opacity, emission) =
-                word_style(position, active, sung, background);
-            let mask = |alpha| encoded(alpha * opacity * word_opacity, emission * glow, 6.0, 1.0);
+            let fill = piece.fill(
+                history.gradients[piece.index],
+                time,
+                interval,
+                opacity,
+                glow,
+                background,
+            );
             let gradient;
-            let brush: BrushRef<'_> = if position <= -20.0 || piece.inline_width <= 0.0 {
-                mask(dim).into()
-            } else if position >= 100.0 {
-                mask(bright).into()
+            let brush: BrushRef<'_> = if fill.bright == fill.dark {
+                fill.color(fill.bright).into()
             } else {
-                let width = piece.inline_width;
-                let x = piece.gradient_start(position);
-                gradient = Gradient::new_linear((x, 0.0), (x + 0.2 * width, 0.0))
-                    .with_stops([mask(bright), mask(dim)])
+                gradient = Gradient::new_linear((fill.from, 0.0), (fill.to, 0.0))
+                    .with_stops([fill.color(fill.bright), fill.color(fill.dark)])
                     .with_interpolation_cs(ColorSpaceTag::LinearSrgb);
                 (&gradient).into()
             };

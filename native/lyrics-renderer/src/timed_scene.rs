@@ -253,6 +253,17 @@ pub(crate) fn encoded(alpha: f64, glow: f64, sigma: f64, scale: f64) -> Color {
     let far = ((sigma / scale - 2.5) / 3.5).clamp(0.0, 1.0);
     Color::new([srgb(alpha), srgb(glow * (1.0 - far)), srgb(glow * far), 1.0])
 }
+pub(crate) fn affine_arr(a: Affine) -> [f32; 6] {
+    let c = a.as_coeffs();
+    [
+        c[0] as f32,
+        c[1] as f32,
+        c[2] as f32,
+        c[3] as f32,
+        c[4] as f32,
+        c[5] as f32,
+    ]
+}
 fn pivot(bounds: Rect, origin: f64, scale: f64, x: f64, y: f64) -> Affine {
     let p = (
         bounds.x0 + bounds.width() * origin,
@@ -766,17 +777,6 @@ impl TrackScene {
         let (interlude_row, extra) = self.interlude_shift(time);
         let shift =
             |index: usize| interlude_row.map_or(0.0, |row| if index >= row { extra } else { 0.0 });
-        let affine_arr = |a: Affine| {
-            let c = a.as_coeffs();
-            [
-                c[0] as f32,
-                c[1] as f32,
-                c[2] as f32,
-                c[3] as f32,
-                c[4] as f32,
-                c[5] as f32,
-            ]
-        };
 
         for (index, top) in self.drawing_rows(time, scroll, adjust) {
             let cached = &self.cached[index];
@@ -792,6 +792,7 @@ impl TrackScene {
             let line = &self.lines()[index];
             let active_row = time >= line.start && time < line.background_end;
             let inactive = self.inactive_brightness.filter(|_| !active_row);
+            let translation_level = self.inactive_brightness.filter(|_| spicy);
             let row_top = y + cached.top;
             let detailed = (active_row
                 || row.is_some_and(|r| {
@@ -806,10 +807,6 @@ impl TrackScene {
                     1.0
                 };
                 for (voice_index, voice) in cached.voices.iter().enumerate() {
-                    if voice.translation.is_some() {
-                        atlas.mark_fallback(FallbackReason::UnsupportedContent);
-                        return (band, atlas);
-                    }
                     let interval = line
                         .voice(voice_index)
                         .map_or((line.start, line.end), |v| v.interval());
@@ -920,6 +917,24 @@ impl TrackScene {
                         atlas.mark_fallback(FallbackReason::UnsupportedContent);
                         return (band, atlas);
                     }
+                    if let Some(t) = &voice.translation {
+                        let opacity = self.inactive_brightness.unwrap_or(outer) * voice.alpha;
+                        if !t.push_atlas(
+                            &mut atlas,
+                            transform,
+                            if spicy {
+                                translation_level.unwrap_or(1.0)
+                            } else {
+                                opacity
+                            },
+                            time,
+                            interval,
+                            effect.glow(),
+                        ) {
+                            atlas.mark_fallback(FallbackReason::UnsupportedContent);
+                            return (band, atlas);
+                        }
+                    }
                 }
                 continue;
             }
@@ -936,10 +951,6 @@ impl TrackScene {
                 Affine::IDENTITY
             };
             for (voice_index, voice) in cached.voices.iter().enumerate() {
-                if voice.translation.is_some() {
-                    atlas.mark_fallback(FallbackReason::UnsupportedContent);
-                    return (band, atlas);
-                }
                 let Some(paint) = line.voice(voice_index) else {
                     continue;
                 };
@@ -1132,6 +1143,26 @@ impl TrackScene {
                                 });
                             }
                         }
+                    }
+                }
+                if let Some(t) = &voice.translation {
+                    let opacity = self
+                        .inactive_brightness
+                        .map_or(outer, |level| level * voice.alpha);
+                    if !t.push_atlas(
+                        &mut atlas,
+                        base * line_transform,
+                        if spicy {
+                            translation_level.unwrap_or(1.0)
+                        } else {
+                            opacity
+                        },
+                        time,
+                        interval,
+                        effect.glow(),
+                    ) {
+                        atlas.mark_fallback(FallbackReason::UnsupportedContent);
+                        return (band, atlas);
                     }
                 }
             }
