@@ -46,12 +46,14 @@ function MarqueeLabel({
     offset.setValue(0);
     if (!reduceMotion && focused && appActive && viewportWidth > 0 && overflow > 1) {
       const duration = Math.max(1600, overflow / 28 * 1000);
+      // Three passes, like Android's own marquee, then rest at the start. Endless
+      // motion redraws the whole window on every display refresh.
       const animation = Animated.loop(Animated.sequence([
         Animated.delay(1400),
         Animated.timing(offset, { toValue: -overflow, duration, easing: Easing.linear, useNativeDriver: true, isInteraction: false }),
         Animated.delay(1400),
         Animated.timing(offset, { toValue: 0, duration, easing: Easing.linear, useNativeDriver: true, isInteraction: false }),
-      ]));
+      ]), { iterations: 3 });
       animation.start();
       return () => animation.stop();
     }
