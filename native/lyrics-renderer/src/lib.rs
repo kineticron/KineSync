@@ -575,6 +575,8 @@ mod typography_budget;
 #[cfg(test)]
 mod appearance_tests;
 #[cfg(test)]
+mod atlas_rows_tests;
+#[cfg(test)]
 mod background_tests;
 
 #[cfg(test)]

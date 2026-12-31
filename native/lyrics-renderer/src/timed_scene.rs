@@ -793,12 +793,6 @@ impl TrackScene {
             let active_row = time >= line.start && time < line.background_end;
             let inactive = self.inactive_brightness.filter(|_| !active_row);
             let row_top = y + cached.top;
-            let full_bounds = [
-                -64.0_f32,
-                -64.0_f32,
-                (f64::from(self.width) + 64.0) as f32,
-                (cached.height + 64.0) as f32,
-            ];
             let detailed = (active_row
                 || row.is_some_and(|r| {
                     r.releasing || (self.inactive_brightness.is_some() && r.theme_release > 0.0)
@@ -857,12 +851,9 @@ impl TrackScene {
                     } else {
                         base
                     };
-                    let group_id = (atlas.groups.len() + 1) as u32;
-                    atlas.groups.push(crate::glyph_atlas::AtlasGroup {
-                        alpha: alpha.min(1.0) as f32,
-                        bounds: full_bounds,
-                        transform: affine_arr(transform),
-                    });
+                    // Vello paints this row in a layer of its own. Here its opacity is part of
+                    // the encoded color, so overlapping glyphs stay even without one.
+                    let alpha = alpha.min(1.0) as f32;
                     let use_idle = spicy && time <= line.start && effect.motion();
                     if use_idle && !voice.idle_slices.is_empty() {
                         for slice in &voice.idle_slices {
@@ -886,15 +877,15 @@ impl TrackScene {
                                         transform: xf,
                                         grad_x0: 0.0,
                                         grad_x1: 1.0,
-                                        bright_alpha: 1.0,
-                                        dark_alpha: 1.0,
+                                        bright_alpha: alpha,
+                                        dark_alpha: alpha,
                                         glow_bright_near: 0.0,
                                         glow_bright_far: 0.0,
                                         glow_dark_near: 0.0,
                                         glow_dark_far: 0.0,
                                         clip_rect: slice.clip_rect,
-                                        mode: GlyphEncodeMode::InactiveRed,
-                                        group_id,
+                                        mode: GlyphEncodeMode::EncodedAppearance,
+                                        group_id: 0,
                                     });
                                 }
                             }
@@ -913,15 +904,15 @@ impl TrackScene {
                                     transform: xf,
                                     grad_x0: 0.0,
                                     grad_x1: 1.0,
-                                    bright_alpha: 1.0,
-                                    dark_alpha: 1.0,
+                                    bright_alpha: alpha,
+                                    dark_alpha: alpha,
                                     glow_bright_near: 0.0,
                                     glow_bright_far: 0.0,
                                     glow_dark_near: 0.0,
                                     glow_dark_far: 0.0,
                                     clip_rect: None,
-                                    mode: GlyphEncodeMode::InactiveRed,
-                                    group_id,
+                                    mode: GlyphEncodeMode::EncodedAppearance,
+                                    group_id: 0,
                                 });
                             }
                         }
