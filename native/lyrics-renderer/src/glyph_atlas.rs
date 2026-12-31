@@ -1330,8 +1330,8 @@ mod tests {
 
     #[test]
     fn analytical_rasterizer_produces_coverage_for_sf_pro() {
-        let data = include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf");
-        let font = FontRef::from_index(data, 0).expect("SF Pro loads");
+        let data = include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf");
+        let font = FontRef::from_index(data, 0).expect("Inter Display loads");
         let gid = font.charmap().map('A').expect("glyph A").to_u32();
         let bmp = rasterize_glyph(data, 0, 72.0, &[], gid)
             .expect("rasterize succeeds")
@@ -1363,14 +1363,14 @@ mod tests {
 
     #[test]
     fn truncated_glyph_id_fails_closed() {
-        let data = include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf");
+        let data = include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf");
         let err = rasterize_glyph(data, 0, 48.0, &[], u32::from(u16::MAX) + 1);
         assert!(matches!(err, Err(FallbackReason::MissingGlyph)));
     }
 
     #[test]
     fn missing_glyph_id_zero_fails_closed() {
-        let data = include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf");
+        let data = include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf");
         let err = rasterize_glyph(data, 0, 48.0, &[], 0);
         assert!(matches!(err, Err(FallbackReason::MissingGlyph)));
     }

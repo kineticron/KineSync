@@ -6,9 +6,15 @@ use sha2::{Digest, Sha256};
 use skrifa::{FontRef, MetadataProvider, raw::TableProvider, string::StringId};
 use std::{collections::HashMap, ops::Range};
 
+// Select the registered primary face before platform fallbacks.
+#[cfg(target_os = "ios")]
+pub(crate) const PRIMARY_STACK: &str = "'KineSync System', sans-serif";
+#[cfg(not(target_os = "ios"))]
+pub(crate) const PRIMARY_STACK: &str = "'Inter Display', sans-serif";
+
 pub const BUNDLED_FONT_HASHES: [&str; 2] = [
-    "71a2162c852e87baa6440c983e406283391646778c8bc74e57b00613a3412f80",
-    "a981001f6d4e70292fd26fa8e05437c4a9f0f8c5981027ff0ceead01bb30311f",
+    "35c1f7437dd6d63f4e60a49144df4b4e4edc190e13ffc1e54b86083747fe3acf",
+    "d7a7394984bbb3bc3c3e507a6618d34e006c94f27c7105d0ef4376667aeaf4ee",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -212,41 +218,90 @@ impl Default for Fonts {
         }
     }
 }
+#[cfg(any(test, target_os = "ios"))]
+fn validate_system_font(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > 16_000_000 {
+        return Err("System font exceeds the native buffer limit".into());
+    }
+    let file = skrifa::raw::FileRef::new(bytes).map_err(|e| e.to_string())?;
+    let mut found = false;
+    for face in file.fonts() {
+        let face = face.map_err(|e| e.to_string())?;
+        let family = face
+            .localized_strings(StringId::FAMILY_NAME)
+            .english_or_first()
+            .ok_or("Missing system font family")?
+            .to_string();
+        if !(family.starts_with(".SF")
+            || family.starts_with("SF Pro")
+            || matches!(family.as_str(), ".AppleSystemUIFont" | "System Font"))
+        {
+            return Err("Expected a CoreText system face".into());
+        }
+        found = true;
+    }
+    if !found {
+        return Err("Empty system font collection".into());
+    }
+    Ok(())
+}
+
 impl Fonts {
     pub fn register(&mut self, regular: &[u8], bold: &[u8]) -> Result<(), String> {
         if self.ready {
             return Err("Font set is immutable for this renderer owner".into());
         }
-        // Validate both before changing the collection. Existing app assets only.
         for (bytes, digest, weight) in [
             (regular, BUNDLED_FONT_HASHES[0], 400),
             (bold, BUNDLED_FONT_HASHES[1], 700),
         ] {
-            if bytes.len() > 16_000_000 || FontRef::new(bytes).is_err() {
-                return Err("Invalid bundled font".into());
+            if bytes.len() > 16_000_000 {
+                return Err("Invalid font data".into());
             }
+            let font = FontRef::new(bytes).map_err(|e| e.to_string())?;
             if format!("{:x}", Sha256::digest(bytes)) != digest {
                 return Err("Bundled font digest/role mismatch".into());
             }
-            let font = FontRef::new(bytes).map_err(|e| e.to_string())?;
             if font.os2().map_err(|e| e.to_string())?.us_weight_class() != weight {
                 return Err("Bundled font weight mismatch".into());
             }
-            if font
+            let family = font
                 .localized_strings(StringId::FAMILY_NAME)
                 .english_or_first()
-                .map(|s| s.to_string())
-                .as_deref()
-                != Some("SF Pro Display")
-            {
-                return Err("Expected bundled SF Pro Display face".into());
+                .map(|s| s.to_string());
+            if family.as_deref() != Some("Inter Display") {
+                return Err("Expected bundled Inter Display face".into());
             }
         }
-        for bytes in [regular, bold] {
+        self.install_faces(&[regular, bold], cfg!(target_os = "ios"))
+    }
+
+    #[cfg(any(test, target_os = "ios"))]
+    pub(crate) fn register_system(&mut self, regular: &[u8], bold: &[u8]) -> Result<(), String> {
+        if self.ready {
+            return Err("Font set is immutable for this renderer owner".into());
+        }
+        // The system can return the same TTC or variable font for both weights.
+        // Preserve its intrinsic weight axes and register each file only once.
+        validate_system_font(regular)?;
+        if regular == bold {
+            self.install_faces(&[regular], true)
+        } else {
+            validate_system_font(bold)?;
+            self.install_faces(&[regular, bold], true)
+        }
+    }
+
+    fn install_faces(&mut self, faces: &[&[u8]], system_alias: bool) -> Result<(), String> {
+        let alias = system_alias.then_some(parley::fontique::FontInfoOverride {
+            family_name: Some("KineSync System"),
+            ..Default::default()
+        });
+        for bytes in faces {
             let registered = self
                 .context
                 .collection
-                .register_fonts(bytes.to_vec().into(), None);
+                .register_fonts((*bytes).to_vec().into(), alias);
             if registered.is_empty() {
                 return Err("Font registration failed".into());
             }
@@ -767,12 +822,12 @@ mod tests {
     fn actual_font_roles_immutable_registration_and_invalid_bytes() {
         let regular = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"
+            "/../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"
         ))
         .unwrap();
         let bold = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"
+            "/../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"
         ))
         .unwrap();
         let mut fonts = Fonts::default();
@@ -890,5 +945,61 @@ mod source_policy_tests {
                 c.style
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod system_font_tests {
+    use super::*;
+
+    #[test]
+    fn system_file_validation_checks_every_collection_face() {
+        let oversized = vec![0; 16_000_001];
+        assert_eq!(
+            validate_system_font(&oversized).unwrap_err(),
+            "System font exceeds the native buffer limit"
+        );
+        assert_eq!(
+            Fonts::default().register(&oversized, &[]).unwrap_err(),
+            "Invalid font data"
+        );
+        let mut bytes = include_bytes!("../tests/fonts/cjk-subset.ttc").to_vec();
+        assert!(validate_system_font(&bytes).is_err());
+        assert!(validate_system_font(&bytes[..24]).is_err());
+        assert!(
+            validate_system_font(include_bytes!(
+                "../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"
+            ))
+            .is_err()
+        );
+        // Test only the family gate and TTC traversal with the two-face fixture.
+        // These are deliberately synthetic names, not Apple font data.
+        let encode = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>()
+        };
+        let old = encode("KineSync CJK Test");
+        let new = encode(".SF Synthetic TTC");
+        let offsets = bytes
+            .windows(old.len())
+            .enumerate()
+            .filter_map(|(i, w)| (w == old).then_some(i))
+            .collect::<Vec<_>>();
+        assert!(!offsets.is_empty());
+        for i in offsets {
+            bytes[i..i + old.len()].copy_from_slice(&new);
+        }
+        let mut fonts = Fonts::default();
+        assert!(fonts.register_system(&bytes, b"malformed").is_err());
+        assert!(!fonts.ready);
+        fonts.register_system(&bytes, &bytes).unwrap();
+        let family = fonts
+            .context
+            .collection
+            .family_by_name("KineSync System")
+            .unwrap();
+        assert_eq!(family.fonts().len(), 2);
+        assert!(fonts.register_system(&bytes, &bytes).is_err());
     }
 }

@@ -11,12 +11,12 @@ const SpicyDot = memo(function SpicyDot({ start, end, position, seekVersion, fon
   start: number; end: number; position: SharedValue<number>; seekVersion: SharedValue<number>; fontSize: number;
 }) {
   const fonts = useContext(NativeLyricsFontContext);
-  const font = useMemo(() => fonts ? matchFont({ fontFamily: 'SF Pro Display', fontSize: fontSize * 1.3,
+  const font = useMemo(() => fonts ? matchFont({ fontFamily: 'KineSync Lyrics', fontSize: fontSize * 1.3,
     fontWeight: '700' }, fonts) : null, [fontSize, fonts]);
   const ink = font?.measureText('•');
   const width = font?.getGlyphWidths(font.getGlyphIDs('•'))[0] ?? fontSize * 0.5;
   const dotHeight = fontSize * 1.3 * 0.65;
-  // A compact native Text line box clips SF Pro's bullet and its shadow on iOS.
+  // A compact native Text line box clips the system bullet and its shadow on iOS.
   // Draw the actual bundled glyph into a padded canvas without enlarging flow.
   const padding = 32;
   const state = useSharedValue(initialDotSpringState());

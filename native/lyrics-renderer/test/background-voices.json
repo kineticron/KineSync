@@ -3,11 +3,11 @@
   "sources": [
     {
       "path": "ExpoLyrics/components/lyrics/native/native-lyric-row.tsx",
-      "sha256": "1d2c2164fef9dfa6119bb7e4d5a989bb5eb65e24826c119c7e09944cf3e3e242"
+      "sha256": "3c298899348f4c17f5317c84c56cb274fdc32e1ac84153687bae6ae08dd64b55"
     },
     {
       "path": "ExpoLyrics/components/lyrics/native/native-skia-voice.tsx",
-      "sha256": "c7aa3ddded15118b9b06c1e1988a5301657e2f6c147dd9fddef69baba180b239"
+      "sha256": "7259ba191bf3e248a731a2a98b5bdbe92231eb579bab5ead46f00e7f3dfe51f9"
     },
     {
       "path": "ExpoLyrics/components/lyrics/native/amll-background.tsx",

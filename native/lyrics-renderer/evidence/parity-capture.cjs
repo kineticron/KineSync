@@ -67,12 +67,12 @@ async function main() {
   const drawGlyphs = JsiSkCanvas.prototype.drawGlyphs;
   JsiSkCanvas.prototype.drawGlyphs = function(ids, positions, ...rest) { return drawGlyphs.call(this, Array.from(ids), Array.from(positions), ...rest); };
   const provider = Skia.TypefaceFontProvider.Make();
-  const fontPaths = ['assets/fonts/SF-Pro-Display-Regular.otf', 'assets/fonts/SF-Pro-Display-Bold.otf'].map(p => path.join(app, p));
+  const fontPaths = ['assets/fonts/InterDisplay-Regular.otf', 'assets/fonts/InterDisplay-Bold.otf'].map(p => path.join(app, p));
   // Explicit Linux fallback appended at the paragraph API boundary.
   // It is NOT iOS system cascade certification.
   const fallback = '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc';
   fontPaths.push(fallback);
-  for (const file of fontPaths) provider.ref.registerFont(fs.readFileSync(file), file === fallback ? 'Parity Linux CJK' : 'SF Pro Display');
+  for (const file of fontPaths) provider.ref.registerFont(fs.readFileSync(file), file === fallback ? 'Parity Linux CJK' : 'KineSync Lyrics');
   const makeParagraph = Skia.ParagraphBuilder.Make.bind(Skia.ParagraphBuilder);
   Skia.ParagraphBuilder.Make = (style, fonts) => makeParagraph({ ...style,
     textStyle: { ...style.textStyle, fontFamilies: [...style.textStyle.fontFamilies, 'Parity Linux CJK'] },

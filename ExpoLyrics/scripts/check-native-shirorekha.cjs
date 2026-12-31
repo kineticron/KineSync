@@ -62,7 +62,7 @@ async function main() {
   const preCrossSource = execFileSync('git', ['show', `${preCrossRevision}:ExpoLyrics/components/lyrics/native/native-glyph-picture.tsx`], { cwd: directory, encoding: 'utf8' });
   const preCross = load(preCrossSource);
   const fonts = { indic: fs.readFileSync(arg('--font')), arabic: fs.readFileSync(arg('--rtl-font')),
-    latin: fs.readFileSync(path.join(__dirname, '../assets/fonts/SF-Pro-Display-Bold.otf')) };
+    latin: fs.readFileSync(path.join(__dirname, '../assets/fonts/InterDisplay-Bold.otf')) };
   const resources = [];
   const rect = r => Skia.XYWHRect(r[0], r[1], r[2] - r[0], r[3] - r[1]);
   function fixture(text, fontName, parts, rtl = false, fallbackName) {
@@ -222,7 +222,7 @@ async function main() {
       save('cross-grapheme-split', composite); save('cross-grapheme-scaled-limit', scaled); save('cross-grapheme-union-reference', union);
     }
   }
-  // Actual RTL contextual shaping and a separately proven SF Pro fi ligature.
+  // Actual RTL contextual shaping and a separately proven Inter Display fi ligature.
   // This installed Arabic font shapes lam/alef as two contextual glyphs; do not
   // mislabel it a single-glyph ligature or synthesize glyph ownership.
   const arabic = fixture('لا', 'arabic', [{ text: 'لا', offset: 0, emphasized: true, letters: ['ل', 'ا'] }], true);
@@ -281,7 +281,7 @@ async function main() {
   const ligature = fixture('fi', 'latin', [{ text: 'fi', offset: 0, emphasized: true, letters: ['f', 'i'] }]);
   for (const spicy of [false, true]) {
     const words = ligature.shape(spicy), baselineWords = ligature.shape(spicy, baseline), slices = words[0].runs.map(runs => runs.flatMap(run => run.glyphs));
-    assert.ok(slices[0].some(id => slices[1].includes(id)), `Real SF Pro fi ligature must share a glyph across the requested character slices: ${JSON.stringify(slices)}`);
+    assert.ok(slices[0].some(id => slices[1].includes(id)), `Real Inter Display fi ligature must share a glyph across the requested character slices: ${JSON.stringify(slices)}`);
     for (const gradient of [-0.2, 0.5, 1]) {
       const image = raster(words, { spicy, active: spicy, gradient, time: -1000 }); save(`shared-ligature-${spicy}-${gradient}`, image);
       const before = raster(baselineWords, { renderer: baseline, spicy, active: spicy, gradient, time: -1000 });
@@ -294,7 +294,7 @@ async function main() {
   const nonoverlap = fixture('HI', 'latin', [{ text: 'HI', offset: 0 }]);
   for (const spicy of [false, true]) {
     const words = nonoverlap.shape(spicy);
-    assert.ok(words.every(word => word.overlapMask.every(mask => !mask)), 'Real SF Pro nonoverlap must retain direct path');
+    assert.ok(words.every(word => word.overlapMask.every(mask => !mask)), 'Real Inter Display nonoverlap must retain direct path');
     const image = raster(words, { spicy });
     assert.equal(image.stats.layers, 0, 'Nonoverlap foreground must allocate no alpha layer');
     assert.equal(image.stats.pictures, 0, 'Nonoverlap foreground must not draw a source picture');

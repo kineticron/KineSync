@@ -1,9 +1,11 @@
+import { openLrcRed } from '@/lib/lrc-red-link';
 import { useMemo, useRef } from 'react';
 // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- Touch start, move, end and cancel own the static renderer's reveal gesture
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { DRAG_SLOP, LONG_PRESS_MS } from '@/lib/rust-lyrics-gesture';
 import type { RustCredits } from '@/lib/rust-lyrics-protocol';
 import type { LyricLine } from '@/types/bridge';
+import { useStaticFonts } from './use-static-fonts';
 import { buildAmllWords } from '../amll-word-spacing';
 
 function getStaticText(line: LyricLine, syllables: LyricLine['backgroundSyllables']) {
@@ -17,17 +19,19 @@ export function getStaticLineText(line: LyricLine) {
   return getStaticText(line, line.syllables);
 }
 
-export function StaticLyricsView({ lines, fontScale, landscape, showTranslation, credits, interactive,
+export function StaticLyricsView({ lines, fontScale, landscape, showTranslation, credits, providerUrl, interactive,
   shouldRevealTap, onUserInteraction }: {
   lines: LyricLine[];
   fontScale: number;
   landscape: boolean;
   showTranslation: boolean;
   credits: RustCredits | null;
+  providerUrl?: string;
   interactive: boolean;
   shouldRevealTap?: (pageY: number) => boolean;
   onUserInteraction?: () => void;
 }) {
+  const fonts = useStaticFonts();
   const rows = useMemo(() => lines.flatMap((line, index) => {
     const text = getStaticLineText(line);
     if (!text) return [];
@@ -44,9 +48,11 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
   const alignment = landscape ? styles.rightText : undefined;
   const rowAlignment = landscape ? styles.rightRow : undefined;
   const attribution = credits?.attribution;
+  const provider = attribution?.provider?.trim() ?? '';
+  const isLrcRed = provider.toLowerCase() === 'lrc.red';
   const creditLines = [
     credits?.songwriters?.length ? `Written By: ${credits.songwriters.join(', ')}` : '',
-    attribution?.provider ? `Provided By: ${attribution.provider}` : '',
+    provider ? `Provided By: ${provider}` : '',
     attribution?.community ? 'These lyrics have been provided by the Spicy Lyrics community' : '',
     attribution?.maker ? `Made By: @${attribution.maker}` : '',
     attribution?.uploader ? `Uploaded By: @${attribution.uploader}` : '',
@@ -91,21 +97,21 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
     >
       {rows.map(row => (
         <View key={row.index} style={[styles.row, rowAlignment]}>
-          <Text style={[styles.lead, alignment, { fontSize: 26 * scale, lineHeight: 26 * scale * 1.46 }]}>
+          <Text style={[styles.lead, fonts?.lead, alignment, { fontSize: 26 * scale, lineHeight: 26 * scale * 1.46 }]}>
             {row.text}
           </Text>
           {showTranslation && row.translation ? (
-            <Text style={[styles.translation, alignment, { fontSize: 18 * scale, lineHeight: 18 * scale * 1.44 }]}>
+            <Text style={[styles.translation, fonts?.secondary, alignment, { fontSize: 18 * scale, lineHeight: 18 * scale * 1.44 }]}>
               {row.translation}
             </Text>
           ) : null}
           {row.background ? (
             <View style={styles.background}>
-              <Text style={[styles.backgroundText, alignment, { fontSize: 18 * scale, lineHeight: 18 * scale * 1.4 }]}>
+              <Text style={[styles.backgroundText, fonts?.secondary, alignment, { fontSize: 18 * scale, lineHeight: 18 * scale * 1.4 }]}>
                 {row.background}
               </Text>
               {showTranslation && row.backgroundTranslation ? (
-                <Text style={[styles.backgroundTranslation, alignment, { fontSize: 15 * scale, lineHeight: 15 * scale * 1.4 }]}>
+                <Text style={[styles.backgroundTranslation, fonts?.secondary, alignment, { fontSize: 15 * scale, lineHeight: 15 * scale * 1.4 }]}>
                   {row.backgroundTranslation}
                 </Text>
               ) : null}
@@ -113,7 +119,37 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
           ) : null}
         </View>
       ))}
-      {creditLines.length ? <Text style={[styles.credits, rowAlignment, alignment]}>{creditLines.join('\n')}</Text> : null}
+      {creditLines.length ? (
+        <View style={[styles.credits, rowAlignment]}>
+          {credits?.songwriters?.length ? (
+            <Text style={[styles.creditLine, fonts?.secondary, alignment]}>{`Written By: ${credits.songwriters.join(', ')}`}</Text>
+          ) : null}
+          {provider ? (
+            <Text style={[styles.creditLine, fonts?.secondary, alignment]}>
+              {'Provided By: '}
+              {isLrcRed ? (
+                <Text
+                  accessibilityRole="link"
+                  accessibilityLabel={`Open ${provider}`}
+                  style={styles.creditLink}
+                  onPress={() => { void openLrcRed(providerUrl, target => Linking.openURL(target)); }}
+                >
+                  {provider}
+                </Text>
+              ) : provider}
+            </Text>
+          ) : null}
+          {attribution?.community ? (
+            <Text style={[styles.creditLine, fonts?.secondary, alignment]}>These lyrics have been provided by the Spicy Lyrics community</Text>
+          ) : null}
+          {attribution?.maker ? (
+            <Text style={[styles.creditLine, fonts?.secondary, alignment]}>{`Made By: @${attribution.maker}`}</Text>
+          ) : null}
+          {attribution?.uploader ? (
+            <Text style={[styles.creditLine, fonts?.secondary, alignment]}>{`Uploaded By: @${attribution.uploader}`}</Text>
+          ) : null}
+        </View>
+      ) : null}
     </ScrollView>
   );
 }
@@ -131,6 +167,9 @@ const styles = StyleSheet.create({
   backgroundTranslation: { marginTop: 2, color: 'rgba(255,255,255,0.58)', fontWeight: '500', includeFontPadding: false },
   credits: {
     width: '88%', maxWidth: 300, marginTop: 18, paddingTop: 18, paddingBottom: 32,
+  },
+  creditLine: {
     color: 'rgba(255,255,255,0.56)', fontSize: 13, lineHeight: 18, fontWeight: '600', includeFontPadding: false,
   },
+  creditLink: { textDecorationLine: 'underline' },
 });

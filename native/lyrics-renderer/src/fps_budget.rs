@@ -82,10 +82,10 @@ fn fonts() -> Fonts {
     let mut fonts = Fonts::default();
     fonts
         .register(
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
         )
-        .expect("register bundled SF Pro fonts");
+        .expect("register bundled Inter Display fonts");
     fonts
 }
 

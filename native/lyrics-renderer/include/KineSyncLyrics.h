@@ -30,7 +30,7 @@ uint32_t kr_abi_version(void);
    scheduling metrics and a resume display step.
    Schema6 includes background voices. The ABI is the client compatibility gate. */
 /* Native owner retains CAMetalLayer (iOS) or acquired ANativeWindow (Android)
-   until kr_destroy completes. Same ABI12 contract on both platforms. */
+   until kr_destroy completes. Same ABI13 contract on both platforms. */
 uint64_t kr_create(void *retained_native_surface, uint32_t width, uint32_t height, float scale);
 /* ABI8: font bytes copied once before the first track; immutable owner font set. */
 int32_t kr_set_fonts(uint64_t handle, const uint8_t *regular, size_t regular_length, const uint8_t *bold, size_t bold_length);
@@ -47,7 +47,9 @@ int32_t kr_scroll_by(uint64_t handle, double dy_logical_points);
    re-engaged auto-follow near the anchored active line, 0 when manual
    ownership continues. */
 int32_t kr_fling(uint64_t handle, double velocity_logical_points_per_ms, double native_ms);
-/* ABI10: x/y logical points. >=0 row, -1 miss, -2 footer seek, -3 maker, -4 uploader. */
+/* ABI13: x/y logical points. >=0 row, -1 miss, -2 footer seek, -3 maker, -4 uploader,
+   -5 temporarily unavailable during a negotiated transition, -6 lrc.red link.
+   Expo maps unavailable to an object and the provider link to gesture target -5. */
 int32_t kr_hit_test(uint64_t handle, double x_logical_points, double y_logical_points);
 /* ABI 7: 0 present called (not scanout), 1 input, 2 no drawable, 3 GPU full, -1 error.
    A missing layout after an anchor reports 2 so the owner retries readiness. */

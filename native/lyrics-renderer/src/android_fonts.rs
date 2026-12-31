@@ -121,9 +121,8 @@ mod tests {
         let mut ttc = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x02".to_vec();
         ttc.resize(20, 0);
         for (index, bytes) in [
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf")
-                .as_slice(),
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf").as_slice(),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf").as_slice(),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf").as_slice(),
         ]
         .into_iter()
         .enumerate()
@@ -157,7 +156,7 @@ mod tests {
         assert_eq!(indexes, [0, 1]);
         let stack = family_stack(&mut context, "'Missing primary'");
         assert!(stack.starts_with("'Missing primary', "));
-        assert!(stack.contains("'SF Pro Display'"));
+        assert!(stack.contains("'Inter Display'"));
         let mut layouts = parley::LayoutContext::new();
         let layout = crate::scene::shape(
             "available Latin",
@@ -198,7 +197,7 @@ mod tests {
         std::fs::copy(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"
+                "/../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"
             ),
             vendor.join("fonts/available.otf"),
         )
@@ -213,7 +212,7 @@ mod tests {
                 ..Default::default()
             });
         context.collection.load_fonts_from_paths(paths);
-        assert!(family_stack(&mut context, "sans-serif").contains("'SF Pro Display'"));
+        assert!(family_stack(&mut context, "sans-serif").contains("'Inter Display'"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

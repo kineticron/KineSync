@@ -172,7 +172,7 @@ function createRustLyricsGesture({
           return;
         }
         if (current.longPressed || index === -1) return;
-        if (index <= -2 && index >= -4) {
+        if (index <= -2 && index >= -5) {
           onUserInteraction();
           onFooterPress(index);
           return;

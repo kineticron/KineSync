@@ -142,9 +142,9 @@ export const NativeSkiaVoice = memo(function NativeSkiaVoice({ voice, position, 
       const layoutStart = __DEV__ ? arrivalNow(trace.handle) : undefined;
       const paragraphStyle = { textAlign: right ? TextAlign.Right : TextAlign.Left,
         strutStyle: { strutEnabled: true, forceStrutHeight: true, halfLeading: true,
-          fontFamilies: ['SF Pro Display'], fontSize,
+          fontFamilies: ['KineSync Lyrics'], fontSize,
           fontStyle: { weight: background ? spicy ? 500 : 800 : staticLyrics ? 600 : spicy ? 700 : 800 }, heightMultiplier: lineHeight / fontSize },
-        textStyle: { fontFamilies: ['SF Pro Display'], fontSize,
+        textStyle: { fontFamilies: ['KineSync Lyrics'], fontSize,
           fontStyle: { weight: background ? spicy ? 500 : 800 : staticLyrics ? 600 : spicy ? 700 : 800 }, color: Skia.Color('white'),
           heightMultiplier: lineHeight / fontSize, halfLeading: true, letterSpacing: staticLyrics ? 0.15 : 0 } };
       let text = staticLyrics ? voiceWords.map(w => w.text).join('') : voicePaintText;
@@ -217,7 +217,7 @@ export const NativeSkiaVoice = memo(function NativeSkiaVoice({ voice, position, 
     const leading = spicy ? fontSize * (background ? 16 / (32 * 1.05 * 0.75) : 18 / (32 * 1.05)) : size * 1.5;
     if (__DEV__) arrivalCounter(trace.handle, 'paragraphBuilds');
     const paragraph = Skia.ParagraphBuilder.Make({ textAlign: right ? TextAlign.Right : TextAlign.Left,
-      textStyle: { fontFamilies: ['SF Pro Display'], fontSize: size, fontStyle: { weight: spicy ? 500 : 700 },
+      textStyle: { fontFamilies: ['KineSync Lyrics'], fontSize: size, fontStyle: { weight: spicy ? 500 : 700 },
         heightMultiplier: leading / size, halfLeading: true, color: Skia.Color('rgba(255,255,255,0.3)') } }, fonts)
       .addText(translation).build();
     paragraph.layout(Math.max(1, textWidth - (spicy ? 4 : 0)));

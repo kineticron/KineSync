@@ -52,7 +52,12 @@ fn lines(credits: &Credits) -> Vec<(String, usize)> {
     let Some(attribution) = &credits.attribution else {
         return result;
     };
-    if let Some(provider) = attribution.provider.as_deref().filter(|v| !v.is_empty()) {
+    if let Some(provider) = attribution
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         let label = "Provided By: ";
         result.push((format!("{label}{provider}"), label.len()));
     }
@@ -96,14 +101,14 @@ pub(crate) fn build(
     let x = block_left + PADDING_HORIZONTAL * dpr;
     let size = FONT_SIZE * dpr;
     let leading = LINE_HEIGHT * dpr;
-    let mut layouts = LayoutContext::<()>::new();
+    let mut layouts = LayoutContext::<bool>::new();
     let mut scene = Scene::new();
     let mut cursor = 0.0;
     let mut profiles = Vec::new();
     for (text, bold) in rows {
         let mut builder = layouts.ranged_builder(&mut fonts.context, &text, 1.0, true);
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            "'SF Pro Display', sans-serif".into(),
+            crate::typography::PRIMARY_STACK.into(),
         )));
         builder.push_default(StyleProperty::FontSize(size as f32));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(600.0)));
@@ -112,6 +117,11 @@ pub(crate) fn build(
         )));
         if bold > 0 {
             builder.push(StyleProperty::FontWeight(FontWeight::new(800.0)), 0..bold);
+        }
+        // Keep the original label. Mark the provider span in the same layout
+        // that draws it so wrapping, alignment and fallback fonts agree.
+        if text.eq_ignore_ascii_case("Provided By: lrc.red") {
+            builder.push(StyleProperty::Brush(true), bold..text.len());
         }
         let mut layout = builder.build(&text);
         layout.break_all_lines(Some(block_width as f32));
@@ -126,6 +136,22 @@ pub(crate) fn build(
         for line in layout.lines() {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    if gr.style().brush {
+                        let left = f64::from(gr.offset());
+                        let right = left + f64::from(gr.advance());
+                        let metrics = line.metrics();
+                        let top = cursor + f64::from(metrics.block_min_coord);
+                        let bottom = cursor + f64::from(metrics.block_max_coord);
+                        profiles.push((Rect::new(left, top, right, bottom), -6));
+                        let y = cursor + f64::from(gr.baseline()) + 2.0 * dpr;
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(255, 255, 255, 185),
+                            None,
+                            &Rect::new(left, y, right, y + dpr),
+                        );
+                    }
                     let run = gr.run();
                     let glyphs: Vec<Glyph> = gr
                         .positioned_glyphs()
@@ -274,7 +300,7 @@ pub(crate) fn empty_scene(
     ] {
         let mut builder = context.ranged_builder(&mut fonts.context, text, 1.0, true);
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            "'SF Pro Display', sans-serif".into(),
+            crate::typography::PRIMARY_STACK.into(),
         )));
         builder.push_default(StyleProperty::FontSize((size * dpr) as f32));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(weight)));
@@ -321,4 +347,53 @@ pub(crate) fn empty_scene(
         y += f64::from(layout.height());
     }
     scene
+}
+
+#[test]
+fn provider_link_is_limited_to_shaped_name() {
+    use crate::{live::Attribution, typography::Style};
+    let mut fonts = Fonts::default();
+    fonts
+        .register(
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
+        )
+        .unwrap();
+    for style in [Style::Amll, Style::Spicy] {
+        for (width, landscape) in [(1080, false), (400, false), (1800, true)] {
+            let settings = Settings {
+                style,
+                landscape,
+                font_scale: 1.0,
+            };
+            let mut credits = Credits {
+                songwriters: vec!["Writer".into()],
+                attribution: Some(Attribution {
+                    provider: Some("lrc.red".into()),
+                    ..Default::default()
+                }),
+            };
+            assert_eq!(
+                lines(&credits)[1],
+                ("Provided By: lrc.red".into(), "Provided By: ".len())
+            );
+            let footer = build(&credits, &settings, width, 2.0, &mut fonts).unwrap();
+            assert_eq!(footer.profiles.len(), 1);
+            let (rect, target) = footer.profiles[0];
+            assert_eq!(target, -6);
+            let x = footer.x + rect.center().x;
+            let y = rect.center().y;
+            assert_eq!(footer.hit_test(x, y, 2.0), -6);
+            assert_eq!(footer.hit_test(footer.x + rect.x0 - 1.0, y, 2.0), -2);
+            assert_eq!(footer.hit_test(footer.x + rect.x1 + 1.0, y, 2.0), -2);
+            assert_eq!(footer.hit_test(x, 10.0, 2.0), -2);
+            credits.attribution.as_mut().unwrap().provider = Some("Other".into());
+            assert!(
+                build(&credits, &settings, width, 2.0, &mut fonts)
+                    .unwrap()
+                    .profiles
+                    .is_empty()
+            );
+        }
+    }
 }

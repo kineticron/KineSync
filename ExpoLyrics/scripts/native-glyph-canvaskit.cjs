@@ -7,29 +7,32 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 async function captureGlyphParagraph(fallbackPath) {
-  assert.ok(fallbackPath, 'Pass a system-like text fallback font containing U+2661');
+  assert.ok(fallbackPath, 'Pass a system-like text fallback font containing U+2763');
   const ck = await require('canvaskit-wasm')({
     locateFile: file => path.join(path.dirname(require.resolve('canvaskit-wasm')), file),
   });
-  const primaryData = fs.readFileSync(path.join(__dirname, '../assets/fonts/SF-Pro-Display-Bold.otf'));
+  const primaryData = fs.readFileSync(path.join(__dirname, '../assets/fonts/InterDisplay-Bold.otf'));
   const fallbackData = fs.readFileSync(fallbackPath);
   const primary = ck.Typeface.MakeTypefaceFromData(primaryData);
   const fallback = ck.Typeface.MakeTypefaceFromData(fallbackData);
-  assert.equal(primary.getGlyphIDs('♡')[0], 0, 'The heart must actually fall back');
-  assert.notEqual(fallback.getGlyphIDs('♡')[0], 0, 'Fallback must have the heart glyph');
+  // Inter includes the original white heart. Keep its recorded regression
+  // and exercise actual fallback here with a missing heart exclamation.
+  assert.notEqual(primary.getGlyphIDs('♡')[0], 0);
+  assert.equal(primary.getGlyphIDs('❣')[0], 0, 'The heart must actually fall back');
+  assert.notEqual(fallback.getGlyphIDs('❣')[0], 0, 'Fallback must have the heart glyph');
   const provider = ck.TypefaceFontProvider.Make();
-  provider.registerFont(primaryData, 'SF Pro Display');
+  provider.registerFont(primaryData, 'Inter Display');
   provider.registerFont(fallbackData, 'System-like symbols');
   const fontSize = 33.6;
   const fontStyle = { weight: ck.FontWeight.Bold };
   const builder = ck.ParagraphBuilder.MakeFromFontProvider(new ck.ParagraphStyle({
     textAlign: ck.TextAlign.Left,
     strutStyle: { strutEnabled: true, forceStrutHeight: true, halfLeading: true,
-      fontFamilies: ['SF Pro Display'], fontSize, fontStyle, heightMultiplier: 1.5 },
-    textStyle: { fontFamilies: ['SF Pro Display', 'System-like symbols'], fontSize, fontStyle,
+      fontFamilies: ['Inter Display'], fontSize, fontStyle, heightMultiplier: 1.5 },
+    textStyle: { fontFamilies: ['Inter Display', 'System-like symbols'], fontSize, fontStyle,
       color: ck.WHITE, heightMultiplier: 1.5, halfLeading: true },
   }), provider);
-  const text = '♡ yeah, i, i, i';
+  const text = '❣ yeah, i, i, i';
   builder.addText(text);
   const paragraph = builder.build();
   paragraph.layout(360);
@@ -48,13 +51,14 @@ async function captureGlyphParagraph(fallbackPath) {
     font.delete();
     return result;
   }));
+  const digest = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
   const result = {
-    provenance: { canvaskit: require('canvaskit-wasm/package.json').version,
-      primary: 'assets/fonts/SF-Pro-Display-Bold.otf', fallback: path.basename(fallbackPath),
+    provenance: { primarySha256: digest(primaryData), fallbackSha256: digest(fallbackData), canvaskit: require('canvaskit-wasm/package.json').version,
+      primary: 'assets/fonts/InterDisplay-Bold.otf', fallback: path.basename(fallbackPath),
       fontSize, heightMultiplier: 1.5, width: 360,
       note: 'Real CanvasKit geometry with an explicit text fallback, not an iPhone capture.' },
-    text, syllable: { text: '♡ yeah,', start: 48014, end: 48366, offset: 0, emphasized: false,
-      letters: Array.from('♡ yeah,') },
+    text, syllable: { text: '❣ yeah,', start: 48014, end: 48366, offset: 0, emphasized: false,
+      letters: Array.from('❣ yeah,') },
     rects: range(0, 7), letters: Array.from({ length: 7 }, (_, i) => range(i, i + 1)),
     lines: paragraph.getLineMetrics(), runs,
   };

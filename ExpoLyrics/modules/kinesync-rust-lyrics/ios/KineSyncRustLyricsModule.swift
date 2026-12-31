@@ -408,13 +408,81 @@ private final class RustOwner: @unchecked Sendable {
     let url = [Bundle.main, Bundle(for: KineSyncRustLyricsModule.self)].compactMap { $0.url(forResource: "KineSyncLyricsFonts", withExtension: "bundle") }.first
     return url.flatMap { Bundle(url: $0) }
   }()
-  private static let fontBytes: (Data, Data)? = {
-    guard let bundle = fontBundle,
-          let regular = bundle.url(forResource: "SF-Pro-Display-Regular", withExtension: "otf"),
-          let bold = bundle.url(forResource: "SF-Pro-Display-Bold", withExtension: "otf"),
-          let regularData = try? Data(contentsOf: regular), let boldData = try? Data(contentsOf: bold) else { return nil }
-    return (regularData, boldData)
-  }()
+  // Accessed only on the shared serial renderer worker. Cache successful
+  // installations, so a transient CoreText failure never poisons later owners.
+  private static var installedFaces: (Data, Data)?
+
+  // CoreText can return a hidden face, a collection member or a variable font.
+  // Export only the selected member. Keep fvar/avar and the outline variation
+  // tables so Parley can select the requested weights from a shared face.
+  private static func systemFace(_ type: CTFontUIFontType) -> Data? {
+    guard let font = CTFontCreateUIFontForLanguage(type, 16, nil) else { return nil }
+    if let face = standaloneFace(font) { return face }
+    // A standalone sfnt can also be used if the platform denies table access.
+    let descriptor = CTFontCopyFontDescriptor(font)
+    let url = (CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL)
+      ?? (CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute) as? URL)
+    guard let url, url.isFileURL,
+          let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+          !data.isEmpty, data.count <= 16_000_000,
+          !data.starts(with: "ttcf".utf8) else { return nil }
+    return data
+  }
+
+  private static func standaloneFace(_ font: CTFont) -> Data? {
+    guard let available = CTFontCopyAvailableTables(font, []) else { return nil }
+    // CTFontCopyAvailableTables stores raw integer tags, not CFNumbers.
+    let tags = (0..<CFArrayGetCount(available)).map {
+      UInt32(truncatingIfNeeded: UInt(bitPattern: CFArrayGetValueAtIndex(available, $0)))
+    }.filter { $0 != 0x44534947 }.sorted() // DSIG is invalid after repacking.
+    let count = tags.count
+    guard (1...4095).contains(count), tags.contains(0x68656164) else { return nil }
+    func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+      var word = value.bigEndian
+      withUnsafeBytes(of: &word) { data.append(contentsOf: $0) }
+    }
+    func checksum(_ data: Data) -> UInt32 {
+      data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+        var sum: UInt32 = 0
+        for offset in stride(from: 0, to: bytes.count, by: 4) {
+          sum &+= UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        }
+        return sum
+      }
+    }
+    let cff = tags.contains(0x43464620) || tags.contains(0x43464632)
+    var directory = Data()
+    let selector = Int.bitWidth - 1 - count.leadingZeroBitCount
+    let searchRange = 16 << selector
+    append(UInt32(cff ? 0x4F54544F : 0x00010000), to: &directory)
+    for field in [count, searchRange, selector, 16 * count - searchRange] {
+      append(UInt16(field), to: &directory)
+    }
+    var body = Data()
+    var adjustment = 0
+    for tag in tags {
+      guard let bytes = CTFontCopyTable(font, tag, []) else { return nil }
+      var table = bytes as Data
+      let length = table.count
+      let offset = 12 + 16 * count + body.count
+      guard length <= 16_000_000 - offset - ((4 - length % 4) % 4) else { return nil }
+      if tag == 0x68656164 {
+        guard length >= 12 else { return nil }
+        adjustment = offset + 8
+        table.replaceSubrange(8..<12, with: [UInt8](repeating: 0, count: 4))
+      }
+      while table.count % 4 != 0 { table.append(0) }
+      for word in [tag, checksum(table), UInt32(offset), UInt32(length)] {
+        append(word, to: &directory)
+      }
+      body.append(table)
+    }
+    directory.append(body)
+    var value = (UInt32(0xB1B0AFBA) &- checksum(directory)).bigEndian
+    withUnsafeBytes(of: &value) { directory.replaceSubrange(adjustment..<(adjustment + 4), with: $0) }
+    return directory
+  }
+
   // Register the bundled Simplified Chinese fallback before Fontique's CoreText
   // scan runs in kr_create. The fonts are process scoped and already loaded from
   // KineSyncLyricsFonts.bundle, so this adds no per-frame work or network access.
@@ -435,14 +503,18 @@ private final class RustOwner: @unchecked Sendable {
     return ready
   }
   private func installFonts() -> Bool {
-    guard let (regular, bold) = Self.fontBytes else {
-      failed = true; emit(["state": "error", "message": "Bundled Rust lyric fonts unavailable; rebuild with KineSyncLyricsFonts.bundle"]); return false
+    let faces = Self.installedFaces ?? Self.systemFace(.system).flatMap { regular in
+      Self.systemFace(.emphasizedSystem).map { (regular, $0) }
+    }
+    guard let (regular, bold) = faces else {
+      failed = true; emit(["state": "error", "message": "System San Francisco font unavailable via CoreText"]); return false
     }
     let result = regular.withUnsafeBytes { r in bold.withUnsafeBytes { b in
       kr_set_fonts(handle, r.baseAddress!.assumingMemoryBound(to: UInt8.self), r.count,
                    b.baseAddress!.assumingMemoryBound(to: UInt8.self), b.count)
     } }
     if result < 0 { failure(); return false }
+    Self.installedFaces = (regular, bold)
     return true
   }
   #if DEBUG
@@ -687,7 +759,7 @@ private final class RustOwner: @unchecked Sendable {
     let width = UInt32(min(8192, ceil(size.width * scale)))
     let height = UInt32(min(8192, ceil(size.height * scale)))
     if self.handle == 0 {
-      guard kr_abi_version() == 12 else { self.failed = true; self.emit(["state": "error", "message": "Rust ABI mismatch"]); return }
+      guard kr_abi_version() == 13 else { self.failed = true; self.emit(["state": "error", "message": "Rust ABI mismatch"]); return }
       guard Self.registerBundledCJKFonts() else {
         self.failed = true
         self.emit(["state": "error", "message": "Bundled CJK lyric font unavailable; rebuild with KineSyncLyricsFonts.bundle"])
@@ -1704,7 +1776,8 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
         promise.resolve(Int32(-1)); return
       }
       if index == -5, self.renderEpoch != nil { promise.resolve(["unavailable": true]) }
-      else { promise.resolve(index) }
+      else if index == -6 { promise.resolve(Int32(-5)) }
+      else { promise.resolve(index == -5 ? Int32(-1) : index) }
     }
   }
   private func refresh() {

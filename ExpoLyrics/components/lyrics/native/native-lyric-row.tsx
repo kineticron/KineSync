@@ -1,7 +1,7 @@
 import { NativeBlurGeometryContext } from './native-shared-blur';
 import { NativeDevelopmentVoice } from './native-fast-voice';
 import React, { memo, useContext, useEffect, useMemo } from 'react';
-import { StyleSheet, Text, View, type TextStyle } from 'react-native';
+import { Platform, StyleSheet, Text, View, type TextStyle } from 'react-native';
 import { Pressable } from 'react-native-gesture-handler';
 import MaskedView from '@react-native-masked-view/masked-view';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -59,7 +59,7 @@ const NativeVoiceView = memo(function NativeVoiceView({ voice, position, fontSiz
   const { getMappingKey } = useMappingHelper();
   const lineMotion = useReferenceLineMotion(rowActive, !spicy && !staticLyrics, background, !spicy && playing);
   const voiceStyle = useAnimatedStyle(() => ({ transform: [{ scale: spicy || staticLyrics || background ? 1 : lineMotion.value.scale }], transformOrigin: right ? 'right center' : 'left center' }));
-  const textStyle = useMemo<TextStyle>(() => ({ color: '#fff', fontSize, lineHeight, fontFamily: background ? 'KineSync-SF-Regular' : 'KineSync-SF-Bold',
+  const textStyle = useMemo<TextStyle>(() => ({ color: '#fff', fontSize, lineHeight, fontFamily: Platform.OS === 'ios' ? 'System' : background ? 'KineSync-Inter-Regular' : 'KineSync-Inter-Bold',
     fontWeight: background ? '500' : staticLyrics ? '600' : '800', includeFontPadding: false,
     letterSpacing: staticLyrics ? 0.15 : 0, textAlign: right ? 'right' : 'left',
     ...(staticLyrics && background ? { color: 'rgba(255,255,255,0.78)' } : {}) }), [background, fontSize, lineHeight, right, staticLyrics]);
@@ -139,7 +139,7 @@ const styles = StyleSheet.create({
   word: { maxWidth: '100%', overflow: 'hidden' },
   fill: { ...StyleSheet.absoluteFill }, clip: { overflow: 'hidden' },
   unsung: { color: 'rgba(255,255,255,0.35)' },
-  background: { marginTop: 3 }, translation: { fontFamily: 'KineSync-SF-Regular', color: 'rgba(255,255,255,0.65)', marginTop: 4, fontWeight: '500', includeFontPadding: false },
+  background: { marginTop: 3 }, translation: { fontFamily: Platform.OS === 'ios' ? 'System' : 'KineSync-Inter-Regular', color: 'rgba(255,255,255,0.65)', marginTop: 4, fontWeight: '500', includeFontPadding: false },
   staticRow: { paddingTop: 0, paddingBottom: 14 }, staticLane: { maxWidth: 300 }, staticBackground: { marginTop: 5 },
   selected: { backgroundColor: 'rgba(255,255,255,0.13)' },
 });

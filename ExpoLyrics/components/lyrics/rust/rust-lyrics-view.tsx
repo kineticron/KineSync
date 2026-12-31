@@ -1,3 +1,4 @@
+import { openLrcRed } from '@/lib/lrc-red-link';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AccessibilityInfo, Alert, AppState, DevSettings, Linking, PanResponder, Platform, Share, StyleSheet, Text, View, useWindowDimensions, type ViewProps } from 'react-native';
 import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modules-core';
@@ -130,7 +131,7 @@ function loadNative(): { api: NativeApi | null; view: React.ComponentType<Props>
   if (Platform.OS !== 'ios' && Platform.OS !== 'android') return { api: null, view: null, error: 'Rust native surfaces require iOS or Android' };
   try {
     const api = requireOptionalNativeModule<NativeApi>('KineSyncRustLyrics');
-    if (!api || api.abiVersion() !== 12) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
+    if (!api || api.abiVersion() !== 13) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
     return { api, view: requireNativeViewManager<Props>('KineSyncRustLyrics'), error: '' };
   } catch (error) { return { api: null, view: null, error: `Rust module unavailable: ${String(error)}` }; }
 }
@@ -213,12 +214,12 @@ const emptyScrubPreview: ScrubPreviewSource = {
 };
 
 export const RustLyricsView = memo(function RustLyricsView({ active, deferPlaybackAnchors = false, albumWakeID = null, onAlbumWakeReady, onWakeDrawSupported, previewPositionMs: seekPreviewPositionMs, previewPositionSource, tapToSeekEnabled, shouldRevealTap, onRevealOwnershipChange, autoFollowEnabled, resumeAutoFollowSignal, onLinePress, onLineLongPress, onAutoFollowChange, onCreditsTimestampPress, onUserInteraction,
-  theme, onDemoPresented, demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
+  theme, onDemoPresented, demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, cardPreview = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
   active: boolean; deferPlaybackAnchors?: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
   albumWakeID?: number | null; onAlbumWakeReady?: (wakeID: number) => void; onWakeDrawSupported?: (supported: boolean) => void;
   theme?: {highlight: string; size: number; surrounding: number};
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
-  demoInteractive?: boolean;
+  demoInteractive?: boolean; cardPreview?: boolean;
   onDemoPresented?: (presented: boolean) => void;
   fontScale?: number; showTranslatedText?: boolean;
   shouldRevealTap?: (pageY: number) => boolean;
@@ -287,7 +288,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   const style = usePlaybackValue(useFallbackPlayback, demoStyle, state => state.lyricsStyle);
   const showTranslation = usePlaybackValue(useFallbackPlayback, showTranslatedText ?? true, state => state.showTranslatedText);
   const window = useWindowDimensions();
-  const landscape = window.width > window.height;
+  const landscape = !(isDemo && cardPreview) && window.width > window.height;
   const fontScale = ((isDemo ? demoFontScale : undefined) ?? (landscape ? LANDSCAPE_FONT_SCALE : 1)) * ((theme?.size ?? 100) / 100);
   const highlight = theme?.highlight;
   const level = theme?.surrounding;
@@ -428,7 +429,13 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
         if (!isCurrent()) return;
         const value = latest.current;
         if (target === -2) value.onCreditsTimestampPress?.(Math.max(0, ...value.lyrics.map(line => line.lineEndTime)));
-        else {
+        else if (target === -5) {
+          const attribution = value.metadata?.attribution;
+          const provider = attribution?.provider?.trim().toLowerCase() ?? '';
+          if (provider === 'lrc.red') {
+            void openLrcRed(attribution?.url, destination => Linking.openURL(destination));
+          }
+        } else {
           const profile = target === -3 ? value.metadata?.attribution?.maker : value.metadata?.attribution?.uploader;
           if (profile?.url && /^https:\/\//i.test(profile.url)) void Linking.openURL(profile.url).catch(() => {});
         }
@@ -714,7 +721,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   }
   if (showStaticLyrics) {
     const staticLyrics = <StaticLyricsView key={trackId} lines={rawLyrics} fontScale={fontScale} landscape={landscape}
-      showTranslation={showTranslation} credits={credits} interactive={interactive}
+      showTranslation={showTranslation} credits={credits} providerUrl={metadata?.attribution?.url} interactive={interactive}
       shouldRevealTap={shouldRevealTap} onUserInteraction={onUserInteraction} />;
     const content = debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
     return renderContainer ? renderContainer(content, false) : content;

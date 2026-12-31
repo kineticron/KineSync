@@ -35,6 +35,7 @@ function harness(style,list,options={}){
  const arrivalContextModule=options.arrivalContextFactory?.(react,state)??options.arrivalContextModule;
  const modules={react,
   '@/lib/lyrics-arrival-context':arrivalContextModule??{LyricsArrivalContext:{Provider:'TraceProvider'},LyricsArrivalCommit:'TraceCommit',useArrivalGeometry:()=>({}),useArrivalIdentity:()=>({handle:undefined,identity:{id:0},context:{},producers:{}})},
+  '@/lib/lrc-red-link': require('../lib/lrc-red-link.js'),
   '@/lib/fast-lyric-loading': { useFastLyricLoading: () => false },
   'expo-blur': { BlurTargetView: 'BlurTargetView' },
   './native-shared-blur': { NativeSharedBlur: 'NativeSharedBlur', NativeSharedBlurContext: { Provider: 'SharedBlurProvider' }, NativeBlurGeometryContext: { Provider: 'BlurGeometryProvider' }, SHARED_BLUR_PROFILES: {}, hasBlurGeometry: () => false },
@@ -42,7 +43,7 @@ function harness(style,list,options={}){
   './simple-amll-motion': { createSimpleScrollState: () => ({ rows: {}, cells: {}, segments: [], awake: false, dirty: false, command: null }), composeSimpleRegistry: () => ({}) },
   '@/lib/lyrics-arrival-trace':arrivalContextModule??{},
   '@/lib/native-clock-diagnostics':{emitNativeClockDiagnostic(){}},
-  'react-native':{AppState:{currentState:'active',addEventListener:()=>({remove(){}})},FlatList:'FlatList',Linking:{openURL(){}},Pressable:'Pressable',StyleSheet:{create:x=>x},Text:'Text',View:'View'},
+  'react-native':{AppState:{currentState:'active',addEventListener:()=>({remove(){}})},FlatList:'FlatList',Linking:{async openURL(url){options.onOpen?.(url);}},Pressable:'Pressable',StyleSheet:{create:x=>x},Text:'Text',View:'View'},
   'expo-image':{Image:'Image'},'@shopify/flash-list':{FlashList:'FlashList'},
   'react-native-reanimated':{
    useAnimatedReaction(prepare,react){reactions.push({prepare,react});},
@@ -68,11 +69,28 @@ function harness(style,list,options={}){
  function content(){find(tree,list==='flash'?'FlashList':'FlatList').props.onContentSizeChange();}
  function viewport(width=400){tree.props.onLayout({nativeEvent:{layout:{width,height:800}}});render();}
  render();viewport();content();
- return {state,commands,render,content,viewport,hookCalls,treeSnapshot:()=>tree,
+ return {footer:()=>find(tree,list==='flash'?'FlashList':'FlatList').props.ListFooterComponent,
+  state,commands,render,content,viewport,hookCalls,treeSnapshot:()=>tree,
   snapshot:()=>reactions[0].prepare(), react:previous=>reactions[0].react(reactions[0].prepare(),previous),
   cue(time,seek=false){const before=reactions[0].prepare();position.value=time;running.value=true;if(seek)seekVersion.value++;render();const after=reactions[0].prepare();reactions[0].react(after,before);},setY:value=>{measuredY=value;},row:()=>find(tree,list==='flash'?'FlashList':'FlatList').props.data[0],drag:()=>find(tree,list==='flash'?'FlashList':'FlatList').props.onScrollBeginDrag()};
 }
 if(require.main===module){
+for (const style of ['amll', 'spicy']) {
+ const opened = [];
+ const h = harness(style, 'flat', { onOpen: url => opened.push(url) });
+ for (const url of ['https://lrc.red/s/ZZA0P2622376', 'https://lrc.red.evil/s/X']) {
+  h.state.lyricsMetadata = { attribution: { provider: 'lrc.red', url } };
+  h.render();
+  const credit = h.footer().props.children.find(n => n?.props?.children?.[0]?.props?.children === 'Provided By: ');
+  const link = credit.props.children[1];
+  assert.equal(link.props.accessibilityRole, 'link');
+  assert.equal(link.props.children, 'lrc.red');
+  let stopped = false;
+  link.props.onPress({stopPropagation() { stopped = true; }});
+  assert.equal(stopped, true);
+ }
+ assert.deepEqual(opened, ['https://lrc.red/s/ZZA0P2622376', 'https://lrc.red']);
+}
 for(const style of ['amll','spicy'])for(const list of ['flash','flat']){
  const h=harness(style,list),before=h.commands.length,row=h.row(),oldCue=h.snapshot();
  h.state.lyrics=clone(h.state.lyrics);h.state.lyrics[0].translatedText='late translation';h.render();

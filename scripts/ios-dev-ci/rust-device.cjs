@@ -55,10 +55,16 @@ function inspectFonts(app, sourceRoot = path.resolve(__dirname, '../..')) {
   walk(app);
   if (bundles.length !== 1) throw new Error('Expected exactly one packaged Rust font bundle');
   const files = {};
-  for (const name of ['SF-Pro-Display-Regular.otf', 'SF-Pro-Display-Bold.otf']) {
+  const resources = ['NotoSansCJKsc-Regular.otf', 'NotoSansCJKsc-Bold.otf', 'NotoSansCJK-LICENSE.txt'];
+  for (const name of fs.readdirSync(bundles[0], { recursive: true })) {
+    if (/\.(?:otf|ttf|ttc|otc)$/i.test(name) && !resources.includes(name)) {
+      throw new Error(`Unexpected packaged Rust font ${name}`);
+    }
+  }
+  for (const name of resources) {
     const file = path.join(bundles[0], name);
     if (!fs.existsSync(file) || !fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink()) throw new Error(`Missing packaged Rust font ${name}`);
-    const expected = hash(path.join(sourceRoot, 'ExpoLyrics/assets/fonts', name));
+    const expected = hash(path.join(sourceRoot, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/Fonts', name));
     if (hash(file) !== expected) throw new Error(`Packaged Rust font digest mismatch: ${name}`);
     files[path.relative(app, file)] = expected;
   }

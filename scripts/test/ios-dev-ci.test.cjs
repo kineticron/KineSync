@@ -425,7 +425,7 @@ else if(process.argv.includes('nm')) console.log(process.env.TEST_NM || '');
   process.env.TEST_NM = '0000 T _unrelated';
   assert.throws(() => prove({ app, executable: 'Final', linkMap: map, ios, evidence }), /Final app Mach-O/);
   process.env.TEST_NM = symbols.map(symbol => `0000 T _${symbol}`).join('\n');
-  for (const name of ['SF-Pro-Display-Regular.otf', 'SF-Pro-Display-Bold.otf']) put(app, 'KineSyncLyricsFonts.bundle/' + name, fs.readFileSync(path.join(repo, 'ExpoLyrics/assets/fonts', name)));
+  for (const name of ['NotoSansCJKsc-Regular.otf', 'NotoSansCJKsc-Bold.otf', 'NotoSansCJK-LICENSE.txt']) put(app, 'KineSyncLyricsFonts.bundle/' + name, fs.readFileSync(path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/Fonts', name)));
   const report = prove({ app, executable: 'Final', linkMap: map, ios, evidence });
   assert.equal(Object.keys(report.symbols).length, symbols.length);
   const flat = sources => ({ version: 3, sources, names: [], mappings: '' });
@@ -850,15 +850,15 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
   assert.match(header, /uint32_t capabilities, animating/);
 });
 
-test('ABI 12 C layout and both native-client guards reject incompatible clients', () => {
+test('ABI 13 C layout and both native-client guards reject incompatible clients', () => {
   const view = fs.readFileSync(path.join(repo, 'ExpoLyrics/components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
   const condition = view.match(/if \((!api \|\| api.abiVersion\(\) !== \d+)\)/)[1];
   const rejects = new Function('api', `return ${condition}`);
   assert.equal(rejects(null), true);
-  for (const version of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) assert.equal(rejects({ abiVersion: () => version }), true);
-  assert.equal(rejects({ abiVersion: () => 12 }), false);
+  for (const version of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) assert.equal(rejects({ abiVersion: () => version }), true);
+  assert.equal(rejects({ abiVersion: () => 13 }), false);
   const swift = fs.readFileSync(path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
-  assert.match(swift, /guard kr_abi_version\(\) == 12 else/);
+  assert.match(swift, /guard kr_abi_version\(\) == 13 else/);
   assert.match(swift, /AsyncFunction\("scrollBy"\)/);
   assert.match(swift, /AsyncFunction\("hitTest"\)/);
   assert.match(swift, /kr_scroll_by\(self\.handle, dy\)/);
@@ -867,11 +867,11 @@ test('ABI 12 C layout and both native-client guards reject incompatible clients'
   assert.match(swift, /kr_fling\(self\.handle, velocity, nativeMs\)/);
   assert.match(swift, /kr_hit_test\(self\.handle, x, y\)/);
   const androidOwner = fs.readFileSync(path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/RustOwner.kt'), 'utf8');
-  assert.match(androidOwner, /RustBridge.abiVersion\(\) != 12/);
+  assert.match(androidOwner, /RustBridge.abiVersion\(\) != 13/);
   assert.match(androidOwner, /RustBridge.hitTest\(handle, x, y\)/);
   const result = spawnSync('cc', ['-std=c11', '-x', 'c', '-fsyntax-only', '-I', path.join(repo, 'native/lyrics-renderer/include'), '-'], {
     encoding: 'utf8', input: `#include "KineSyncLyrics.h"
-_Static_assert(sizeof(KRMetrics) == 168, "ABI 12 metrics size");
+_Static_assert(sizeof(KRMetrics) == 168, "ABI 13 metrics size");
 _Static_assert(offsetof(KRMetrics, capabilities) == 80, "capability offset");
 _Static_assert(offsetof(KRMetrics, acquire_ms) == 88, "acquire offset");
 _Static_assert(offsetof(KRMetrics, completed) == 120, "completion offset");
@@ -900,10 +900,8 @@ test('local pod font resources match CocoaPods descendant inventory and resolve 
   assert.ok(declaration, 'expected an explicit font resource bundle');
   const resources = [...declaration[1].matchAll(/'([^']+)'/g)].map(match => match[1]);
   const fonts = [
-    // The two SF faces remain relative symlinks to the tracked app assets.
-    { name: 'SF-Pro-Display-Regular.otf', symlink: true },
-    { name: 'SF-Pro-Display-Bold.otf', symlink: true },
-    // The bundled CJK fallback and its license are new regular files in the pod.
+    // CoreText supplies the system faces. Only CJK fallback fonts ship in the pod.
+    // The bundled CJK fallback and its license remain regular files in the pod.
     {
       name: 'NotoSansCJKsc-Regular.otf',
       symlink: false,
@@ -976,15 +974,35 @@ test('local pod font resources match CocoaPods descendant inventory and resolve 
 
 test('font resources invalidate native caches and packaged bytes fail closed', t => {
   const root=temp(t);fixture(root);const keys=()=>cacheKeys(root,identity,'fonts','refs/heads/rust-renderer-spike');
-  const before=keys();put(root,'ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf','changed');
+  const before=keys();put(root,'ExpoLyrics/assets/fonts/InterDisplay-Regular.otf','changed');
   const after=keys();assert.notEqual(before.derived,after.derived);assert.notEqual(before.lock,after.lock);assert.equal(before.prebuilt,after.prebuilt);
+  put(root,'ExpoLyrics/modules/kinesync-rust-lyrics/ios/Fonts/NotoSansCJKsc-Regular.otf','changed');
+  const noto=keys();
+  assert.notEqual(noto.derived,after.derived);
+  assert.notEqual(noto.lock,after.lock);
+  assert.equal(noto.prebuilt,after.prebuilt);
   const {inspectFonts}=require('../ios-dev-ci/rust-device.cjs');const app=path.join(root,'App.app');fs.mkdirSync(app);
   assert.throws(()=>inspectFonts(app),/exactly one/);
-  for(const name of ['SF-Pro-Display-Regular.otf','SF-Pro-Display-Bold.otf'])put(app,'KineSyncLyricsFonts.bundle/'+name,fs.readFileSync(path.join(repo,'ExpoLyrics/assets/fonts',name)));
-  assert.equal(Object.keys(inspectFonts(app)).length,2);
-  put(app,'KineSyncLyricsFonts.bundle/SF-Pro-Display-Bold.otf','bad');assert.throws(()=>inspectFonts(app),/digest mismatch/);
-  fs.unlinkSync(path.join(app,'KineSyncLyricsFonts.bundle/SF-Pro-Display-Bold.otf'));assert.throws(()=>inspectFonts(app),/Missing packaged/);
+  for(const name of ['NotoSansCJKsc-Regular.otf','NotoSansCJKsc-Bold.otf'])put(app,'KineSyncLyricsFonts.bundle/'+name,fs.readFileSync(path.join(repo,'ExpoLyrics/modules/kinesync-rust-lyrics/ios/Fonts',name)));
+  assert.throws(()=>inspectFonts(app),/Missing packaged Rust font NotoSansCJK-LICENSE/);
+  put(app,'KineSyncLyricsFonts.bundle/NotoSansCJK-LICENSE.txt',fs.readFileSync(path.join(repo,'ExpoLyrics/modules/kinesync-rust-lyrics/ios/Fonts/NotoSansCJK-LICENSE.txt')));
+  assert.equal(Object.keys(inspectFonts(app)).length,3);
+  put(app,'KineSyncLyricsFonts.bundle/extra/Latin.otf','unexpected');
+  assert.throws(()=>inspectFonts(app),/Unexpected packaged Rust font/);
+  fs.unlinkSync(path.join(app,'KineSyncLyricsFonts.bundle/extra/Latin.otf'));
+  put(app,'KineSyncLyricsFonts.bundle/NotoSansCJKsc-Bold.otf','bad');assert.throws(()=>inspectFonts(app),/digest mismatch/);
+  fs.unlinkSync(path.join(app,'KineSyncLyricsFonts.bundle/NotoSansCJKsc-Bold.otf'));assert.throws(()=>inspectFonts(app),/Missing packaged/);
   fs.mkdirSync(path.join(app,'Duplicate/KineSyncLyricsFonts.bundle'),{recursive:true});assert.throws(()=>inspectFonts(app),/exactly one/);
+});
+
+test('iOS CoreText font extraction avoids unavailable .excludeSynthetic option', () => {
+  const swift = fs.readFileSync(
+    path.join(repo, 'ExpoLyrics/modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'),
+    'utf8',
+  );
+  assert.doesNotMatch(swift, /\.excludeSynthetic\b|kCTFontTableOptionExcludeSynthetic\b/);
+  assert.match(swift, /CTFontCopyAvailableTables\s*\(\s*font\s*,\s*\[\s*\]\s*\)/);
+  assert.match(swift, /CTFontCopyTable\s*\(\s*font\s*,\s*tag\s*,\s*\[\s*\]\s*\)/);
 });
 
 test('device Rust uses release optimization without changing host dev profile', () => {

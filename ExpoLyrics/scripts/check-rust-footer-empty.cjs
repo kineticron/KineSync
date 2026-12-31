@@ -69,8 +69,9 @@ const imports = {
   'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: 'ios' }, AppState: {},
     StyleSheet: { create: x => x }, useWindowDimensions: () => ({ width: 390, height: 640 }),
     Linking: { openURL: url => { opened.push(url); return Promise.resolve(); } }, PanResponder: { create: handlers => ({ panHandlers: handlers }) } },
-  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 12, monotonicMs: () => 1000 }), requireNativeViewManager: () => 'NativeView' },
+  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 13, monotonicMs: () => 1000 }), requireNativeViewManager: () => 'NativeView' },
   '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), { getState: () => state, subscribe: subscribeStore }) },
+  '@/lib/lrc-red-link': require('../lib/lrc-red-link.js'),
   '@/lib/rust-lyrics-protocol': require('../lib/rust-lyrics-protocol.js'),
   '@/lib/rust-lyrics-preparation': prepared.exports,
   '@/lib/rust-lyrics-follow': require('../lib/rust-lyrics-follow.js'),
@@ -86,7 +87,7 @@ const imports = {
 const mod = { exports: {} };
 const staticView = { exports: {} };
 const requireStub = id => { assert.ok(imports[id], id); return imports[id]; };
-vm.runInNewContext(staticSource, { module: staticView, exports: staticView.exports, require: requireStub, Intl, performance });
+vm.runInNewContext(staticSource, { module: staticView, exports: staticView.exports, require: requireStub, Intl, performance, URL });
 imports['./static-lyrics-view'] = staticView.exports;
 vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: requireStub, process: { env: {} }, __DEV__: true, performance, console });
 function nodes(node) {
@@ -169,8 +170,8 @@ const failure = renderPortrait();
 assert.equal(failure[0].props.hasTimedNativeSurface, false, 'the error fallback keeps its exit');
 assert.ok(!failure.some(n => n.type === 'NativeView'), 'a native error removes the timed surface');
 
-async function tap(target, url) {
-  state = { ...initial, lyrics: [line], lyricsMetadata: { attribution: { maker: { username: 'maker', url }, uploader: { username: 'uploader', url } } } };
+async function tap(target, url, provider = undefined, songUrl = undefined) {
+  state = { ...initial, lyrics: [line], lyricsMetadata: { attribution: { provider, url: songUrl, maker: { username: 'maker', url }, uploader: { username: 'uploader', url } } } };
   const rendered = render();
   const view = rendered.find(n => n.type === 'NativeView');
   const packet = JSON.parse(view.props.trackJson);
@@ -205,6 +206,43 @@ async function tap(target, url) {
   await tap(-2, 'https://example.org/maker');
   assert.deepEqual(seek, [1000], 'footer seeks to max line end even with line tap-to-seek disabled');
   await tap(-1, 'https://example.org/maker');
+  assert.deepEqual(seek, [1000]);
+  const song = 'https://lrc.red/s/USABC1234567';
+  await tap(-5, 'https://example.org/maker', 'lrc.red', song);
+  await tap(-5, 'https://example.org/maker', 'lrc.red');
+  await tap(-5, 'https://example.org/maker', 'lrc.red', 'javascript:bad');
+  await tap(-5, 'https://example.org/maker', 'other', song);
+  assert.deepEqual(opened.slice(2), [song, 'https://lrc.red', 'https://lrc.red']);
+  assert.deepEqual(seek, [1000], 'provider link must not bubble to footer seek');
+  for (const url of ['https://other.example/s/X', 'https://lrc.red.evil.test/', 'https://lrc.red@evil.test',
+    'https://evil@lrc.red/', 'https://lrc.red:8443', 'https:///lrc.red', 'https://', 'http://lrc.red',
+    'https://lrc.red\\@example.org/', 'https://lrc.red/%xz', 'https://lrc.red/has space']) {
+    const count = opened.length;
+    await tap(-5, undefined, 'lrc.red', url);
+    assert.deepEqual(opened.slice(count), ['https://lrc.red'], url);
+  }
+  for (const [provider, url, expected] of [
+    ['lrc.red', song, [song]],
+    ['lrc.red', 'https://example.org', ['https://lrc.red']],
+    ['other', song, []],
+  ]) {
+    const before = opened.length;
+    const footer = nodes(plainView.type({ ...plainView.props, providerUrl: url, credits: { attribution: { provider } } }));
+    const links = footer.filter(n => n.props.accessibilityRole === 'link');
+    assert.equal(links.length, expected.length);
+    if (links.length) {
+      assert.equal(links[0].props.children, 'lrc.red');
+      assert.ok(footer.some(n => n.props.children?.[0] === 'Provided By: '));
+      links[0].props.onPress();
+    }
+    assert.deepEqual(opened.slice(before), expected);
+  }
+  const attempts = [];
+  const { openLrcRed } = require('../lib/lrc-red-link.js');
+  const reject = async url => { attempts.push(url); throw new Error('No browser'); };
+  await openLrcRed(song, reject);
+  await openLrcRed(null, reject);
+  assert.deepEqual(attempts, [song, 'https://lrc.red', 'https://lrc.red']);
   assert.deepEqual(seek, [1000]);
   const swift = fs.readFileSync(path.join(app, 'modules/kinesync-rust-lyrics/ios/KineSyncRustLyricsModule.swift'), 'utf8');
   const ffi = fs.readFileSync(path.join(app, '../native/lyrics-renderer/src/ffi.rs'), 'utf8');

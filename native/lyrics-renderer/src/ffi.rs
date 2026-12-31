@@ -274,7 +274,7 @@ fn dimensions(width: u32, height: u32, scale: f32) -> Result<(), String> {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kr_abi_version() -> u32 {
-    12
+    13
 }
 /// # Safety
 /// `layer` is a CAMetalLayer on iOS or ANativeWindow on Android.
@@ -419,6 +419,9 @@ pub unsafe extern "C" fn kr_set_fonts(
                 std::slice::from_raw_parts(bold, bold_len),
             )
         };
+        #[cfg(target_os = "ios")]
+        engine.fonts.register_system(regular, bold)?;
+        #[cfg(not(target_os = "ios"))]
         engine.fonts.register(regular, bold)?;
         Ok(0)
     })
@@ -1052,7 +1055,7 @@ pub extern "C" fn kr_fling(handle: u64, velocity: f64, native_ms: f64) -> i32 {
         Ok(if resume { 1 } else { 0 })
     })
 }
-/// Logical surface point to row index or ABI10 footer target from the shared layout.
+/// Logical surface point to row index or ABI13 footer target from the shared layout.
 #[unsafe(no_mangle)]
 pub extern "C" fn kr_hit_test(handle: u64, x: f64, y: f64) -> i32 {
     if !x.is_finite() || !y.is_finite() {
@@ -2405,8 +2408,8 @@ mod tests {
             let mut fonts = Fonts::default();
             fonts
                 .register(
-                    include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-                    include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+                    include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+                    include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
                 )
                 .unwrap();
             let layout =
@@ -3222,7 +3225,7 @@ mod tests {
 
     #[test]
     fn abi_v11_metrics_layout_matches_header() {
-        assert_eq!(kr_abi_version(), 12);
+        assert_eq!(kr_abi_version(), 13);
         assert_eq!(std::mem::size_of::<Metrics>(), 168);
         assert_eq!(std::mem::offset_of!(Metrics, capabilities), 80);
         assert_eq!(std::mem::offset_of!(Metrics, animating), 84);
@@ -3273,8 +3276,8 @@ mod tests {
         let mut fonts = crate::typography::Fonts::default();
         fonts
             .register(
-                include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-                include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+                include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+                include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
             )
             .unwrap();
         fonts

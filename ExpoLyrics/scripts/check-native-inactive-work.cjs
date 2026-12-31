@@ -290,7 +290,7 @@ const mocks = {
     useMemo: fn => fn(),
   },
   'react/jsx-runtime': jsxRuntime,
-  'react-native': { View: 'View', Text: 'Text', StyleSheet: { create: styles => styles } },
+  'react-native': { Platform: { OS: 'android' }, View: 'View', Text: 'Text', StyleSheet: { create: styles => styles } },
   'react-native-gesture-handler': { Pressable: 'Pressable' },
   '@react-native-masked-view/masked-view': 'MaskedView',
   'expo-linear-gradient': { LinearGradient: 'Gradient' },

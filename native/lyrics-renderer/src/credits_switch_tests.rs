@@ -23,8 +23,8 @@ fn track_variant(style: Style, width: u32, height: u32, scale: f32, long: bool) 
     let mut fonts = Fonts::default();
     fonts
         .register(
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
         )
         .unwrap();
     let mut lines = packet.into_lines();
@@ -382,8 +382,8 @@ fn credits_switch_maps_changed_row_sets_by_lyric_or_time() {
         let mut fonts = Fonts::default();
         fonts
             .register(
-                include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-                include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+                include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+                include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
             )
             .unwrap();
         let settings = crate::typography::Settings {
@@ -453,8 +453,8 @@ fn rewritten_row_restores_the_saved_manual_time_before_considering_playback() {
     let mut fonts = Fonts::default();
     fonts
         .register(
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
         )
         .unwrap();
     let settings = crate::typography::Settings {

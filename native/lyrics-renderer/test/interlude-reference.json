@@ -10,11 +10,11 @@
     },
     {
       "path": "ExpoLyrics/components/lyrics/native/native-interlude.tsx",
-      "sha256": "6771eabceca4a62b4b4ee52d97bf9e86eaad86a7d67b2e0880fe10a6f79a141b"
+      "sha256": "cf8f51a7648fcee18a058c14d08bdb02b5868432c4ba8b9ec5fe0f01f4b10d1a"
     },
     {
       "path": "ExpoLyrics/components/lyrics/native/native-lyric-row.tsx",
-      "sha256": "1d2c2164fef9dfa6119bb7e4d5a989bb5eb65e24826c119c7e09944cf3e3e242"
+      "sha256": "3c298899348f4c17f5317c84c56cb274fdc32e1ac84153687bae6ae08dd64b55"
     }
   ],
   "start": 2000,

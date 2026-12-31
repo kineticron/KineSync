@@ -91,7 +91,7 @@ def main():
         "native/lyrics-renderer/examples/parity-capture.rs",
         "ExpoLyrics/lib/rust-lyrics-preparation.ts", "ExpoLyrics/lib/rust-lyrics-protocol.js",
         "ExpoLyrics/lib/lyrics-ttml-import.js", "ExpoLyrics/constants/player-layout.ts",
-        "ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf", "ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf",
+        "ExpoLyrics/assets/fonts/InterDisplay-Regular.otf", "ExpoLyrics/assets/fonts/InterDisplay-Bold.otf",
         "DesktopBridge/test/fixtures/crush-seesaw.ttml", "DesktopBridge/test/fixtures/lrc-red/KRA381702796.ttml")]
     evidence["source_sha256"] = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in sorted(set(sources)) if p.is_file()}

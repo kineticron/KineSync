@@ -35,7 +35,7 @@
     },
     {
       "path": "ExpoLyrics/components/lyrics/native/native-skia-voice.tsx",
-      "sha256": "c7aa3ddded15118b9b06c1e1988a5301657e2f6c147dd9fddef69baba180b239"
+      "sha256": "7259ba191bf3e248a731a2a98b5bdbe92231eb579bab5ead46f00e7f3dfe51f9"
     },
     {
       "path": "ExpoLyrics/components/lyrics/native/spicy-text-policy.ts",
@@ -91,7 +91,7 @@
     },
     {
       "path": "ExpoLyrics/package-lock.json",
-      "sha256": "57181b1e9543276ad6952ec77688a85c2a4966830cc7088635970ecced53b740"
+      "sha256": "ad14d5f9311daba3083103a287f3895ef789d1652b2237b4f5a44792515b51bd"
     }
   ],
   "packets": [

@@ -17,12 +17,12 @@ fn fonts() -> Fonts {
         .register(
             &std::fs::read(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"
+                "/../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"
             ))
             .unwrap(),
             &std::fs::read(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"
+                "/../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"
             ))
             .unwrap(),
         )

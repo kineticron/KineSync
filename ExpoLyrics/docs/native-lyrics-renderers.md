@@ -57,7 +57,7 @@ after recording has begun.
   Canvas glyphs consume a precomputed discrete UI playback window, glyph
   animation never requires per-frame React updates. Shared scroll bookkeeping stays
   on JS without synchronous reads of UI shared values.
-- Both native renderers load the SF Pro Display faces from `skia-lyrics` into a
+- Both native renderers use system fonts on iOS and Inter Display on Android in a
   shared per-renderer font provider. AMLL collapses spaces at explicit balanced
   breaks and uses one reveal edge per syllable across separately scaled letters.
   Spicy blurs clipped letter images, reduces glow alpha, and leaves canvas space

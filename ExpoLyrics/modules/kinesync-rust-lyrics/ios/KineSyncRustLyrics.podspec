@@ -17,8 +17,6 @@ Pod::Spec.new do |s|
   # CocoaPods PathList matches only descendants of this local pod root; ../
   # patterns match nothing. These file symlinks reuse the tracked app assets.
   s.resource_bundles = { 'KineSyncLyricsFonts' => [
-    'Fonts/SF-Pro-Display-Regular.otf',
-    'Fonts/SF-Pro-Display-Bold.otf',
     'Fonts/NotoSansCJKsc-Regular.otf',
     'Fonts/NotoSansCJKsc-Bold.otf',
     'Fonts/NotoSansCJK-LICENSE.txt',

@@ -1,3 +1,4 @@
+import { openLrcRed } from '@/lib/lrc-red-link';
 import { createLyricsScrollEscape } from '@/lib/lyrics-scroll-escape';
 import type { BatchedMotion } from './batched-amll-motion';
 import { composeSimpleRegistry, createSimpleScrollState, type SimpleScrollState } from './simple-amll-motion';
@@ -483,7 +484,22 @@ export const NativeLyricsView = withLyricsPacketTransition(memo(function NativeL
       onCreditsTimestampPress?.(Math.max(0, ...lyrics.map(line => line.lineEndTime)));
     }}>
     {!!metadata.credits?.songwriters?.length && <Text style={styles.credits}><Text style={styles.strong}>Written By: </Text>{metadata.credits.songwriters.join(', ')}</Text>}
-    {!!metadata.attribution?.provider && <Text style={styles.credits}><Text style={styles.strong}>Provided By: </Text>{metadata.attribution.provider}</Text>}
+    {!!metadata.attribution?.provider && (() => {
+      const provider = metadata.attribution.provider;
+      const isLrcRed = provider.trim().toLowerCase() === 'lrc.red';
+      const url = metadata.attribution.url;
+      return <Text style={styles.credits}>
+        <Text style={styles.strong}>{'Provided By: '}</Text>
+        {isLrcRed ? <Text
+          accessibilityRole="link"
+          accessibilityLabel={`Open ${provider}`}
+          style={styles.profileLink}
+          onPress={event => {
+            event.stopPropagation();
+            void openLrcRed(url, target => Linking.openURL(target));
+          }}>lrc.red</Text> : provider}
+      </Text>;
+    })()}
     {metadata.attribution?.community && <Text style={styles.credits}>These lyrics have been provided by the Spicy Lyrics community</Text>}
     {[metadata.attribution?.maker, metadata.attribution?.uploader].map((profile, index) => profile?.username && <Pressable
       key={index} style={styles.profile}

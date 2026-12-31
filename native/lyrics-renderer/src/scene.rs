@@ -1028,7 +1028,7 @@ impl TrackScene {
                 let line_height = voice_box.geometry.line_height;
                 let weight = voice_box.geometry.weight;
                 let family = if settings.is_some() {
-                    "'SF Pro Display', sans-serif"
+                    crate::typography::PRIMARY_STACK
                 } else if cfg!(target_vendor = "apple") {
                     "sans-serif"
                 } else {
@@ -2461,12 +2461,12 @@ mod lazy_tests {
             .register(
                 &std::fs::read(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"
+                    "/../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"
                 ))
                 .unwrap(),
                 &std::fs::read(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"
+                    "/../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"
                 ))
                 .unwrap(),
             )
@@ -2899,16 +2899,16 @@ mod lazy_tests {
                 );
             }
             if style == Style::Amll {
-                // Captured at d6c1b2a before deferring receipts.
+                // Captured at d6c1b2a with Inter Display before deferring receipts.
                 assert_eq!(
                     hashes,
                     [
                         "8dc04e3207f48ae3e8cbc228c61c12bcd1a489f214b10a715eaf41823d00b945",
-                        "981e4d29dc1c913aefa28868b6f9b92f25561f60ca73efe2b29a09e97c2f1adb",
-                        "981e4d29dc1c913aefa28868b6f9b92f25561f60ca73efe2b29a09e97c2f1adb",
-                        "24da06445c39d3eb1a765707e59a0a238cd934391289d66400ab1581202f9253",
-                        "b2e189e13e03d8e4fe0520c923a0cc21314c13aa6ea6009c1045b49fa9edbd83",
-                        "b4d4f697bdcfd0ff0ae535fb6b980c9822506699cd50b6af3f16d9b27524f317",
+                        "4419620a5545110190788436c4380d5bc7996e20a6db009146bc10e69a5a1e95",
+                        "4419620a5545110190788436c4380d5bc7996e20a6db009146bc10e69a5a1e95",
+                        "4992f9d3ebf5103271889bf716f5e86203ff4d5d23d5f2535cf6f3c0af96256b",
+                        "aa79a20c08771456cf19852c50a92c07514b534da149fc91bd627f4a47076ba7",
+                        "b77ceb4af5714d157e2fa00aa9739b9e61823c1bb9881bd4d814cd36d0680dd0",
                     ]
                 );
             } else {
@@ -3152,7 +3152,7 @@ mod lazy_tests {
                 .unwrap()
                 .iter()
                 .any(|r| r["face"]["sha256"]
-                    == "a981001f6d4e70292fd26fa8e05437c4a9f0f8c5981027ff0ceead01bb30311f")
+                    == "d7a7394984bbb3bc3c3e507a6618d34e006c94f27c7105d0ef4376667aeaf4ee")
         );
         let prepared = (track.plain_preparations, track.detailed_preparations);
         let mut scene = Scene::new();
@@ -4701,10 +4701,10 @@ mod lazy_tests {
         state.advance(&track, 2600.0, 1000.0, false, Effect::Motion);
         state.advance(&track, 2616.0, 1016.0, false, Effect::Motion);
         let dot = track.dot_glyph.as_ref().unwrap();
-        // Bundled SF Pro Display Bold: bullet advance 994/2048 em;
-        // ink bounds (141,210)-(854,923). Skia uses this glyph at 1.3x.
-        assert!((dot.width - f64::from(dot.size) * 994.0 / 2048.0).abs() < 0.02);
-        assert!((dot.ink.width() - f64::from(dot.size) * 713.0 / 2048.0).abs() < 0.02);
+        // Inter Display Bold: bullet advance 877/2048 em,
+        // ink bounds (119,263)-(759,903). Skia uses this glyph at 1.3x.
+        assert!((dot.width - f64::from(dot.size) * 877.0 / 2048.0).abs() < 0.02);
+        assert!((dot.ink.width() - f64::from(dot.size) * 640.0 / 2048.0).abs() < 0.02);
         assert_eq!(
             fonts.describe(&dot.font).sha256,
             crate::typography::BUNDLED_FONT_HASHES[1]

@@ -157,7 +157,7 @@ mod tests {
             32.0,
             40.0,
             weight,
-            "'SF Pro Display', sans-serif",
+            crate::typography::PRIMARY_STACK,
             &[],
             0.0,
         );
@@ -210,7 +210,7 @@ mod tests {
             32.0,
             40.0,
             weight,
-            "'SF Pro Display', sans-serif",
+            crate::typography::PRIMARY_STACK,
             &[],
             0.0,
         );
@@ -237,11 +237,60 @@ mod tests {
         faces
     }
 
-    fn register_sf_pro(context: &mut FontContext) {
+    // Report the actual selected source, face and variation coordinates. Family
+    // names alone cannot distinguish two instances of the same variable font.
+    fn shaped_instance(
+        context: &mut FontContext,
+        family: &str,
+        text: &str,
+        weight: f32,
+    ) -> (u64, u32, Vec<i16>) {
+        let layout = crate::scene::shape(
+            text,
+            context,
+            &mut parley::LayoutContext::new(),
+            32.0,
+            40.0,
+            weight,
+            family,
+            &[],
+            0.0,
+        );
+        let line = layout.lines().next().unwrap();
+        let run = line.runs().next().unwrap();
+        let font = run.font();
+        (
+            font.data.id(),
+            font.index,
+            run.normalized_coords()
+                .iter()
+                .map(|n| n.to_bits())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn selected_instances_distinguish_collection_weights() {
+        let mut context = isolated();
+        context.collection.register_fonts(
+            include_bytes!("../tests/fonts/cjk-subset.ttc")
+                .to_vec()
+                .into(),
+            Some(FontInfoOverride {
+                family_name: Some("KineSync System"),
+                ..Default::default()
+            }),
+        );
+        let regular = shaped_instance(&mut context, "'KineSync System'", "愛", 400.0);
+        let bold = shaped_instance(&mut context, "'KineSync System'", "愛", 700.0);
+        assert_eq!(regular.0, bold.0);
+        assert_eq!((regular.1, bold.1), (0, 1));
+    }
+
+    fn register_primary(context: &mut FontContext) {
         for bytes in [
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf")
-                .as_slice(),
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf").as_slice(),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf").as_slice(),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf").as_slice(),
         ] {
             context
                 .collection
@@ -266,7 +315,7 @@ mod tests {
                 }),
             );
         }
-        register_sf_pro(&mut context);
+        register_primary(&mut context);
         for style in ["Regular", "Bold"] {
             let path = concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -282,7 +331,7 @@ mod tests {
                 "bundled {style} face must register"
             );
         }
-        let primary = context.collection.family_id("SF Pro Display").unwrap();
+        let primary = context.collection.family_id("Inter Display").unwrap();
         let han = Script::from_bytes(*b"Hani");
         context.collection.set_fallbacks(han, [primary].into_iter());
         configure(&mut context);
@@ -349,9 +398,8 @@ mod tests {
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0].1.len(), 2);
         for bytes in [
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf")
-                .as_slice(),
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf").as_slice(),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf").as_slice(),
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf").as_slice(),
         ] {
             context
                 .collection
@@ -372,7 +420,7 @@ mod tests {
             32.0,
             40.0,
             400.0,
-            "'SF Pro Display', sans-serif",
+            "'Inter Display', sans-serif",
             &[],
             0.0,
         );
@@ -387,7 +435,7 @@ mod tests {
         );
         // An existing first family can lack Han coverage. It must stay first,
         // and Parley must still reach the supplementary family for that cluster.
-        let primary = context.collection.family_id("SF Pro Display").unwrap();
+        let primary = context.collection.family_id("Inter Display").unwrap();
         let han = Script::from_bytes(*b"Hani");
         context.collection.set_fallbacks(han, [primary].into_iter());
         configure(&mut context);
@@ -414,7 +462,7 @@ mod tests {
     fn absent_candidates_preserve_existing_fallbacks() {
         let mut context = isolated();
         context.collection.register_fonts(
-            include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf")
+            include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf")
                 .as_slice()
                 .to_vec()
                 .into(),
@@ -473,13 +521,47 @@ mod tests {
     #[test]
     fn ios_system_fallback_shapes_drawable_cjk() {
         let mut fonts = crate::typography::Fonts::default();
+        // Read the platform faces discovered by Fontique's CoreText backend.
+        // Hidden system names vary across iOS releases.
+        let system = [
+            ".AppleSystemUIFont",
+            ".SF UI",
+            ".SF UI Text",
+            ".SF UI Display",
+            "System Font",
+            "SF Pro",
+            ".SF NS",
+        ]
+        .into_iter()
+        .find_map(|name| fonts.context.collection.family_by_name(name))
+        .expect("CoreText system family must be available");
+        let load = |weight: f32| {
+            system
+                .fonts()
+                .iter()
+                .min_by_key(|face| (face.weight().value() - weight).abs() as u32)
+                .and_then(|face| face.load(None))
+                .expect("CoreText system font must be readable")
+        };
+        let regular = load(400.0);
+        let bold = load(700.0);
         fonts
-            .register(
-                include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-                include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
-            )
+            .register_system(regular.as_ref(), bold.as_ref())
             .unwrap();
+        let family = crate::typography::PRIMARY_STACK;
+        assert_ne!(
+            shaped_instance(&mut fonts.context, family, "Lyrics", 400.0),
+            shaped_instance(&mut fonts.context, family, "Lyrics", 700.0),
+            "CoreText must yield distinct regular and bold instances"
+        );
         for weight in [400.0, 700.0] {
+            assert_shaped_outlines(&mut fonts.context, "Lyrics", weight);
+            let latin = shaped_face_names(&mut fonts.context, "Lyrics", weight);
+            assert!(!latin.is_empty());
+            assert!(latin.iter().all(|(name, _, _, _)| name.starts_with(".SF")
+                || name.starts_with("SF Pro")
+                || name == ".AppleSystemUIFont"
+                || name == "System Font"));
             // Chinese is intentionally required here: failures expose an
             // installation/coverage limit rather than silently skipping it.
             // The reported song corpus is split into its main and intended

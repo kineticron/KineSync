@@ -2,10 +2,10 @@ import { createContext, useEffect, useSyncExternalStore } from 'react';
 import { useFonts, type SkTypefaceFontProvider } from '@shopify/react-native-skia';
 import { useFonts as useNativeFonts } from 'expo-font';
 
-const regular = require('../../../assets/fonts/SF-Pro-Display-Regular.otf');
-const bold = require('../../../assets/fonts/SF-Pro-Display-Bold.otf');
-const sources = { 'SF Pro Display': [regular, bold] };
-const nativeSources = { 'KineSync-SF-Regular': regular, 'KineSync-SF-Bold': bold };
+const regular = require('../../../assets/fonts/InterDisplay-Regular.otf');
+const bold = require('../../../assets/fonts/InterDisplay-Bold.otf');
+const sources = { 'KineSync Lyrics': [regular, bold] };
+const nativeSources = { 'KineSync-Inter-Regular': regular, 'KineSync-Inter-Bold': bold };
 
 export const NativeLyricsFontContext = createContext<SkTypefaceFontProvider | null>(null);
 

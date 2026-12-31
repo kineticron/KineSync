@@ -291,10 +291,10 @@ Queue completion callbacks, transparent surface formats and Queue.present.
 ## ABI4 static typography preparation
 
 Schema4 track packets carry distinct Spicy/AMLL settings and exact production
-paint-word/UTF16/grapheme metadata alongside original syllables. Existing bundled
-SF Pro Display Regular/Bold assets are packaged by the pod resource bundle and
-read once on the worker. Rust validates exact asset SHA256/role/weight and retains
-registered font bytes; missing assets fail visibly. Fonts are immutable per owner.
+paint-word/UTF16/grapheme metadata alongside original syllables. CoreText supplies the system
+faces on iOS. Android loads the two bundled Inter Display faces. Rust checks
+their hashes and weights before registration. The pod bundles only Noto CJK
+fallback fonts and their license. Fonts are immutable per owner.
 `kr_set_fonts` precedes track setup. JS/native ABI guards reject ABI3 clients.
 No device-only slice/cache checks or phone compiler optimization settings change.
 

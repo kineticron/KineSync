@@ -4,7 +4,7 @@ import { arrivalEvent, arrivalSpan, arrivalCounter, arrivalNow, arrivalProduced 
 import React, { memo, useContext, useMemo, useRef, useState } from 'react';
 import { isLoaded } from 'expo-font';
 import { NativeSharedBlurContext } from './native-shared-blur';
-import { StyleSheet, Text } from 'react-native';
+import { Platform, StyleSheet, Text } from 'react-native';
 import { Blur, Canvas, Glyphs, Group, Paint, Paragraph, Skia, TextAlign } from '@shopify/react-native-skia';
 import Animated, { Easing, useAnimatedReaction, useAnimatedStyle, useDerivedValue, useSharedValue, withTiming, type SharedValue } from 'react-native-reanimated';
 import { type NativePaintWord, type NativeVoice } from './native-lyrics-model';
@@ -52,9 +52,9 @@ export const NativeLazySkiaVoice = memo(function NativeLazySkiaVoice({ voice, po
       const layoutStart = __DEV__ ? arrivalNow(trace.handle) : undefined;
       const paragraphStyle = { textAlign: right ? TextAlign.Right : TextAlign.Left,
         strutStyle: { strutEnabled: true, forceStrutHeight: true, halfLeading: true,
-          fontFamilies: ['SF Pro Display'], fontSize,
+          fontFamilies: ['KineSync Lyrics'], fontSize,
           fontStyle: { weight: background ? spicy ? 500 : 800 : staticLyrics ? 600 : spicy ? 700 : 800 }, heightMultiplier: lineHeight / fontSize },
-        textStyle: { fontFamilies: ['SF Pro Display'], fontSize,
+        textStyle: { fontFamilies: ['KineSync Lyrics'], fontSize,
           fontStyle: { weight: background ? spicy ? 500 : 800 : staticLyrics ? 600 : spicy ? 700 : 800 }, color: Skia.Color('white'),
           heightMultiplier: lineHeight / fontSize, halfLeading: true, letterSpacing: staticLyrics ? 0.15 : 0 } };
       let text = staticLyrics ? voiceWords.map(w => w.text).join('') : voicePaintText;
@@ -106,7 +106,7 @@ export const NativeLazySkiaVoice = memo(function NativeLazySkiaVoice({ voice, po
     voicePaintText, voicePaintWords, voiceWords, voiceStart, voiceEnd, width]);
   // Restrict to simple Latin without custom word gaps or translations. Other scripts retain native glyph fallback.
   const [incompatibleLayout, setIncompatibleLayout] = useState<unknown>(null);
-  const rnCompatible = sharedBlur && spicy && !hasDuet && !right && !background && !(showTranslation && translation) && isLoaded('KineSync-SF-Bold') && incompatibleLayout !== layout && /^[\x20-\x7e\n]*$/.test(voicePaintText) && !voicePaintWords.some(word => word.gapAfter);
+  const rnCompatible = sharedBlur && spicy && !hasDuet && !right && !background && !(showTranslation && translation) && (Platform.OS === 'ios' || isLoaded('KineSync-Inter-Bold')) && incompatibleLayout !== layout && /^[\x20-\x7e\n]*$/.test(voicePaintText) && !voicePaintWords.some(word => word.gapAfter);
   const coldText = rnCompatible && !exactGlyphs;
   const shaped = useMemo(() => {
     if (!layout) return null;
@@ -143,7 +143,7 @@ export const NativeLazySkiaVoice = memo(function NativeLazySkiaVoice({ voice, po
     const leading = spicy ? fontSize * (background ? 16 / (32 * 1.05 * 0.75) : 18 / (32 * 1.05)) : size * 1.5;
     if (__DEV__) arrivalCounter(trace.handle, 'paragraphBuilds');
     const paragraph = Skia.ParagraphBuilder.Make({ textAlign: right ? TextAlign.Right : TextAlign.Left,
-      textStyle: { fontFamilies: ['SF Pro Display'], fontSize: size, fontStyle: { weight: spicy ? 500 : 700 },
+      textStyle: { fontFamilies: ['KineSync Lyrics'], fontSize: size, fontStyle: { weight: spicy ? 500 : 700 },
         heightMultiplier: leading / size, halfLeading: true, color: Skia.Color('rgba(255,255,255,0.3)') } }, fonts)
       .addText(translation).build();
     paragraph.layout(Math.max(1, textWidth - (spicy ? 4 : 0)));
@@ -193,7 +193,7 @@ export const NativeLazySkiaVoice = memo(function NativeLazySkiaVoice({ voice, po
           return line.text.trim() !== expected[index]?.trim() || !close(line.width, metric.width) || !close(line.x, metric.left) ||
             !close(line.y, metric.baseline - metric.ascent - 1) || !close(line.height, metric.height) || !close(baseline, metric.baseline - 1);
         })) setIncompatibleLayout(layout);
-      } catch { setIncompatibleLayout(layout); } }} style={{ color: 'white', fontFamily: 'KineSync-SF-Bold', fontSize, lineHeight, width: textWidth, height: layout.height, includeFontPadding: false }}>{layout.text}</Text></Animated.View>}
+      } catch { setIncompatibleLayout(layout); } }} style={{ color: 'white', fontFamily: Platform.OS === 'ios' ? 'System' : 'KineSync-Inter-Bold', fontWeight: Platform.OS === 'ios' ? '700' : undefined, fontSize, lineHeight, width: textWidth, height: layout.height, includeFontPadding: false }}>{layout.text}</Text></Animated.View>}
     {shaped && !coldText && <Canvas pointerEvents="none" style={[styles.canvas, { height: height + 128 }]}>
       <Group transform={[{ translateY: staticLyrics ? 64 : spicy ? 63 : 62 }, { translateX: 64 + (right && !spicy && !staticLyrics ? width - textWidth : 0) }]}><Group>
         <Group layer={!sharedBlur && (batched || !spicy) ? <Paint><Blur blur={paintBlur} /></Paint> : undefined}>

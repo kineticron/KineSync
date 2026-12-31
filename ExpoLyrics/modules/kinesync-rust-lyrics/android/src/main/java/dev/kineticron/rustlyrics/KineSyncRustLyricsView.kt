@@ -315,7 +315,11 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
       if (failed || session != requestedSession || generation != requestedGeneration || displayedGeneration != requestedGeneration) {
         promise.resolve(-1)
       } else {
-        promise.resolve(if (it == -5 && renderEpoch != 0L) mapOf("unavailable" to true) else it)
+        promise.resolve(when (it) {
+          -5 -> if (renderEpoch != 0L) mapOf("unavailable" to true) else -1
+          -6 -> -5 // Provider link in the JS gesture protocol.
+          else -> it
+        })
       }
     }
   }

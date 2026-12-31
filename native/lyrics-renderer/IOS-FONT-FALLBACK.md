@@ -23,7 +23,7 @@ Skrifa 0.44.0. Inspection of their installed source establishes this chain:
    guaranteed installed on iOS. No additional Hiragino fallback is attempted.
 5. Kana has a separate script fallback. A usable Hiragino font can therefore
    draw kana while Han resolves to glyph zero. `scene::shape` supplies no
-   locale and normally requests SF Pro Display plus sans-serif.
+   locale and requests the registered system face plus sans-serif.
 
 This explains a concrete failure in the dependency code and matches the
 report. The affected phone's actual font descriptors, OS version and installed
@@ -148,7 +148,7 @@ both corpus voices at 400 and 700 with real CoreText discovery and requires a
 drawable outline for every glyph.
 
 `ios_system_fallback_shapes_drawable_cjk` is compiled only for iOS and calls
-the production `Fonts::default()` plus bundled SF Pro registration. It uses
+the production `Fonts::default()` plus platform font registration. It uses
 real CoreText discovery, no fixture aliases, and checks every sample and
 weight with the same glyph and outline assertions. It has not been compiled
 or run here. It is not sufficient to run the host fixture test on macOS.

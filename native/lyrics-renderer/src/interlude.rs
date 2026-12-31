@@ -26,7 +26,7 @@ pub(crate) const AMLL_GAP: f64 = 0.25;
 pub(crate) const AMLL_MARGIN: f64 = 4.0;
 pub(crate) const AMLL_TOP: f64 = 0.4;
 
-/// The exact SF Pro Display Bold bullet used by Skia's SpicyDot. Its advance
+/// The primary bold bullet used by SpicyDot. Its advance
 /// and ink bounds determine the cell, rather than guessed circle dimensions.
 pub(crate) struct DotGlyph {
     pub font: parley::FontData,
@@ -48,7 +48,7 @@ impl DotGlyph {
             size,
             size,
             700.0,
-            "SF Pro Display",
+            crate::typography::PRIMARY_STACK,
             &[],
             0.0,
         );

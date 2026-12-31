@@ -660,8 +660,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let font_context = font_context_started.elapsed();
     let font_registration_started = Instant::now();
     fonts.register(
-        include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-        include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+        include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+        include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
     )?;
     let font_registration = font_registration_started.elapsed();
     println!(

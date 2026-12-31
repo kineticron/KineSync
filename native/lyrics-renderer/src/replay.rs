@@ -46,8 +46,8 @@ pub fn capture(
     let credits = packet.credits.clone();
     let mut fonts = Fonts::default();
     fonts.register(
-        include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Regular.otf"),
-        include_bytes!("../../../ExpoLyrics/assets/fonts/SF-Pro-Display-Bold.otf"),
+        include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Regular.otf"),
+        include_bytes!("../../../ExpoLyrics/assets/fonts/InterDisplay-Bold.otf"),
     )?;
     let mut track = TrackScene::with_fonts_credits(
         packet.into_lines(),

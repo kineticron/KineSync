@@ -33,8 +33,9 @@ android {
   }
   sourceSets {
     main {
-      // Same OTFs as iOS. Shipped as raw assets at the asset root.
+      // Ship Inter Display OTFs from app assets and Noto Sans CJK fallback from ios/Fonts.
       assets.srcDirs += file("../ios/Fonts")
+      assets.srcDirs += file("../../../assets/fonts")
     }
   }
 }

@@ -164,7 +164,7 @@ assert.deepEqual(Array.from(mixed.emojiMask), [false, true, true], 'Emoji and he
 
 function checkCapturedLayout(fixture, spicy = true) {
   const api = moduleObject.exports;
-  assert.equal(fixture.rects.length, 2, 'CanvasKit separates the fallback heart from SF Pro text');
+  assert.equal(fixture.rects.length, 2, 'CanvasKit separates the fallback heart from the primary text');
   const paragraph = { getLineMetrics: () => fixture.lines,
     extendedVisit: visit => fixture.runs.forEach(run => visit(run.line, { ...run,
       font: { getGlyphWidths: () => run.widths } })) };
@@ -206,7 +206,17 @@ function checkCapturedLayout(fixture, spicy = true) {
   }
   return { rects: fixture.rects, lines: fixture.lines, extent, edges };
 }
-for (const spicy of [false, true]) checkCapturedLayout(require('./fixtures/native-glyph-heart-layout.json'), spicy);
+const inter = require('./fixtures/native-glyph-heart-layout.json');
+const archive = require('./fixtures/native-glyph-heart-layout-archive.json');
+assert.equal(archive.provenance.archival, true);
+assert.ok(archive.text.startsWith('♡'));
+assert.ok(inter.text.startsWith('❣'));
+assert.equal(inter.provenance.primary, 'assets/fonts/InterDisplay-Bold.otf');
+assert.equal(inter.provenance.primarySha256, 'd7a7394984bbb3bc3c3e507a6618d34e006c94f27c7105d0ef4376667aeaf4ee');
+for (const spicy of [false, true]) {
+  checkCapturedLayout(archive, spicy);
+  checkCapturedLayout(inter, spicy);
+}
 // Exercise exact-radius reuse and eviction through the real drawVoice path.
 const cachePaints = makePaints();
 const glowWord = { ...word, revealRects: [rect], pictures: ['glyph alpha'], emojiMask: [false] };
@@ -260,6 +270,13 @@ assert.equal(blurFilterCreates, afterLongRun + 1, 'The oldest exact radius is ev
 assert.equal(blurFilterDisposals, 0, 'Eviction never explicitly disposes filters still potentially referenced by recorded pictures');
 const canvasKitArg = process.argv.indexOf('--canvaskit');
 if (canvasKitArg >= 0) require('./native-glyph-canvaskit.cjs')(process.argv[canvasKitArg + 1])
+  .then(fixture => {
+    if (fixture.provenance.fallbackSha256 === inter.provenance.fallbackSha256) {
+      assert.deepEqual(JSON.parse(JSON.stringify(fixture)), inter);
+    }
+    checkCapturedLayout(fixture, false);
+    return fixture;
+  })
   .then(fixture => console.log('Live CanvasKit layout + real shapeGlyphWords/glyphRowExtent:', JSON.stringify(checkCapturedLayout(fixture), null, 2)))
   .catch(error => { console.error(error); process.exitCode = 1; });
 console.log('Native glyph paint checks passed: direct text drawing, exact bounded blur caching, heart/emoji masking in Spicy and AMLL, multi-run Spicy reveal in LTR/RTL, continuous AMLL highlight release, Hangul ownership and descender isolation.');

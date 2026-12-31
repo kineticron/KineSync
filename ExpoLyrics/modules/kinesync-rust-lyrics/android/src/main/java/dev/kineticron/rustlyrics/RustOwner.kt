@@ -36,8 +36,8 @@ internal class RustOwner(
       fonts?.let { return it }
       return try {
         val a = context.applicationContext.assets
-        val r = a.open("SF-Pro-Display-Regular.otf").use { it.readBytes() }
-        val b = a.open("SF-Pro-Display-Bold.otf").use { it.readBytes() }
+        val r = a.open("InterDisplay-Regular.otf").use { it.readBytes() }
+        val b = a.open("InterDisplay-Bold.otf").use { it.readBytes() }
         Pair(r, b).also { fonts = it }
       } catch (_: Exception) { null }
     }
@@ -164,7 +164,7 @@ internal class RustOwner(
     if (u.width <= 0 || u.height <= 0) return
     val w = minOf(8192, u.width); val h = minOf(8192, u.height)
     if (handle == 0L) {
-      if (RustBridge.abiVersion() != 12) { failed = true; emit(mapOf("state" to "error", "message" to "Rust ABI mismatch")); return }
+      if (RustBridge.abiVersion() != 13) { failed = true; emit(mapOf("state" to "error", "message" to "Rust ABI mismatch")); return }
       val s = Surface(texture)
       surface = s
       handle = RustBridge.create(s, w, h, u.scale)
