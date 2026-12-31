@@ -718,9 +718,12 @@ const PlaybackTimeline = memo(function PlaybackTimeline({
     return playbackPositionShared.value;
   }, [maxDuration]);
 
+  // Playback moves the fill in quarter dp steps, so the window redraws only when the bar changes. 1 means not measured yet.
+  const trackSteps = trackWidth > 1 ? Math.round(trackWidth * 4) : 0;
   const displayValueShared = useDerivedValue(() => {
-    return displayPositionShared.value / maxDuration;
-  }, [maxDuration]);
+    const ratio = displayPositionShared.value / maxDuration;
+    return trackSteps && !isScrubbingShared.value ? Math.round(ratio * trackSteps) / trackSteps : ratio;
+  }, [maxDuration, trackSteps]);
 
   const flushScrubPreview = useCallback(
     (ratio: number, sequence: number, startedEpoch: number | null, phase: 'begin' | 'update') => {

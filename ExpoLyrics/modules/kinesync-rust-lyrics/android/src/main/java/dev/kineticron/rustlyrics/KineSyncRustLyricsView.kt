@@ -79,6 +79,8 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   private var tickMs = 0.0
   private var intervalMs = 0.0
   private var requestedHz = 0.0
+  // Runs when a detach was not followed by a reattach, or the texture was lost some other way.
+  private val retireSurface = Runnable { if (!attached || textureView.surfaceTexture !== texture) releaseOwner() }
 
   private val density get() = resources.displayMetrics.density
 
@@ -103,6 +105,8 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     attached = true; foreground = windowVisibility == VISIBLE
+    // React reparents this view on track changes. Reuse the surface and engine it had before the detach.
+    texture?.let { if (owner != null && textureView.surfaceTexture == null) textureView.setSurfaceTexture(it) }
     markDirty(); refresh(); lifecycle()
   }
   override fun onDetachedFromWindow() {
@@ -128,6 +132,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
 
   // TextureView surface lifecycle. One owner per SurfaceTexture.
   override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+    if (owner != null) releaseOwner()
     texture = st
     session++
     val epoch = session
@@ -141,15 +146,20 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
     Choreographer.getInstance().removeFrameCallback(this); callbackPosted = false
     cancelRetry(); cancelCue()
-    val o = owner
-    if (o != null) { o.dispose(); owner = null } else st.release()
-    texture = null
     clearGesture()
+    busy = false; animating = false
+    displayedGeneration = -1L
+    updatePresentationVisibility()
+    if (owner == null) { st.release(); texture = null }
+    else { main.removeCallbacks(retireSurface); main.postDelayed(retireSurface, 500) }
+    // Owner releases the texture after kr_destroy, so the view must not.
+    return false
+  }
+  private fun releaseOwner() {
+    owner?.dispose(); owner = null; texture = null
     session++; busy = false; animating = false
     displayedGeneration = -1L
     updatePresentationVisibility()
-    // Owner releases the texture after kr_destroy, so the view must not.
-    return false
   }
   override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
 
