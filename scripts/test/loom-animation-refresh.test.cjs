@@ -20,7 +20,7 @@ test('approved f2 package changes only the actual shared animation clock', () =>
   const unpack = path.join(dir, 'unpack');
   fs.mkdirSync(unpack);
   execFileSync('tar', ['xzf', archive, '-C', unpack]);
-  const entries = execFileSync('tar', ['tzf', archive], { encoding: 'utf8' }).trimEnd().split('\n').filter(entry => !entry.endsWith('/'));
+  const entries = execFileSync('tar', ['tzf', archive], { encoding: 'utf8' }).trimEnd().split(/\r?\n/).filter(entry => !entry.endsWith('/'));
   assert.deepEqual(entries, Object.keys(expected), baseline);
   const changed = entries.filter(entry => hash(fs.readFileSync(path.join(unpack, entry))) !== expected[entry]);
   assert.deepEqual(changed, [member]);
