@@ -1,7 +1,7 @@
 import { useEvent } from 'expo';
 import { useVideoPlayer, VideoView, type VideoPlayer } from 'expo-video';
 import { memo, useEffect, useRef, useState } from 'react';
-import { AppState, StyleSheet } from 'react-native';
+import { AppState, Platform, StyleSheet } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -31,7 +31,9 @@ const AnimatedArtworkVideoLayer = memo(function AnimatedArtworkVideoLayer({
 }: AnimatedArtworkVideoLayerProps) {
   const safeUri = String(uri || '').trim();
   const player = useVideoPlayer(
-    safeUri ? { uri: safeUri, contentType: 'hls' as const } : null,
+    // Without the cache Android downloads the whole clip again on every loop.
+    // iOS cannot cache HLS.
+    safeUri ? { uri: safeUri, contentType: 'hls' as const, useCaching: Platform.OS === 'android' } : null,
     configureDecorativeArtworkPlayer,
   );
 
