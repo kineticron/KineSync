@@ -7,6 +7,7 @@ import {
   Modal,
   Platform,
   StyleSheet,
+  Switch,
   Text,
   useWindowDimensions,
   View,
@@ -32,6 +33,7 @@ import Animated, {
 
 const menuEntrance = FadeInDown.duration(240).reduceMotion(ReduceMotion.System);
 const EMPTY_LYRICS: LyricLine[] = [];
+const SWITCH_TRACK_COLOR = { false: "#47534F", true: "#8FF0C4" } as const;
 const EMPTY_TIMING: BridgeTimingDiagnostics = {};
 
 type IoniconName = ComponentProps<typeof Ionicons>["name"];
@@ -305,6 +307,33 @@ function RendererOption({
         {active && <Ionicons name="checkmark" size={13} color="#06281A" />}
       </View>
     </Pressable>
+  );
+}
+
+function BatterySaverToggle() {
+  const batterySaver = usePlaybackStore((state) => state.batterySaver);
+  const setBatterySaver = usePlaybackStore((state) => state.setBatterySaver);
+  return (
+    <View style={[styles.row, styles.toggleRow]}>
+      <View style={styles.rowIconWrap}>
+        <Ionicons
+          name="battery-half-outline"
+          size={17}
+          color="rgba(248,248,254,0.88)"
+        />
+      </View>
+      <View style={styles.rendererTexts}>
+        <Text style={styles.rendererTitle}>Battery saver</Text>
+        <Text style={styles.rendererDescription}>Limit lyrics to 60 fps</Text>
+      </View>
+      <Switch
+        accessibilityLabel="Battery saver: limit lyrics to 60 fps"
+        value={batterySaver}
+        onValueChange={setBatterySaver}
+        trackColor={SWITCH_TRACK_COLOR}
+        thumbColor="#FFFFFF"
+      />
+    </View>
   );
 }
 
@@ -604,6 +633,7 @@ export const SettingsMenu = memo(function SettingsMenu({
                     onPress={() => onChangeLyricsStyle(option.id)}
                   />
                 ))}
+                <BatterySaverToggle />
               </MenuSection>
 
               <MenuSection title="Lyrics">
@@ -808,6 +838,10 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+  },
+  toggleRow: {
+    minHeight: 52,
+    marginTop: 6,
   },
   rowPressed: {
     backgroundColor: "rgba(255,255,255,0.06)",

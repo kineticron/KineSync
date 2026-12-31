@@ -23,6 +23,7 @@
     {"args":["scripts/check-playback-performance.cjs"]},
     {"args":["scripts/check-playback-previous.cjs"]},
     {"args":["scripts/check-energy-performance.cjs"]},
+    {"args":["scripts/check-battery-saver.cjs"]},
     {"args":["scripts/check-vault-sqlite.cjs"]},
     {"args":["scripts/check-vault-policy.cjs"]},
     {"args":["scripts/check-vault-ttml.cjs"]},

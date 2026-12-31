@@ -146,6 +146,9 @@ type PlaybackState = {
   packetDropRate: number;
   playbackCompensationMs: number;
   showSpotifyStatusBar: boolean;
+  /** Limits lyrics to 60 frames a second on faster screens. Off unless the user turns it on. */
+  batterySaver: boolean;
+  setBatterySaver: (value: boolean) => void;
   showRustDebugOverlay: boolean;
   setShowRustDebugOverlay: (value: boolean) => void;
   setShowSpotifyStatusBar: (value: boolean) => void;
@@ -184,6 +187,7 @@ type PlaybackState = {
 let lyricsStyleChanged = false;
 let translationSettingsChanged = false;
 let spotifyStatusBarSettingChanged = false;
+let batterySaverSettingChanged = false;
 let rustDebugOverlaySettingChanged = false;
 function persistTranslationSettings(showTranslatedText: boolean, translationLanguage: TranslationLanguage) {
   translationSettingsChanged = true;
@@ -251,6 +255,7 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
   packetDropRate: 0,
   playbackCompensationMs: 0,
   showSpotifyStatusBar: false,
+  batterySaver: false,
   showRustDebugOverlay: __DEV__,
   showTranslatedText: true,
   translationLanguage: 'English',
@@ -458,6 +463,12 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
     set({ showSpotifyStatusBar });
     void AsyncStorage.setItem('kinesync_spotify_status_bar', String(showSpotifyStatusBar)).catch(() => {});
   },
+  setBatterySaver: (value) => {
+    batterySaverSettingChanged = true;
+    const batterySaver = Boolean(value);
+    set({ batterySaver });
+    void AsyncStorage.setItem('kinesync_battery_saver', String(batterySaver)).catch(() => {});
+  },
   setShowRustDebugOverlay: (value) => {
     if (!__DEV__) return;
     rustDebugOverlaySettingChanged = true;
@@ -507,6 +518,11 @@ void AsyncStorage.getItem('kinesync_lyrics_style').then(style => {
 void AsyncStorage.getItem('kinesync_spotify_status_bar').then(value => {
   if (value === null || spotifyStatusBarSettingChanged) return;
   usePlaybackStore.setState({ showSpotifyStatusBar: value === 'true' });
+}).catch(() => {});
+
+void AsyncStorage.getItem('kinesync_battery_saver').then(value => {
+  if (value === null || batterySaverSettingChanged) return;
+  usePlaybackStore.setState({ batterySaver: value === 'true' });
 }).catch(() => {});
 
 if (__DEV__) {

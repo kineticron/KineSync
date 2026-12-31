@@ -95,6 +95,7 @@ public final class KineSyncRustLyricsModule: Module {
       #endif
       Prop("trackJson") { (view: KineSyncRustLyricsView, value: String) in view.setTrack(value) }
       Prop("active") { (view: KineSyncRustLyricsView, value: Bool) in view.setActive(value) }
+      Prop("limitTo60Fps") { (view: KineSyncRustLyricsView, value: Bool) in view.setLimitTo60Fps(value) }
       #if DEBUG
       Prop("traceSession") { (view: KineSyncRustLyricsView, value: String) in view.setFrameTrace(value) }
       Prop("tracePanelVisible") { (view: KineSyncRustLyricsView, value: Bool) in view.setTracePanelVisible(value) }
@@ -1234,6 +1235,7 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
   private var panIdentity: (session: UInt64, trackId: String, renderEpoch: UInt64?)?
   private var anchor: Anchor?
   private var enabled = true
+  private var limitTo60Fps = false
   // Desired follow ownership. Kept here so a handoff sent before the native
   // owner exists is replayed when the owner is created or the track changes.
   private var following = true
@@ -1648,6 +1650,14 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
     lifecycle()
     return true
   }
+  /// Battery saver. Off means lyrics use the full refresh rate of the screen.
+  func setLimitTo60Fps(_ value: Bool) {
+    guard value != limitTo60Fps else { return }
+    limitTo60Fps = value
+    // The rate is fixed when the link is made, so let the lifecycle make a new one.
+    link?.invalidate(); link = nil
+    lifecycle()
+  }
   func setActive(_ value: Bool) {
     enabled = value
     if value { markDirty(); refresh() }
@@ -1827,7 +1837,8 @@ final class KineSyncRustLyricsView: ExpoView, UIGestureRecognizerDelegate {
       cancelCue()
       if link == nil {
         let next = CADisplayLink(target: target, selector: #selector(DisplayTarget.tick(_:)))
-        let maximum = Float(min(120, window?.screen.maximumFramesPerSecond ?? 60))
+        let screen = Float(min(120, window?.screen.maximumFramesPerSecond ?? 60))
+        let maximum = limitTo60Fps ? min(60, screen) : screen
         #if DEBUG
         requestedHz = Double(maximum)
         #endif

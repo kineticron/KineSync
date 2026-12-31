@@ -41,7 +41,7 @@ type NativeRef = {
   getDevTuningOwner?(): Promise<TuningOwner>;
   applyDevTuning?(sequence: number, envelope: string, session: number): Promise<TuningReceipt>;
 };
-type Props = ViewProps & { trackJson: string; active: boolean; ref?: React.Ref<NativeRef>;
+type Props = ViewProps & { trackJson: string; active: boolean; limitTo60Fps?: boolean; ref?: React.Ref<NativeRef>;
   onStatus(event: { nativeEvent: NativeStatus }): void;
   traceSession?: string;
   tracePanelVisible?: boolean;
@@ -286,6 +286,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
     return () => { current = false; subscription.remove(); };
   }, [showingFallback]);
   const style = usePlaybackValue(useFallbackPlayback, demoStyle, state => state.lyricsStyle);
+  const batterySaver = usePlaybackValue(useFallbackPlayback, false, state => state.batterySaver);
   const showTranslation = usePlaybackValue(useFallbackPlayback, showTranslatedText ?? true, state => state.showTranslatedText);
   const window = useWindowDimensions();
   const landscape = !(isDemo && cardPreview) && window.width > window.height;
@@ -733,7 +734,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
         {__DEV__ && visibleError ? ` ${visibleError}` : null}
       </Text> : null}
       {renderNative ? <NativeView key={surfaceEpoch} ref={tuning.ref}
-        style={styles.canvas} trackJson={payload.json} active={active} onStatus={onStatus}
+        style={styles.canvas} trackJson={payload.json} active={active} limitTo60Fps={batterySaver} onStatus={onStatus}
         {...(tuning.onOwnerChange ? { onDevTuningOwner: tuning.onOwnerChange } : {})}
         {...(frameTraceSupported ? { traceSession, tracePanelVisible: showRustDebugOverlay, onFrameTrace, onFrameTraceReset } : {})}
         onMetrics={__DEV__ && showRustDebugOverlay && Platform.OS === 'android' ? onMetrics : undefined} /> : null}

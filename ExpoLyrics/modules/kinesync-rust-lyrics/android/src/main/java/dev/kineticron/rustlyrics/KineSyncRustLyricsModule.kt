@@ -58,6 +58,7 @@ class KineSyncRustLyricsModule : Module() {
       Events(if (BuildConfig.DEBUG) arrayOf("onStatus", "onMetrics") else arrayOf("onStatus"))
       Prop("trackJson") { view: KineSyncRustLyricsView, value: String -> view.setTrack(value) }
       Prop("active") { view: KineSyncRustLyricsView, value: Boolean -> view.setActive(value) }
+      Prop("limitTo60Fps") { view: KineSyncRustLyricsView, value: Boolean -> view.limitTo60Fps = value }
       if (BuildConfig.DEBUG) {
         AsyncFunction("copyLayout") { view: KineSyncRustLyricsView, promise: Promise -> view.copyLayout(promise) }.runOnQueue(Queues.MAIN)
       }

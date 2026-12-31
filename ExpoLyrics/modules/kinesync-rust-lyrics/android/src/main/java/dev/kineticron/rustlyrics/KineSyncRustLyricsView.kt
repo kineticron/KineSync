@@ -76,6 +76,9 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
   private var windowMissed = 0L
   private var previousFrameNs = 0L
   private var previousStepNs = 0L
+  private var lastDrawNs = 0L
+  /** Battery saver. Off means lyrics use the full refresh rate of the screen. */
+  var limitTo60Fps = false
   private var tickMs = 0.0
   private var intervalMs = 0.0
   private var requestedHz = 0.0
@@ -84,7 +87,12 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
 
   private val density get() = resources.displayMetrics.density
 
-  companion object { private val retryDelays = longArrayOf(100, 200, 400, 800) }
+  companion object {
+    private val retryDelays = longArrayOf(100, 200, 400, 800)
+    // Just under one 60 Hz refresh, so draws stay a whole number of refreshes apart:
+    // 60 a second on a 60 or 120 Hz screen, 45 on 90 Hz, 48 on 144 Hz.
+    private const val SAVER_GAP_NS = 15_000_000L
+  }
 
   init {
     clipChildren = true
@@ -412,6 +420,8 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     if (busy) { busyCallbacks++; repost(); return }
     if (!dirty && !animating) { idle++; lifecycle(); return }
     val o = owner ?: run { inactive++; return }
+    if (limitTo60Fps && frameNs - lastDrawNs < SAVER_GAP_NS) { repost(); return }
+    lastDrawNs = frameNs
     busy = true; dirty = false; submitted++
     val epoch = session
     val requestedRevision = frameRevision
