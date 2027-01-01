@@ -63,7 +63,7 @@
     },
     {
       "path": "ExpoLyrics/lib/rust-lyrics-protocol.js",
-      "sha256": "198e0f4a88ee0324039f7d36439bd2992e5ff9b85c72b5633a4cdc311d247087"
+      "sha256": "a3bb6b49b3421ecc2a9fece745bfe26895fe96c7176f94b8fcfa88847d422125"
     },
     {
       "path": "ExpoLyrics/node_modules/@formatjs/fast-memoize/index.js",
