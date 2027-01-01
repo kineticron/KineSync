@@ -1,0 +1,5 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": { "modules": ["KineSyncSystemMediaModule"] },
+  "android": { "modules": ["dev.kineticron.kinesync.systemmedia.KineSyncSystemMediaModule"] }
+}
