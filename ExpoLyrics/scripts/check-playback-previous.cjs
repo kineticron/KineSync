@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { mountPlayer } = require('./test-support/behavior/player.cjs');
 
-for (const playbackMode of ['desktop', 'mobile']) {
+for (const playbackMode of ['desktop', 'mobile', 'system-media']) {
   const calls = [];
   let previousPending = false;
   let restricted = false;
@@ -11,12 +11,12 @@ for (const playbackMode of ['desktop', 'mobile']) {
   };
   const seek = ms => { calls.push(['seek', ms]); return true; };
   const player = mountPlayer({
-    os: 'web', playback,
+    os: playbackMode === 'system-media' ? 'android' : 'web', playback,
     commands: {
       playbackCommands: { getSnapshot: () => ({ previousPending }) },
       playbackControlPosition: position => position,
       nativePlaybackBlocked: () => restricted,
-      submitPlaybackCommand: command => seek(command.positionMs),
+      submitPlaybackCommand: command => command.type === 'previous' ? calls.push(['system-media']) : seek(command.positionMs),
     },
     bridge: { skipPrevious: () => calls.push(['desktop']) },
     browser: { skipPrevious: () => calls.push(['mobile']), seekTo: seek },
@@ -28,7 +28,7 @@ for (const playbackMode of ['desktop', 'mobile']) {
       previousPending = pending;
       calls.length = 0;
       previous();
-      assert.deepEqual(calls, position > 3000 && !pending ? [['seek', 0]] : [[playbackMode]],
+      assert.deepEqual(calls, playbackMode !== 'system-media' && position > 3000 && !pending ? [['seek', 0]] : [[playbackMode]],
         'Previous restarts after three seconds unless a skip is pending');
     }
   }

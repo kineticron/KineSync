@@ -48,7 +48,8 @@ import Animated, { FadeInDown, ReduceMotion } from 'react-native-reanimated';
 
 const settingsEntrance = FadeInDown.duration(320).reduceMotion(ReduceMotion.System);
 
-type PlaybackMode = 'desktop' | 'mobile';
+import { getPlaybackModeHint, getPlaybackModeLabel, type PlaybackMode } from '@/lib/playback-source';
+import { SystemMediaSetup } from '@/components/lyrics/system-media-tracker';
 
 type FieldRowProps = {
   label: string;
@@ -313,10 +314,10 @@ export default function BridgeSettingsScreen() {
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const scanHandledRef = useRef(false);
   const connectionTone = useMemo(
-    () => playbackMode === 'mobile'
+    () => playbackMode !== 'desktop'
       ? {
           icon: 'phone-portrait' as const,
-          label: 'Mobile-Only',
+          label: getPlaybackModeLabel(playbackMode),
           color: '#8FF0C4',
           tint: 'rgba(111,232,179,0.12)',
         }
@@ -343,10 +344,10 @@ export default function BridgeSettingsScreen() {
     (mode: PlaybackMode) => {
       setPlaybackMode(mode);
       setPlaybackModeStore(mode);
-      if (mode === 'mobile') {
+      if (mode !== 'desktop') {
         bridgeClient.disconnect();
         // Keep the bridge credentials so switching modes is reversible.
-        void saveBridgeSettings({ playbackMode: 'mobile' });
+        void saveBridgeSettings({ playbackMode: mode });
         return;
       }
       void saveBridgeSettings({ playbackMode: 'desktop' });
@@ -595,41 +596,19 @@ export default function BridgeSettingsScreen() {
             <Animated.View entering={settingsEntrance} style={styles.card}>
               <SettingSection title="Playback source">
                 <View style={styles.modeChoices} accessibilityRole="radiogroup" accessibilityLabel="Playback source">
-                  <Pressable
-                    accessibilityRole="radio"
-                    aria-checked={playbackMode === 'desktop'}
-                    accessibilityState={{ checked: playbackMode === 'desktop' }}
-                    style={({ pressed }) => [
-                      styles.modeChoice,
-                      playbackMode === 'desktop' && styles.modeChoiceActive,
-                      pressed && styles.buttonPressed,
-                    ]}
-                    onPress={() => selectPlaybackMode('desktop')}>
-                    <Ionicons name="desktop-outline" size={20} color="#FFFFFF" />
-                    <View style={styles.modeChoiceCopy}>
-                      <Text style={styles.modeChoiceTitle}>Desktop Bridge</Text>
-                      <Text style={styles.modeChoiceHint}>Best sync; requires the bridge app.</Text>
-                    </View>
-                    <Ionicons name={playbackMode === 'desktop' ? 'checkmark-circle' : 'ellipse-outline'} size={21} color={playbackMode === 'desktop' ? Design.accent : Design.muted} />
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="radio"
-                    accessibilityLabel="Mobile-Only"
-                    aria-checked={playbackMode === 'mobile'}
-                    accessibilityState={{ checked: playbackMode === 'mobile' }}
-                    style={({ pressed }) => [
-                      styles.modeChoice,
-                      playbackMode === 'mobile' && styles.modeChoiceActive,
-                      pressed && styles.buttonPressed,
-                    ]}
-                    onPress={() => selectPlaybackMode('mobile')}>
-                    <Ionicons name="phone-portrait-outline" size={20} color="#FFFFFF" />
-                    <View style={styles.modeChoiceCopy}>
-                      <Text style={styles.modeChoiceTitle}>Mobile-Only</Text>
-                      <Text style={styles.modeChoiceHint}>Play Spotify inside KineSync.</Text>
-                    </View>
-                    <Ionicons name={playbackMode === 'mobile' ? 'checkmark-circle' : 'ellipse-outline'} size={21} color={playbackMode === 'mobile' ? Design.accent : Design.muted} />
-                  </Pressable>
+                  {(['desktop', 'mobile', 'system-media'] as const).map(mode => (
+                    <Pressable key={mode} accessibilityRole="radio" accessibilityLabel={getPlaybackModeLabel(mode)}
+                      aria-checked={playbackMode === mode} accessibilityState={{ checked: playbackMode === mode }}
+                      style={({ pressed }) => [styles.modeChoice, playbackMode === mode && styles.modeChoiceActive, pressed && styles.buttonPressed]}
+                      onPress={() => selectPlaybackMode(mode)}>
+                      <Ionicons name={mode === 'desktop' ? 'desktop-outline' : mode === 'mobile' ? 'musical-notes-outline' : 'phone-portrait-outline'} size={20} color="#FFFFFF" />
+                      <View style={styles.modeChoiceCopy}>
+                        <Text style={styles.modeChoiceTitle}>{getPlaybackModeLabel(mode)}</Text>
+                        <Text style={styles.modeChoiceHint}>{getPlaybackModeHint(mode, Platform.OS)}</Text>
+                      </View>
+                      <Ionicons name={playbackMode === mode ? 'checkmark-circle' : 'ellipse-outline'} size={21} color={playbackMode === mode ? Design.accent : Design.muted} />
+                    </Pressable>
+                  ))}
                 </View>
               </SettingSection>
 
@@ -670,7 +649,8 @@ export default function BridgeSettingsScreen() {
 
               {playbackMode === 'desktop' ? <View style={styles.divider} /> : null}
 
-              {playbackMode === 'mobile' ? <SettingSection title="Mobile-Only">
+              {playbackMode === 'system-media' && <SettingSection title="Mobile-Only"><SystemMediaSetup /></SettingSection>}
+              {playbackMode === 'mobile' ? <SettingSection title="Spotify Mobile">
                 <View style={spotifySignedIn ? styles.spotifySessionRow : undefined}>
                 {spotifySignedIn ? (
                   <View style={styles.spotifySignedInStatus} accessible accessibilityLabel="Spotify is logged in">

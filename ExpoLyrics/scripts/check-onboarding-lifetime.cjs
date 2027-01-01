@@ -10,7 +10,7 @@ const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve()
 function onboarding(mode, serverUrl = 'ws://localhost:3001') {
   let dismissed = 0;
   const scanner = mountScanner(true, { onDismiss: () => dismissed++, serverUrl, cameraGranted: true });
-  scanner.pressLabel(mode === 'phone' ? 'Use this phone only' : 'Use a Desktop Bridge');
+  scanner.pressLabel(mode === 'phone' ? 'Spotify Mobile' : 'Use a Desktop Bridge');
   return { scanner, dismissed: () => dismissed };
 }
 

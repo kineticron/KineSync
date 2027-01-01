@@ -215,6 +215,7 @@ async function checkStatusBarSetting() {
     '@/components/ui/motion-pressable': { MotionPressable: 'Button' },
     '@/components/spotify-login-modal': { SpotifyLoginModal: 'LoginModal' },
     '@/components/lyrics/translation-language-picker': { TranslationLanguagePicker: 'LanguagePicker' },
+    '@/components/lyrics/system-media-tracker': { SystemMediaSetup: 'SystemMediaSetup' },
     '@/components/lyrics/spotify-browser-fallback': {},
     '@/store/spotify-session-store': { useSpotifySessionStore: select => select({}) },
     '@/lib/bridge-client': {}, '@/lib/bridge-settings': {}, '@/lib/mobile-lyrics-settings': {},

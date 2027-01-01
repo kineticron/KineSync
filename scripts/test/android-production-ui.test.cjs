@@ -60,7 +60,12 @@ test('Robo targets the player style radios and checks Advanced without editing A
     className: 'android.widget.TextView', text: settingsLabel,
   }), false);
 
-  const mobileLabel = explore.match(/accessibilityRole="radio"\s+accessibilityLabel="([^"]+)"\s+aria-checked=\{playbackMode === 'mobile'\}\s+accessibilityState=\{\{ checked: playbackMode === 'mobile' \}\}/)[1];
+  const source = read('ExpoLyrics/lib/playback-source.ts');
+  assert.match(explore, /\['desktop', 'mobile', 'system-media'\] as const/);
+  assert.match(explore, /accessibilityRole="radio" accessibilityLabel=\{getPlaybackModeLabel\(mode\)\}/);
+  assert.match(explore, /aria-checked=\{playbackMode === mode\} accessibilityState=\{\{ checked: playbackMode === mode \}\}/);
+  const mobileLabel = source.match(/case 'mobile':\s+return '([^']+)'/)[1];
+  assert.equal(mobileLabel, 'Spotify Mobile');
   const mobile = click({ className: radio, description: mobileLabel });
   const [, advancedLabel, advancedBody] = explore.match(/playbackMode === 'mobile' \? <SettingSection title="(Advanced)" collapsible>([\s\S]*?)<\/SettingSection>/);
   assert.match(explore, /accessibilityRole="button" accessibilityLabel={title}/);

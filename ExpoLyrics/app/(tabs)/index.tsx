@@ -91,6 +91,7 @@ import {
 } from "@/components/lyrics/spotify-browser-fallback";
 import { useAlbumColors, useLyricTheme } from "@/components/lyrics/use-lyric-theme";
 import { TopBar } from "@/components/lyrics/top-bar";
+import { SystemMediaSetup, SystemMediaTracker } from "@/components/lyrics/system-media-tracker";
 import { SpotifyNativeDetector } from "@/components/lyrics/spotify-native-detector";
 import { ArtworkBackground, StaticArtworkBackground } from "@/components/lyrics/artwork-background";
 import { useSpotifySessionStore } from "@/store/spotify-session-store";
@@ -470,14 +471,14 @@ export default function HomeScreen() {
   );
   const pendingCommands = tour.active ? undefined : commandView;
   const controlsPlaying = pendingCommands?.playing ?? pendingCommands?.observedPlaying ?? isPlaying;
-  const queuedControls = playbackMode === 'desktop' || isMobileNative;
+  const queuedControls = playbackMode !== 'mobile' || isMobileNative;
   const timelinePreviewSource = tour.active ? tourTimelinePreviewSource : playbackTimelinePreviewSource;
   const realPositionBeyondThreeSeconds = usePlaybackStore(s => s.playbackPosition > 3000);
   const positionBeyondThreeSeconds = pendingCommands?.anchor ?
     playbackControlPosition(0, pendingCommands) > 3000 : realPositionBeyondThreeSeconds;
   const nativeUnavailable = isMobileNative && (!spotifySignedIn || spotifyAuthBlocked);
   const blocked = pendingCommands?.blocked;
-  const previousRestarts = !pendingCommands?.previousPending && positionBeyondThreeSeconds;
+  const previousRestarts = playbackMode !== "system-media" && !pendingCommands?.previousPending && positionBeyondThreeSeconds;
   const previousDisabled = !!blocked?.[previousRestarts ? 'seek' : 'previous'];
   const nextDisabled = !!blocked?.next;
   const playPauseDisabled = !tour.active && ((queuedControls && pendingCommands?.observedPlaying === undefined) ||
@@ -1108,6 +1109,7 @@ export default function HomeScreen() {
       bridgeClient.togglePlayPause();
       return;
     }
+    if (state.playbackMode === "system-media") { submitPlaybackCommand("toggle"); return; }
     spotifyBrowserRef.current?.togglePlayPause();
   }, []);
 
@@ -1117,6 +1119,7 @@ export default function HomeScreen() {
       bridgeClient.resyncPlayback();
       return;
     }
+    if (usePlaybackStore.getState().playbackMode === "system-media") { submitPlaybackCommand({ type: "resync" }); return; }
     spotifyBrowserRef.current?.resyncPlayback();
   }, []);
 
@@ -1127,6 +1130,7 @@ export default function HomeScreen() {
       bridgeClient.skipNext();
       return;
     }
+    if (usePlaybackStore.getState().playbackMode === "system-media") { submitPlaybackCommand({ type: "next" }); return; }
     spotifyBrowserRef.current?.skipNext();
   }, []);
 
@@ -1162,7 +1166,7 @@ export default function HomeScreen() {
     if (usePlayerTourStore.getState().active) { usePlayerTourStore.getState().seek(0); return; }
     const state = usePlaybackStore.getState();
     const view = playbackCommands.getSnapshot();
-    const restartTrack = !view.previousPending && playbackControlPosition(state.playbackPosition, view) > 3000;
+    const restartTrack = state.playbackMode !== "system-media" && !view.previousPending && playbackControlPosition(state.playbackPosition, view) > 3000;
     const action: PlaybackOperation = restartTrack ? 'seek' : 'previous';
     if (nativePlaybackBlocked(action)) return;
     if (restartTrack) {
@@ -1173,6 +1177,7 @@ export default function HomeScreen() {
       bridgeClient.skipPrevious();
       return;
     }
+    if (state.playbackMode === "system-media") { submitPlaybackCommand({ type: "previous" }); return; }
     spotifyBrowserRef.current?.skipPrevious();
   }, [handleSeek]);
 
@@ -1454,6 +1459,7 @@ export default function HomeScreen() {
   );
   const lyricsRenderer = showLyricsRenderer ? rustLyricsView : null;
   const listeningEmptyState = showEmptyState ? (
+    playbackMode === 'system-media' ? <View style={{ padding: 24 }}><SystemMediaSetup /></View> :
     <ListeningEmptyState mobile={playbackMode === 'mobile'} connected={connectionStatus === 'connected'} spotifySession={spotifySessionStatus} onConnect={() => router.push({ pathname: '/explore', params: { action: 'scan' } })} onSignIn={() => router.push({ pathname: '/explore', params: { action: 'login' } })} />
   ) : null;
 
@@ -2111,7 +2117,8 @@ export default function HomeScreen() {
       ) : null}
 
       {(Platform.OS === 'ios' || Platform.OS === 'android') && <SpotifyConnectionStrip />}
-      {!tour.active && !tour.pending && (Platform.OS === 'ios' || Platform.OS === 'android'
+      {!tour.active && !tour.pending && playbackMode === 'system-media' && <SystemMediaTracker />}
+      {!tour.active && !tour.pending && playbackMode !== 'system-media' && (Platform.OS === 'ios' || Platform.OS === 'android'
         ? <SpotifyNativeDetector ref={spotifyBrowserRef} />
         : <SpotifyBrowserFallback ref={spotifyBrowserRef} />)}
       </BlurTargetView>

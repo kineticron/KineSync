@@ -402,7 +402,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const [scanError, setScanError] = useState("");
   const [scanCompleted, setScanCompleted] = useState(false);
   const [playbackMode, setPlaybackMode] = useState<
-    "unset" | "desktop" | "phone"
+    "unset" | "desktop" | "phone" | "system-media"
   >("unset");
   const [loginOpen, setLoginOpen] = useState(false);
   const spotifySignedIn = useSpotifySessionStore((s) => s.signedIn);
@@ -555,7 +555,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
   const setupGeneration = useRef(0);
   const setupSaving = useRef(false);
   useEffect(() => () => { setupGeneration.current++; }, []);
-  const selectPlaybackMode = useCallback((mode: "unset" | "desktop" | "phone") => {
+  const selectPlaybackMode = useCallback((mode: "unset" | "desktop" | "phone" | "system-media") => {
     if (!cancelSpotifyLogin()) return;
     setupGeneration.current++;
     setupSaving.current = false;
@@ -568,7 +568,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
     if (setupSaving.current) return;
     setupSaving.current = true;
     const run = setupGeneration.current;
-    const phone = playbackMode === "phone";
+    const phone = playbackMode === "phone" || playbackMode === "system-media";
     const pending = pendingQrSave.current;
     // Completion owns scanner intent in both directions. An accepted QR write
     // is awaited; late camera callbacks cannot start a competing write.
@@ -577,7 +577,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
       const scanned = !phone && pending?.generation === run ? await pending.promise : null;
       if (run !== setupGeneration.current) return;
       const saved = await saveBridgeSettings(phone ? {
-        serverUrl: "", handshakeKey: "", playbackMode: "mobile", onboardingCompleted: true,
+        playbackMode: playbackMode === "system-media" ? "system-media" : "mobile", onboardingCompleted: true,
       } : {
         ...(scanned ? { serverUrl: scanned.serverUrl, handshakeKey: scanned.handshakeKey }
           : { serverUrl: usePlaybackStore.getState().serverUrl || inferDefaultBridgeUrl() }),
@@ -586,7 +586,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
       if (run !== setupGeneration.current) return;
       setServerUrlStore(saved.serverUrl);
       setHandshakeKeyStore(saved.handshakeKey);
-      setPlaybackModeStore(phone ? "mobile" : "desktop");
+      setPlaybackModeStore(saved.playbackMode);
       if (phone) bridgeClient.disconnect();
       else bridgeClient.reconnectNow();
       onDismiss();
@@ -720,13 +720,24 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
                   />
                   <ChoiceRow
                     icon="phone-portrait-outline"
-                    label="Use this phone only"
-                    hint="Plays Spotify inside KineSync. No PC needed."
+                    label="Spotify Mobile"
+                    hint="Follow your Spotify Connect session. Sign in to Spotify."
                     onPress={() => selectPlaybackMode("phone")}
                   />
+                  <ChoiceRow icon="musical-notes-outline" label="Mobile-Only"
+                    hint={Platform.OS === "ios" ? "Apple Music app only, on this device." : "Music players on this device. Requires notification access."}
+                    onPress={() => selectPlaybackMode("system-media")} />
                 </BlurView>
               ) : null}
 
+              {index === 2 && playbackMode === "system-media" && (
+                <BlurView intensity={30} tint="dark" style={[styles.inlinePanel, landscape && styles.inlinePanelLandscape]}>
+                  <Text style={styles.inlinePanelHint}>{Platform.OS === "ios"
+                    ? "Works with the Apple Music app only, including songs synced from your computer. Allow Media & Apple Music access, then play a song in Music. Other music apps aren't supported."
+                    : "Use songs playing on this device. Allow notification access so KineSync can find active music players. Track info, artwork, timing and controls depend on the player."}</Text>
+                  <Pressable onPress={() => selectPlaybackMode("unset")}><Text style={styles.inlinePanelHint}>Change playback source</Text></Pressable>
+                </BlurView>
+              )}
               {index === 2 && playbackMode === "phone" ? (
                 <BlurView intensity={30} tint="dark" style={[styles.inlinePanel, landscape && styles.inlinePanelLandscape]}>
                   {spotifySignedIn ? (
@@ -775,7 +786,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
                     onPress={() => selectPlaybackMode("unset")}
                   >
                     <Text style={styles.inlinePanelHint}>
-                      Use a Desktop Bridge instead
+                      Change playback source
                     </Text>
                   </Pressable>
                 </BlurView>
@@ -852,7 +863,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
                     onPress={() => selectPlaybackMode("unset")}
                   >
                     <Text style={styles.inlinePanelHint}>
-                      No PC? Use this phone instead
+                      Change playback source
                     </Text>
                   </Pressable>
                 </BlurView>

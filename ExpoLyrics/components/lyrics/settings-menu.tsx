@@ -144,8 +144,8 @@ function getConnectionDescriptor(
   status: ConnectionStatus,
   latencyMs: number,
 ) {
-  if (playbackMode === "mobile") {
-    return { label: "Mobile-Only", color: "#8FF0C4" };
+  if (playbackMode !== "desktop") {
+    return { label: playbackMode === "mobile" ? "Spotify Mobile" : "Mobile-Only", color: "#8FF0C4" };
   }
   if (status === "connecting") {
     return { label: "Connecting", color: "#FFD287" };
@@ -366,7 +366,7 @@ function StatusPanel({
     latencyMs,
   );
   const ping = Math.max(0, Math.round(latencyMs));
-  const mobileOnly = playbackMode === "mobile";
+  const mobileOnly = playbackMode !== "desktop";
 
   return (
     <View style={styles.statusPanel}>
@@ -384,7 +384,7 @@ function StatusPanel({
             color="rgba(248,248,254,0.48)"
           />
           <Text style={styles.statusPingText}>
-            {mobileOnly ? "On device" : `${ping} ms`}
+            {playbackMode === "mobile" ? "Connect" : mobileOnly ? "On device" : `${ping} ms`}
           </Text>
         </View>
       </View>
@@ -439,6 +439,7 @@ export const SettingsMenu = memo(function SettingsMenu({
   playbackMode,
   errorMessage,
 }: SettingsMenuProps) {
+  const missingMatch = usePlaybackStore(state => open && !!state.currentTrack && !!state.recordingMatch && !state.recordingMatch.spotifyTrackId);
   const lyrics = usePlaybackStore((state) => open ? state.lyrics : EMPTY_LYRICS);
   const lyricsSource = usePlaybackStore((state) => open ? state.lyricsSource : '');
   const lyricsStatusMessage = usePlaybackStore(
@@ -637,6 +638,7 @@ export const SettingsMenu = memo(function SettingsMenu({
               </MenuSection>
 
               <MenuSection title="Lyrics">
+                {missingMatch && <Text style={styles.statusMetaText}>No verified Spotify match</Text>}
                 <MenuAction
                   icon="refresh"
                   label="Fetch new lyrics"
@@ -667,7 +669,7 @@ export const SettingsMenu = memo(function SettingsMenu({
                   <MenuAction icon="sync" label="Reconnect" onPress={onReconnectBridge} />
                   <MenuAction icon="qr-code-outline" label="Scan QR code" onPress={openScanner} showChevron />
                 </>}
-                {playbackMode === "mobile" && <MenuAction icon="desktop-outline" label="Switch to Desktop Bridge" onPress={() => { onClose(); router.push({ pathname: "/explore", params: { action: "desktop" } }); }} showChevron />}
+                {playbackMode !== "desktop" && <MenuAction icon="desktop-outline" label="Switch to Desktop Bridge" onPress={() => { onClose(); router.push({ pathname: "/explore", params: { action: "desktop" } }); }} showChevron />}
                 <MenuAction icon="settings-outline" label="Settings" onPress={onOpenBridgeSettings} showChevron />
               </MenuSection>
 
