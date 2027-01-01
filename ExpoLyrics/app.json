@@ -11,6 +11,7 @@
       "supportsTablet": true,
       "bundleIdentifier": "dev.kineticron.KineSync",
       "infoPlist": {
+        "NSAppleMusicUsageDescription": "KineSync reads the song playing in the Apple Music app to find and sync lyrics.",
         "UIViewControllerBasedStatusBarAppearance": true,
         "UIStatusBarHidden": false,
         "ITSAppUsesNonExemptEncryption": false,

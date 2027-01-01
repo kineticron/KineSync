@@ -83,13 +83,37 @@ async function deezer(track: Track, signal: AbortSignal) {
   return best(track, candidates);
 }
 
+async function appleRequest(url: string, signal: AbortSignal) {
+  const now = Date.now();
+  const slot = Math.max(now, lastItunesRequestAt + ITUNES_MIN_INTERVAL_MS);
+  if (slot - now >= TIMEOUT_MS || signal.aborted) return null;
+  lastItunesRequestAt = slot;
+  if (slot > now) await new Promise(resolve => setTimeout(resolve, slot - now));
+  return signal.aborted ? null : fetchJson(url, signal);
+}
+
+// The device region is a lookup hint only. Check the returned storefront and
+// native recording before accepting art. This endpoint never supplies lyric IDs.
+async function appleStoreArtwork(track: Track, signal: AbortSignal) {
+  if (track.sourceKind !== 'apple-music' || !/^[1-9]\d*$/.test(track.appleStoreId ?? '') ||
+      !track.artist || !(track.durationMs > 0)) return '';
+  const country = new Intl.Locale(Intl.DateTimeFormat().resolvedOptions().locale).region?.toLowerCase();
+  if (!country || !/^[a-z]{2}$/.test(country)) return '';
+  const payload = await appleRequest(`https://itunes.apple.com/lookup?id=${track.appleStoreId}&country=${country}`, signal);
+  if (payload?.results?.length !== 1) return '';
+  const row = payload.results[0];
+  if (row.kind !== 'song' || String(row.trackId) !== track.appleStoreId ||
+      !String(row.trackViewUrl).startsWith(`https://music.apple.com/${country}/`) ||
+      normalize(row.trackName) !== normalize(track.title) || normalize(row.artistName) !== normalize(track.artist) ||
+      !(Math.abs(row.trackTimeMillis - track.durationMs) <= 2000)) return '';
+  const artwork = String(row.artworkUrl100 ?? '');
+  return /^https:\/\/[^/]+\.mzstatic\.com\//.test(artwork) ? artwork.replace('100x100bb', '600x600bb') : '';
+}
+
 async function itunes(track: Track, signal: AbortSignal) {
-  const waitMs = ITUNES_MIN_INTERVAL_MS - (Date.now() - lastItunesRequestAt);
-  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
-  lastItunesRequestAt = Date.now();
   const candidates: Candidate[] = [];
   for (const query of queries(track)) {
-    const payload = await fetchJson(`${ITUNES}?term=${encodeURIComponent(query)}&entity=song&limit=8`, signal);
+    const payload = await appleRequest(`${ITUNES}?term=${encodeURIComponent(query)}&entity=song&limit=8`, signal);
     for (const row of Array.isArray(payload?.results) ? payload.results : []) {
       const url = String(row?.artworkUrl600 || row?.artworkUrl100 || row?.artworkUrl60 || '').replace(/100x100bb|60x60bb/g, '600x600bb').trim();
       if (url && row?.trackName) candidates.push({ title: String(row.trackName), artist: String(row?.artistName || ''), durationMs: Math.max(0, Math.floor(Number(row?.trackTimeMillis) || 0)), url });
@@ -109,7 +133,9 @@ export async function resolveMobileArtworkUrl(track: Track) {
   }
   const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    let url = ''; try { url = await deezer(track, controller.signal); } catch { /* iTunes fallback */ }
+    let url = '';
+    try { url = await appleStoreArtwork(track, controller.signal); } catch { /* local file or unavailable storefront */ }
+    if (!url) try { url = await deezer(track, controller.signal); } catch { /* iTunes fallback */ }
     if (!url) try { url = await itunes(track, controller.signal); } catch { /* no artwork */ }
     if (url) cacheArtwork(key, url);
     return url;
