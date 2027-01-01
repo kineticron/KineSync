@@ -162,7 +162,7 @@ test('the player keeps native touch targets separate from overlay responders', (
 
   const fullscreen = player.find(node => node.props.fullscreenActions).props.fullscreenActions;
   assert.deepEqual(nodes(fullscreen).filter(node => node.type === 'NativeTouchable').map(node => node.props.accessibilityLabel),
-    ['Open local vault', 'Show lyrics', 'Open settings']);
+    ['Share lyrics', 'Open local vault', 'Show lyrics', 'Open settings']);
   player.find(node => node.props.onTrackPress).props.onTrackPress();
   assert.equal(player.find(node => node.props.accessibilityLabel === 'Open player menu').type, 'NativeTouchable');
 });
@@ -172,12 +172,15 @@ test('playback buttons render native press targets in portrait and landscape', (
     const host = fixture();
     const { PlaybackControls } = host.load('components/lyrics/playback-controls.tsx').exports;
     const { NativeTouchable } = host.load('components/ui/native-touchable.tsx').exports;
-    const tree = nodes(host.render(PlaybackControls, { layout, isPlaying: true, fullscreenAlbumProgress: { value: 0 } }));
+    let shares = 0;
+    const tree = nodes(host.render(PlaybackControls, { layout, onOpenShareMenu: () => shares++, isPlaying: true, fullscreenAlbumProgress: { value: 0 } }));
     const buttonLabels = tree.filter(node => node.type === NativeTouchable).map(node => node.props.accessibilityLabel);
     assert.deepEqual(buttonLabels, layout === 'default'
-      ? ['Auto hide playback controls', 'Auto scroll to current lyric', 'Translate lyrics']
-      : ['Auto scroll to current lyric', 'Translate lyrics']);
+      ? ['Auto hide playback controls', 'Auto scroll to current lyric', 'Translate lyrics', 'Share lyrics']
+      : ['Auto scroll to current lyric', 'Translate lyrics', 'Share lyrics']);
     assert.ok(!tree.some(node => node.type === 'Pressable'));
+    tree.find(node => node.props.accessibilityLabel === 'Share lyrics').props.onPress();
+    assert.equal(shares, 1);
     if (layout === 'default') for (const label of ['Previous track', 'Pause playback', 'Next track']) {
       const button = tree.find(node => node.props.accessibilityLabel === label);
       const target = host.render(button.type, button.props);

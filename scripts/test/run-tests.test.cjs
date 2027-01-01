@@ -90,6 +90,7 @@ const legacyMobileDefault = [
   'npm run test:lifetime',
   'npm run test:lyrics',
   'npm run test:vault',
+  'npm run test:share',
   'npm run test:tour',
   'npm run test:artwork',
   'npm run test:launch',

@@ -1289,37 +1289,44 @@ export default function HomeScreen() {
   }, []);
 
   const openShareMenu = useCallback(() => {
-    const selectedCount = selectedLineKeys.size;
-    const fallbackCount = ensureSelectionForShare().length;
-    Alert.alert(
-      "Share Lyric GIF",
-      selectedCount > 0
-        ? `${selectedCount} selected line${selectedCount === 1 ? "" : "s"} will be animated.`
-        : `No lines selected. Sharing ${fallbackCount} lines from current playback window.`,
-      [
-        {
-          text: "Cancel",
-          style: "cancel",
-        },
-        {
-          text: "Clear selection",
-          style: "destructive",
-          onPress: clearSelection,
-        },
-        {
-          text: "Create GIF",
-          onPress: () => {
-            void exportShareGif();
-          },
-        },
-      ],
-    );
-  }, [
-    clearSelection,
-    ensureSelectionForShare,
-    exportShareGif,
-    selectedLineKeys.size,
-  ]);
+    if (usePlayerTourStore.getState().active || shareBusy) return;
+    const playback = usePlaybackStore.getState();
+    const lines = ensureSelectionForShare();
+    const track = playback.currentTrack;
+    if (!track?.id || !lines.length) {
+      Alert.alert("Nothing to share", "Play a song with lyrics first.");
+      return;
+    }
+    const stillAllowed = () => {
+      const latest = usePlaybackStore.getState();
+      if (latest.lyrics !== playback.lyrics || latest.currentTrack?.id !== track.id) {
+        Alert.alert("Lyrics changed", "Open Share again to choose lines.");
+        return false;
+      }
+      if (isSpicyLyricsResponse({ source: latest.lyricsSource, metadata: latest.lyricsMetadata })) {
+        Alert.alert("Sharing unavailable", "Spicy lyrics cannot be exported.");
+        return false;
+      }
+      return true;
+    };
+    if (!stillAllowed()) return;
+    const openCard = () => {
+      if (!stillAllowed()) return;
+      const selected = new Set(lines);
+      const indices = playback.lyrics.flatMap((line, i) => selected.has(line) ? [i] : []);
+      router.push({ pathname: "./share-lyrics", params: { track: track.id, lines: indices.join(",") } });
+      clearSelection();
+    };
+    if (playback.playbackMode !== "desktop" && Platform.OS !== "web") {
+      openCard();
+      return;
+    }
+    Alert.alert("Share lyrics", "Choose a format for your lyrics.", [
+      { text: "Cancel", style: "cancel" },
+      ...(Platform.OS === "web" ? [] : [{ text: "Design picture", onPress: openCard }]),
+      { text: "Create GIF", onPress: () => { if (stillAllowed()) void exportShareGif(); } },
+    ]);
+  }, [clearSelection, ensureSelectionForShare, exportShareGif, router, shareBusy]);
 
   const handleResumeAutoFollow = useCallback(() => {
     setScrubPreviewPositionMs(null);
@@ -1748,6 +1755,7 @@ export default function HomeScreen() {
                     tourStep={tour.active ? tour.step : undefined}
                     previewTranslated={tour.active ? tour.translated : undefined}
                     layout="landscape-utilities"
+                    onOpenShareMenu={openShareMenu}
                     isPlaying={controlsPlaying}
                     durationMs={currentTrack?.durationMs ?? 0}
                     onScrubPreview={handleScrubPreview}
@@ -2065,6 +2073,9 @@ export default function HomeScreen() {
             onUserInteraction={handleControlsInteraction}
             fullscreenActions={
               <>
+                <NativeTouchable accessibilityRole="button" accessibilityLabel="Share lyrics" disabled={tour.active || shareBusy} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={openShareMenu}>
+                  <Ionicons name="share-outline" size={20} color="#FFFFFF" />
+                </NativeTouchable>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open local vault" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/vault")}>
                   <Ionicons name="library-outline" size={20} color={accent ?? "#FFFFFF"} />
                 </NativeTouchable>
