@@ -60,6 +60,7 @@ function isSameRecordingOrEnrichment(
 
 function isCurrentTrackRequest(requestId: number, requestedTrack: Track) {
   return requestId === latestLyricsRequestId &&
+    requestedTrack.trackGeneration === usePlaybackStore.getState().currentTrack?.trackGeneration &&
     isSameRecordingOrEnrichment(requestedTrack, usePlaybackStore.getState().currentTrack);
 }
 export type LyricsSourcePreference =
@@ -166,6 +167,7 @@ export async function refreshLyricsForCurrentTrack(
     if (
       requestId === latestLyricsRequestId &&
       state.connectionStatus !== "connected" &&
+      state.currentTrack?.trackGeneration === currentTrack.trackGeneration &&
       state.currentTrack?.id === currentTrack.id &&
       getTrackMetadataSignature(state.currentTrack) !== activeSignature &&
       !isSameRecordingOrEnrichment(currentTrack, state.currentTrack)

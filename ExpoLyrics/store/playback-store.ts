@@ -18,7 +18,10 @@ import type {
   ConnectionStatus,
   LyricLine,
   LyricsMetadata,
+  PlaybackCapabilities,
   PlaybackPacket,
+  PlaybackSourceKind,
+  TimingQuality,
   Track,
 } from '@/types/bridge';
 
@@ -125,6 +128,15 @@ function inferDefaultBridgeUrl() {
 
 type PlaybackState = {
   playbackMode: PlaybackMode;
+  recordingMatch: Pick<Track, 'spotifyTrackId' | 'isrc' | 'identityProvenance'> | null;
+  modeGeneration: number;
+  trackGeneration: number;
+  playbackRate: number;
+  playbackSourceKind: PlaybackSourceKind | null;
+  playerKey: string;
+  playerName: string;
+  playbackCapabilities: PlaybackCapabilities | null;
+  timingQuality: TimingQuality | null;
   connectionStatus: ConnectionStatus;
   serverUrl: string;
   handshakeKey: string;
@@ -226,7 +238,7 @@ function schedulePlaybackClockTick() {
 function computePlaybackPosition(state: PlaybackState) {
   const nowMono = getMonotonicNow();
   const elapsed = state.isPlaying ? Math.max(0, nowMono - state.anchorMonotonicMs) : 0;
-  const rawPosition = state.anchorPositionMs + elapsed;
+  const rawPosition = state.anchorPositionMs + elapsed * state.playbackRate;
   const durationMs = state.currentTrack?.durationMs ?? 0;
   if (durationMs > 0) {
     return Math.max(0, Math.min(rawPosition, durationMs));
@@ -236,6 +248,15 @@ function computePlaybackPosition(state: PlaybackState) {
 
 export const usePlaybackStore = create<PlaybackState>((set, get) => ({
   playbackMode: 'desktop',
+  recordingMatch: null,
+  modeGeneration: 0,
+  trackGeneration: 0,
+  playbackRate: 1,
+  playbackSourceKind: null,
+  playerKey: '',
+  playerName: '',
+  playbackCapabilities: null,
+  timingQuality: null,
   connectionStatus: 'disconnected',
   serverUrl: _cachedBridgeUrl || inferDefaultBridgeUrl(),
   handshakeKey: _cachedHandshakeKey || DEFAULT_HANDSHAKE_KEY,
@@ -271,13 +292,39 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
         ? { connectionStatus: status }
         : { connectionStatus: status, clockSkewBaselineMs: Number.NaN, lastSourceClockMs: 0 },
     ),
-  setPlaybackMode: (playbackMode) =>
-    set({
-      playbackMode,
-      clockSkewBaselineMs: Number.NaN,
-      lastSourceClockMs: 0,
-      sourceAnchorProof: null,
-    }),
+  setPlaybackMode: (playbackMode) => {
+    if (get().playbackMode === playbackMode) return;
+    clearPlaybackClockHandle();
+    set((state) => {
+      return {
+        playbackMode,
+        playbackRate: 1,
+        recordingMatch: null,
+        errorMessage: '',
+        modeGeneration: state.modeGeneration + 1,
+        playbackSourceKind: null,
+        playerKey: '',
+        playerName: '',
+        playbackCapabilities: null,
+        timingQuality: null,
+        currentTrack: null,
+        anchorPositionMs: 0,
+        anchorTimestampMs: 0,
+        anchorMonotonicMs: 0,
+        playbackPosition: 0,
+        isPlaying: false,
+        driftOffset: 0,
+        lyrics: [],
+        lyricsMetadata: {},
+        lyricsSource: '',
+        lyricsStatusMessage: '',
+        bridgeTiming: {},
+        clockSkewBaselineMs: Number.NaN,
+        lastSourceClockMs: 0,
+        sourceAnchorProof: null,
+      };
+    });
+  },
   setServerUrl: (url) => {
     set({ serverUrl: url.trim() });
   },
@@ -306,7 +353,8 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
     const latency = Math.min(1_500, Math.max(0, observedDelta - baseline));
     const correctedPosition = Math.max(
       0,
-      packet.positionMs + (packet.isPlaying ? latency : 0) + prev.playbackCompensationMs,
+      source === 'system-media' ? packet.positionMs :
+        packet.positionMs + (packet.isPlaying ? latency : 0) + prev.playbackCompensationMs,
     );
     const previousArtwork = prev.currentTrack?.artworkUrl;
 
@@ -321,11 +369,19 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
       durationMs: packet.durationMs,
       spotifyTrackId: packet.spotifyTrackId,
       isrc: packet.isrc,
+      nativeTrackId: packet.nativeTrackId,
+      appleStoreId: packet.appleStoreId,
+      sourceKind: packet.sourceKind ?? (source === 'desktop' ? 'desktop' : 'spotify-connect'),
+      mediaSessionId: packet.mediaSessionId ?? packet.playbackSessionId,
+      trackGeneration: prev.trackGeneration + Number(prev.currentTrack?.id !== packet.trackId),
+      playerKey: packet.playerKey,
+      playerName: packet.playerName,
+      identityProvenance: packet.identityProvenance,
     };
 
     const trackChanged = prev.currentTrack?.id !== incomingTrack.id;
     const projected =
-      prev.anchorPositionMs + (prev.isPlaying ? nowMono - prev.anchorMonotonicMs : 0);
+      prev.anchorPositionMs + (prev.isPlaying ? (nowMono - prev.anchorMonotonicMs) * prev.playbackRate : 0);
     const sourceKey = sourceAnchorKey(packet, source);
     const proof = prev.sourceAnchorProof;
     // Reuse the proof only while it still describes the current source anchor.
@@ -339,7 +395,7 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
     // Keep a stable render anchor through ordinary source/transport jitter.
     // Restarting every token's UI animation for a few milliseconds of noise
     // produces visible bumps, even when the source is otherwise in sync.
-    const preserveAnchor = !trackChanged && !playStateChanged && packet.isPlaying &&
+    const preserveAnchor = prev.playbackRate === (packet.playbackRate ?? 1) && !trackChanged && !playStateChanged && packet.isPlaying &&
       (Math.abs(projected - correctedPosition) <= 80 || (sameSourceAnchor && correctedPosition < projected));
     recordTiming('store', packetTimingAnchor(packet), { positionMs: numericEvidence(correctedPosition),
       projectedBeforeMs: numericEvidence(projected), latencyMs: numericEvidence(latency),
@@ -353,8 +409,14 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
       prev.currentTrack?.artworkUrl !== incomingTrack.artworkUrl ||
       prev.currentTrack?.durationMs !== incomingTrack.durationMs ||
       prev.currentTrack?.spotifyTrackId !== incomingTrack.spotifyTrackId ||
-      prev.currentTrack?.isrc !== incomingTrack.isrc;
-    const stationaryDuplicate =
+      prev.currentTrack?.isrc !== incomingTrack.isrc ||
+      prev.currentTrack?.nativeTrackId !== incomingTrack.nativeTrackId ||
+      prev.currentTrack?.appleStoreId !== incomingTrack.appleStoreId ||
+      prev.currentTrack?.sourceKind !== incomingTrack.sourceKind ||
+      prev.currentTrack?.mediaSessionId !== incomingTrack.mediaSessionId ||
+      prev.currentTrack?.playerKey !== incomingTrack.playerKey ||
+      prev.currentTrack?.playerName !== incomingTrack.playerName;
+    const stationaryDuplicate = source !== 'system-media' &&
       !metadataChanged &&
       !playStateChanged &&
       !seekDetected &&
@@ -373,10 +435,17 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
     }
 
     set({
+      trackGeneration: incomingTrack.trackGeneration!,
+      playbackRate: packet.playbackRate ?? 1,
       currentTrack: metadataChanged ? incomingTrack : prev.currentTrack,
+      playbackSourceKind: incomingTrack.sourceKind!,
+      ...(packet.playerKey !== undefined ? { playerKey: packet.playerKey } : {}),
+      ...(packet.playerName !== undefined ? { playerName: packet.playerName } : {}),
+      ...(packet.capabilities !== undefined ? { playbackCapabilities: packet.capabilities } : {}),
+      ...(packet.timingQuality !== undefined ? { timingQuality: packet.timingQuality } : {}),
       // A new song must never publish the previous song's lyrics to ActivityKit
       // (or render them while its own lyrics request is still pending).
-      ...(trackChanged ? { lyrics: [], lyricsMetadata: {}, lyricsSource: '', lyricsStatusMessage: '' } : {}),
+      ...(trackChanged ? { recordingMatch: null, lyrics: [], lyricsMetadata: {}, lyricsSource: '', lyricsStatusMessage: '' } : {}),
       anchorPositionMs: preserveAnchor ? prev.anchorPositionMs : correctedPosition,
       anchorTimestampMs: preserveAnchor ? prev.anchorTimestampMs : nowWall,
       anchorMonotonicMs: preserveAnchor ? prev.anchorMonotonicMs : nowMono,

@@ -8,7 +8,7 @@ export type LiveActivityInput = {
   lyrics: LyricLine[];
   lyricsSource: string;
   lyricsStatusMessage: string;
-  playbackMode: 'mobile' | 'desktop';
+  playbackMode: 'mobile' | 'desktop' | 'system-media';
   connectionStatus: ConnectionStatus;
   isPlaying: boolean;
 };
@@ -21,7 +21,7 @@ export function makeLiveActivitySnapshot(input: LiveActivityInput) {
   // A disconnected bridge must not display its stale track.
   const track = input.playbackMode === 'desktop' && input.connectionStatus !== 'connected' ? null : input.currentTrack;
   const source = (track ? extractSourceFromStatusMessage(input.lyricsStatusMessage) || input.lyricsSource : '') ||
-    (input.playbackMode === 'mobile' ? 'On-device playback' : input.connectionStatus === 'connected' ? 'Waiting for source' : 'Bridge offline');
+    (input.playbackMode !== 'desktop' ? 'On-device playback' : input.connectionStatus === 'connected' ? 'Waiting for source' : 'Bridge offline');
   return {
     // Empty track IDs select the native static waiting presentation.
     trackId: track?.id || '',

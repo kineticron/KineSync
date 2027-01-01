@@ -1,3 +1,4 @@
+import type { PlaybackMode } from './playback-source';
 import { AppState, Platform } from 'react-native';
 import { getLivePlaybackPosition, usePlaybackStore } from '@/store/playback-store';
 import { usePlayerTourStore } from '@/store/player-tour-store';
@@ -18,7 +19,7 @@ type Transport = {
   requestObservation?: () => void;
 };
 
-const transports: Partial<Record<'desktop' | 'mobile', Transport>> = {};
+const transports: Partial<Record<PlaybackMode, Transport>> = {};
 let scopeKeys: readonly unknown[] = [];
 let foreground = AppState.currentState === 'active';
 let observationEpoch = 0;
@@ -44,6 +45,7 @@ export function refreshPlaybackCommands() {
   const { signedIn, loggedOut } = useSpotifySessionStore.getState();
   const candidate = active || pending ? undefined :
     playbackMode === 'desktop' ? transports.desktop :
+    playbackMode === 'system-media' ? transports['system-media'] :
     connectionStatus !== 'connected' && signedIn && !loggedOut ? transports.mobile : undefined;
   const transport = candidate?.canQueue?.() === false ? undefined : candidate;
   const keys = playbackMode === 'desktop' ?
@@ -70,7 +72,7 @@ export function schedulePlaybackCommandRefresh() {
   });
 }
 
-export function registerPlaybackCommandTransport(source: 'desktop' | 'mobile', transport: Transport) {
+export function registerPlaybackCommandTransport(source: PlaybackMode, transport: Transport) {
   transports[source] = transport;
   refreshPlaybackCommands();
   return () => {
@@ -80,7 +82,7 @@ export function registerPlaybackCommandTransport(source: 'desktop' | 'mobile', t
   };
 }
 
-export function cancelPlaybackCommands(source: 'desktop' | 'mobile') {
+export function cancelPlaybackCommands(source: PlaybackMode) {
   if (usePlaybackStore.getState().playbackMode === source) playbackCommands.cancel();
 }
 

@@ -8,7 +8,8 @@ export function detectorPacket(sample: Sample, now = Date.now(), nowMonotonic = 
   const positionMs = projectedPosition(sample, now, nowMonotonic);
   const spotifyTrackId = /^spotify:track:([a-zA-Z0-9]{22})$/.exec(sample.uri)?.[1] ?? '';
   const packet: PlaybackPacket = {
-    type: 'playback', trackId: `spotify-connect:${spotifyTrackId}`, spotifyTrackId,
+    type: 'playback', sourceKind: 'spotify-connect', playerKey: sample.activeDeviceId, trackId: `spotify-connect:${spotifyTrackId || sample.uri}`, spotifyTrackId,
+    identityProvenance: spotifyTrackId ? { spotifyTrackId: { source: 'spotify-connect', confidence: 'native' } } : {},
     title: sample.title, artist: sample.artist, album: sample.album,
     artworkUrl: sample.artworkUrl, durationMs: sample.durationMs,
     positionMs, isPlaying: sample.playing, timestamp: now, capturedAtMs: now,

@@ -5,14 +5,14 @@ import { cancelAnimation, Easing, useSharedValue, withTiming } from "react-nativ
 import { usePlaybackStore } from "@/store/playback-store";
 
 /** One UI-thread clock per anchor, instead of restarting a tween every store tick. */
-export type PreviewPlaybackAnchor = { anchorPositionMs: number; anchorMonotonicMs: number; isPlaying: boolean };
+export type PreviewPlaybackAnchor = { playbackRate?: number; anchorPositionMs: number; anchorMonotonicMs: number; isPlaying: boolean };
 export type PreviewPlaybackSource = {
   getSnapshot: () => PreviewPlaybackAnchor | undefined;
   subscribe: (listener: () => void) => () => void;
 };
 function sameAnchor(a: PreviewPlaybackAnchor | undefined, b: PreviewPlaybackAnchor | undefined) {
   return a === b || (!!a && !!b && a.anchorPositionMs === b.anchorPositionMs &&
-    a.anchorMonotonicMs === b.anchorMonotonicMs && a.isPlaying === b.isPlaying);
+    a.anchorMonotonicMs === b.anchorMonotonicMs && a.isPlaying === b.isPlaying && a.playbackRate === b.playbackRate);
 }
 
 export function usePlaybackTimelineClock(durationMs: number, preview?: PreviewPlaybackSource, enabled = true) {
@@ -26,11 +26,11 @@ export function usePlaybackTimelineClock(durationMs: number, preview?: PreviewPl
     if (AppState.currentState !== "active") return;
     const state = readAnchor();
     const elapsed = state.isPlaying ? Math.max(0, performance.now() - state.anchorMonotonicMs) : 0;
-    const current = Math.max(0, Math.min(durationMs, state.anchorPositionMs + elapsed));
+    const current = Math.max(0, Math.min(durationMs, state.anchorPositionMs + elapsed * (state.playbackRate ?? 1)));
     position.value = current;
     if (state.isPlaying && current < durationMs) {
       position.value = withTiming(durationMs, {
-        duration: durationMs - current,
+        duration: (durationMs - current) / (state.playbackRate ?? 1),
         easing: Easing.linear,
       });
     }
@@ -62,7 +62,7 @@ export function usePlaybackTimelineClock(durationMs: number, preview?: PreviewPl
       if (preview?.getSnapshot()) return;
       if (state.anchorPositionMs !== previous.anchorPositionMs ||
           state.anchorMonotonicMs !== previous.anchorMonotonicMs ||
-          state.isPlaying !== previous.isPlaying) sync();
+          state.playbackRate !== previous.playbackRate || state.isPlaying !== previous.isPlaying) sync();
     });
     const subscription = AppState.addEventListener("change", sync);
     if (!sameAnchor(wakeAnchor.current, readAnchor())) sync();

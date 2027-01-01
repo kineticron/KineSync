@@ -12,11 +12,69 @@ export type BridgeTimingDiagnostics = {
   isPlaying?: boolean;
 };
 
+export type PlaybackSourceKind =
+  | "desktop"
+  | "spotify-connect"
+  | "apple-music"
+  | "android-media-session";
+
+export type TimingQuality =
+  | "exact"
+  | "projected"
+  | "frozen"
+  | "stale"
+  | "unknown";
+
+export type PlaybackCapabilities = {
+  canPlay: boolean;
+  canPause: boolean;
+  canNext: boolean;
+  canPrevious: boolean;
+  canSeek: boolean;
+  hasDuration: boolean;
+  hasArtwork: boolean;
+};
+
+export type IdentityConfidence = "native" | "high" | "unresolved";
+
+export type IdentityFieldProvenance = {
+  source: string;
+  confidence: IdentityConfidence;
+  resolverVersion?: number;
+  evidence?: string;
+};
+
+export type IdentityProvenance = Partial<{
+  spotifyTrackId: IdentityFieldProvenance;
+  isrc: IdentityFieldProvenance;
+  title: IdentityFieldProvenance;
+  artist: IdentityFieldProvenance;
+  album: IdentityFieldProvenance;
+  durationMs: IdentityFieldProvenance;
+  artworkUrl: IdentityFieldProvenance;
+  appleStoreId: IdentityFieldProvenance;
+}>;
+
 export type PlaybackPacket = {
   type: "playback";
   trackId: string;
   spotifyTrackId?: string;
   isrc?: string;
+  /** Source-namespaced local ID (never placed in spotifyTrackId). */
+  nativeTrackId?: string;
+  /** Apple Music playbackStoreID, kept separate from spotifyTrackId. */
+  appleStoreId?: string;
+  /** Source kind identifying the player/adapter that emitted this packet. */
+  sourceKind?: PlaybackSourceKind;
+  /** Player package name (Android) or bundle ID (iOS). */
+  playerKey?: string;
+  playerName?: string;
+  playbackRate?: number;
+  mediaSessionId?: string;
+  trackGeneration?: number;
+  capabilities?: PlaybackCapabilities;
+  timingQuality?: TimingQuality;
+  identityProvenance?: IdentityProvenance;
   title: string;
   artist: string;
   album?: string;
@@ -101,6 +159,8 @@ export type VaultSaveResultPacket = {
 };
 
 export type Track = {
+  trackGeneration?: number;
+  mediaSessionId?: string;
   id: string;
   title: string;
   artist: string;
@@ -109,6 +169,12 @@ export type Track = {
   durationMs: number;
   spotifyTrackId?: string;
   isrc?: string;
+  nativeTrackId?: string;
+  appleStoreId?: string;
+  sourceKind?: PlaybackSourceKind;
+  playerKey?: string;
+  playerName?: string;
+  identityProvenance?: IdentityProvenance;
 };
 
 export type LyricsTranslationMetadata = {

@@ -85,12 +85,12 @@ function createRustRenderIdentity(readId, listen, nextEpoch) {
   };
 }
 function anchorChanged(state, previous) {
-  return state.anchorPositionMs !== previous.anchorPositionMs || state.anchorMonotonicMs !== previous.anchorMonotonicMs ||
+  return state.playbackRate !== previous.playbackRate || state.anchorPositionMs !== previous.anchorPositionMs || state.anchorMonotonicMs !== previous.anchorMonotonicMs ||
     state.isPlaying !== previous.isPlaying || state.currentTrack?.id !== previous.currentTrack?.id;
 }
 function projectPosition(state, now) {
   return Math.max(0, Math.min(state.currentTrack?.durationMs || 86400000,
-    state.anchorPositionMs + (state.isPlaying ? Math.max(0, now - state.anchorMonotonicMs) : 0)));
+    state.anchorPositionMs + (state.isPlaying ? Math.max(0, now - state.anchorMonotonicMs) * (state.playbackRate ?? 1) : 0)));
 }
 module.exports = { buildRustTrack, buildRustTrackBody, encodeRustTrack, rustTrackContentKey, createRustRenderIdentity, anchorChanged, projectPosition };
 
@@ -104,7 +104,7 @@ function nextVisualAnchor(state, now, nativeMs, rate, previous, previewPositionM
   const elapsed = previous?.playing ? Math.max(0, nativeMs - previous.nativeMs) * previous.rate : 0;
   const positionMs = previewPositionMs ?? (!snap && previous ? Math.max(0, previous.positionMs + elapsed + correction) : sourcePosition);
   return { positionMs, nativeMs, playing: previewPositionMs == null && state.isPlaying, rate, snap,
-    source: { anchorPositionMs: state.anchorPositionMs, anchorMonotonicMs: state.anchorMonotonicMs,
+    source: { playbackRate: state.playbackRate, anchorPositionMs: state.anchorPositionMs, anchorMonotonicMs: state.anchorMonotonicMs,
       isPlaying: state.isPlaying, currentTrack: state.currentTrack }, preview: previewPositionMs != null };
 }
 

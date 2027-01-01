@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import { isValidBridgeKey, parseBridgeWebSocketUrl } from '@/lib/network';
+import type { PlaybackMode } from '@/lib/playback-source';
 
 const BRIDGE_SETTINGS_KEY = 'kinesync_bridge_settings';
 const BRIDGE_SECRET_KEY = 'kinesync_bridge_handshake_key_v1';
@@ -11,7 +12,7 @@ export interface BridgeSettings {
   serverUrl: string;
   handshakeKey: string;
   /** Which playback source the user selected in onboarding/settings. */
-  playbackMode: 'desktop' | 'mobile';
+  playbackMode: PlaybackMode;
   onboardingCompleted: boolean;
 }
 
@@ -50,15 +51,18 @@ export async function getBridgeSettings(): Promise<BridgeSettings> {
     return {
       serverUrl: parseBridgeWebSocketUrl(parsed?.serverUrl) || '',
       handshakeKey: isValidBridgeKey(handshakeKey) ? handshakeKey : '',
-      playbackMode: parsed?.playbackMode === 'mobile'
-        ? 'mobile'
-        : parsed?.playbackMode === 'desktop'
-          ? 'desktop'
-          : parsed?.onboardingCompleted && !parsed?.serverUrl
-            ? 'mobile'
-            : parsed?.serverUrl
-              ? 'desktop'
-              : DEFAULT_SETTINGS.playbackMode,
+      // Persisted 'mobile' always migrates to Spotify Mobile, never to 'system-media'.
+      playbackMode: parsed?.playbackMode === 'system-media'
+        ? 'system-media'
+        : parsed?.playbackMode === 'mobile'
+          ? 'mobile'
+          : parsed?.playbackMode === 'desktop'
+            ? 'desktop'
+            : parsed?.onboardingCompleted && !parsed?.serverUrl
+              ? 'mobile'
+              : parsed?.serverUrl
+                ? 'desktop'
+                : DEFAULT_SETTINGS.playbackMode,
       onboardingCompleted: Boolean(parsed?.onboardingCompleted),
     };
   } catch {

@@ -491,6 +491,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
     if (state && (state.currentTrack?.id !== trackId || trackIdentity.getSnapshot().epoch !== renderKey)) return;
     const anchorPreview = albumWakeID !== null && previewPositionSource ? previewPositionSource.getSnapshot() : previewPositionMs;
     const started = performance.now();
+    const effectiveRate = rate * (state?.playbackRate ?? 1);
     let next: Pick<VisualAnchor, 'positionMs' | 'nativeMs' | 'playing' | 'snap'>;
     if (!state) {
       const elapsed = demoPlayback?.isPlaying ? Math.max(0, started - demoPlayback.anchorMonotonicMs) : 0;
@@ -507,7 +508,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
     } else {
       const prior = visual.current;
       const previous = prior?.surfaceEpoch === surfaceEpoch && prior.epoch === revision.epoch ? prior : null;
-      const live = nextVisualAnchor(state, started, api.monotonicMs(), rate, previous, anchorPreview);
+      const live = nextVisualAnchor(state, started, api.monotonicMs(), effectiveRate, previous, anchorPreview);
       if (anchorPreview != null && previous?.previewPositionMs === anchorPreview) live.snap = false;
       visual.current = { ...live, epoch: revision.epoch, surfaceEpoch, previewPositionMs: anchorPreview };
       next = live;
@@ -517,7 +518,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
     const sameInstance = pending !== null && pending.epoch === revision.epoch && pending.surfaceEpoch === surfaceEpoch;
     if (!sameInstance) pendingSnap.current = null;
     const snap = next.snap || (sameInstance && (retrySnap || pending.generation !== revision.generation));
-    const command = { generation: revision.generation, sequence: ++sequence.current, positionMs, nativeMs, playing, rate, snap,
+    const command = { generation: revision.generation, sequence: ++sequence.current, positionMs, nativeMs, playing, rate: effectiveRate, snap,
       ...(albumWakeID === null ? {} : { wakeID: albumWakeID }) };
     if (albumWakeID !== null) pendingWakeDraw.current = {
       id: albumWakeID, sequence: command.sequence, playback: state, preview: anchorPreview, previewSource: previewPositionSource,
