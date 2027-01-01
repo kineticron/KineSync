@@ -192,4 +192,34 @@ for (const state of [
   [true, true, true, freshWake, { wakeID: 4, sequence: 10 }, 10, 0],
   [true, true, true, freshWake, freshWake, 11, 0], [true, true, true, freshWake, freshWake, 10, 10],
 ]) assert.equal(canReportWake(...state), false, 'stale, duplicate or occluded work cannot acknowledge a wake');
+
+// Run the real Kotlin detach and surface loss with a frame still on the worker. Track changes reparent the view this way.
+const androidRun = (name, state, scope = {}) => {
+  const from = android.indexOf('{', android.indexOf(`fun ${name}(`));
+  const body = android.slice(from, android.indexOf('\n  }', from) + 4).replace(/super\.\w+\([^)]*\)/g, '').replace(/-1L/g, '-1');
+  new Function('state', 'scope', `with (scope) with (state) ${body}`)(state, scope);
+};
+const noop = () => {};
+const androidScope = {
+  Choreographer: { getInstance: () => ({ removeFrameCallback: noop }) }, main: { removeCallbacks: noop, postDelayed: noop },
+  cancelRetry: noop, cancelCue: noop, clearGesture: noop, updatePresentationVisibility: noop, retireSurface: null, st: null,
+};
+const lateFrame = androidFrame.match(/if \(session != epoch\) return\s*busy = false/)[0];
+const returnFrame = (state, epoch) => new Function('state', 'epoch', `with (state) { ${lateFrame} }`)(state, epoch);
+const detached = { session: 1, busy: true, animating: true, attached: true, callbackPosted: true, displayedGeneration: 1,
+  texture: {}, owner: { setVisible: noop, dispose: noop } };
+androidRun('onDetachedFromWindow', detached, androidScope);
+androidRun('onSurfaceTextureDestroyed', detached, androidScope);
+assert.equal(detached.session, 1, 'a short detach keeps the engine and its session');
+assert.equal(detached.busy, true, 'the next draw waits for the frame still on the worker');
+returnFrame(detached, 1);
+assert.equal(detached.busy, false, 'the late frame frees the worker');
+detached.busy = true;
+androidRun('releaseOwner', detached, androidScope);
+assert.equal(detached.busy, false, 'a retired engine never blocks the next one');
+detached.busy = true;
+returnFrame(detached, 1);
+assert.equal(detached.busy, true, 'a frame from a retired engine cannot free the next one');
+assert.match(android, /if \(busy\) \{ busyCallbacks\+\+; repost\(\); return \}[\s\S]*?busy = true; dirty = false/, 'one frame on the worker at a time');
+assert.match(androidOwner.slice(androidOwner.indexOf('  fun draw(')), /\} finally \{\s*val r = [^\n]+\s*main\.post \{ done\(r\) \}/, 'every draw returns its result, or lyrics would stop');
 console.log('Rust iOS surface recovery PASS');

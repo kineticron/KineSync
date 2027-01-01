@@ -125,7 +125,8 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     Choreographer.getInstance().removeFrameCallback(this); callbackPosted = false
     cancelRetry(); cancelCue()
     owner?.setVisible(false)
-    busy = false; animating = false
+    // A frame may still be on the worker. Only its result clears busy, or the next draw would overlap it.
+    animating = false
   }
   override fun onWindowVisibilityChanged(visibility: Int) {
     super.onWindowVisibilityChanged(visibility)
@@ -155,7 +156,7 @@ class KineSyncRustLyricsView(context: Context, appContext: AppContext) : ExpoVie
     Choreographer.getInstance().removeFrameCallback(this); callbackPosted = false
     cancelRetry(); cancelCue()
     clearGesture()
-    busy = false; animating = false
+    animating = false
     displayedGeneration = -1L
     updatePresentationVisibility()
     if (owner == null) { st.release(); texture = null }
