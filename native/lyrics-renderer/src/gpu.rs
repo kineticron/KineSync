@@ -141,11 +141,13 @@ pub struct Gpu {
     last_fallback_reason: Option<crate::glyph_atlas::FallbackReason>,
     last_atlas_prep_ms: f64,
     last_atlas_uploads: usize,
-    last_overlap_pairs: usize,
     /// The glyphs `sharp` and `target` show, and everything else that shaped them.
     painted: Option<([u32; 6], crate::glyph_atlas::PreparedAtlas)>,
     last_clip_count: usize,
     timestamps: Option<Timestamps>,
+    /// A live surface sends each frame together with its copy to the screen.
+    hold_commands: bool,
+    held: Option<wgpu::CommandBuffer>,
     width: u32,
     height: u32,
     scale: f32,
@@ -783,10 +785,11 @@ impl Gpu {
             last_fallback_reason: None,
             last_atlas_prep_ms: 0.0,
             last_atlas_uploads: 0,
-            last_overlap_pairs: 0,
             painted: None,
             last_clip_count: 0,
             timestamps,
+            hold_commands: false,
+            held: None,
             width,
             height,
             scale,
@@ -1081,7 +1084,6 @@ impl Gpu {
             self.last_fallback_reason = None;
             self.last_atlas_prep_ms = 0.0;
             self.last_atlas_uploads = 0;
-            self.last_overlap_pairs = 0;
             self.last_clip_count = 0;
             return Ok(FrameStats {
                 cpu_encode_ms: reuse_check_ms,
@@ -1093,7 +1095,6 @@ impl Gpu {
         self.last_used_atlas = false;
         self.last_atlas_prep_ms = 0.0;
         self.last_atlas_uploads = 0;
-        self.last_overlap_pairs = 0;
         self.last_clip_count = atlas_frame.map_or(0, |af| af.clip_count);
         // Invalidate BEFORE any fallible draw/submit/readback so an early `?`
         // exit after a miss can never leave a stale key committed.
@@ -1114,7 +1115,6 @@ impl Gpu {
                         .prepare_instances(&self.queue, af);
                     match res {
                         Ok(vals) => {
-                            self.last_overlap_pairs = vals.overlaps;
                             self.last_atlas_uploads = vals.uploads;
                             self.last_atlas_prep_ms = vals.prep_ms;
                             prepared_atlas = Some(vals);
@@ -1263,7 +1263,11 @@ impl Gpu {
             encoder.resolve_query_set(&ts.queries, 0..2, &ts.resolve, 0);
             encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.readback, 0, 16);
         }
-        self.queue.submit([encoder.finish()]);
+        if self.hold_commands {
+            self.held = Some(encoder.finish());
+        } else {
+            self.queue.submit([encoder.finish()]);
+        }
         let cpu_encode_ms = start.elapsed().as_secs_f64() * 1000.0;
         let wait = Instant::now();
         if profile {
@@ -1477,7 +1481,7 @@ impl Gpu {
             fallback_reason: None,
             glyph_count: atlas_frame.glyph_count(),
             clip_count: atlas_frame.clip_count,
-            overlap_pairs: atlas_data.overlaps,
+            overlap_pairs: crate::glyph_atlas::count_screen_overlaps(&atlas_data.instances),
             draw_count,
             new_glyph_uploads: atlas_data.uploads,
             atlas_prep_ms: atlas_data.prep_ms,
@@ -1500,9 +1504,6 @@ impl Gpu {
     }
     pub fn last_atlas_uploads(&self) -> usize {
         self.last_atlas_uploads
-    }
-    pub fn last_overlap_pairs(&self) -> usize {
-        self.last_overlap_pairs
     }
     pub fn last_clip_count(&self) -> usize {
         self.last_clip_count
@@ -1683,6 +1684,7 @@ impl SurfaceRenderer {
         let mut gpu = Gpu::create(&instance, Some(&surface), width, height, scale).await?;
         gpu.set_frame_reuse_enabled(true);
         gpu.set_atlas_enabled(true);
+        gpu.hold_commands = true;
         let mut config = surface
             .get_default_config(&gpu.adapter_handle, width, height)
             .ok_or("No supported surface configuration")?;
@@ -2037,7 +2039,10 @@ impl SurfaceRenderer {
         }
         let commands = encoder.finish();
         let submit_start = Instant::now();
-        self.gpu.queue.submit([commands]);
+        let frame_commands = self.gpu.held.take();
+        self.gpu
+            .queue
+            .submit(frame_commands.into_iter().chain([commands]));
         self.timing.submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
         let (id, completed) = self.flight.submit();
         self.gpu.queue.on_submitted_work_done(move || {

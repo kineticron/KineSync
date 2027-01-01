@@ -434,7 +434,7 @@ fn ink_rect(insts: &[GlyphInstance], width: u32, height: u32) -> Option<[u32; 4]
 }
 
 /// Counts overlapping screen-space quad pairs among ordered instances (instrumentation).
-fn count_screen_overlaps(insts: &[GlyphInstance]) -> usize {
+pub(crate) fn count_screen_overlaps(insts: &[GlyphInstance]) -> usize {
     let bounds: Vec<[f32; 4]> = insts.iter().map(GlyphInstance::screen_bounds).collect();
     let mut pairs = 0usize;
     for i in 0..bounds.len() {
@@ -813,7 +813,6 @@ pub(crate) struct PreparedAtlas {
     pub(crate) instances: Vec<GlyphInstance>,
     pub(crate) runs: Vec<(u32, std::ops::Range<u32>)>,
     pub(crate) groups: Vec<AtlasGroup>,
-    pub(crate) overlaps: usize,
     pub(crate) uploads: usize,
     pub(crate) prep_ms: f64,
     /// A refill can put another glyph at the same texture position.
@@ -1329,13 +1328,11 @@ impl GlyphAtlas {
         if touches(&frame.dots, &instances[frame.dots.len()..]) {
             return Err(FallbackReason::UnsupportedContent);
         }
-        let overlaps = count_screen_overlaps(&instances);
         let prep_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
         Ok(PreparedAtlas {
             instances,
             runs,
             groups: frame.groups.clone(),
-            overlaps,
             uploads,
             prep_ms,
             refills: self.refills,
@@ -1655,7 +1652,6 @@ mod tests {
                 instances: vec![mk(10.0, 10.0), mk(60.0, 10.0), mk(10.0, 700.0)],
                 runs: vec![(0, 0..2), (1, 2..3)],
                 groups: vec![group],
-                overlaps: 0,
                 uploads: 0,
                 prep_ms: 0.0,
                 refills: 0,
