@@ -25,7 +25,7 @@ export function prepareCard({ fonts, rows, translated, details, align, color, ba
     }, fonts);
     const block = builder.addText(text).build();
     block.layout(width - pad * 2);
-    builder.dispose();
+    // JsiSkParagraphBuilder in @shopify/react-native-skia 2.14.0 has no dispose(); GC frees _builder.
     return block;
   }
   for (const row of rows) {
