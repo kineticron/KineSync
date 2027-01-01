@@ -10,6 +10,7 @@
     {"args":["scripts/check-native-inactive-paint-parity.cjs"]},
     {"args":["scripts/check-service-copy-ownership.cjs"]},
     {"args":["scripts/check-mobile-picker-cache.cjs"]},
+    {"args":["scripts/check-system-media.cjs"]},
     {"args":["scripts/check-pyaar-runtime.cjs"]},
     {"args":["scripts/check-lyrics-packet-transition.cjs"]},
     {"args":["scripts/check-native-inactive-work.cjs"]},
