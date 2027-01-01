@@ -4702,7 +4702,8 @@ mod lazy_tests {
         state.advance(&track, 2616.0, 1016.0, false, Effect::Motion);
         let dot = track.dot_glyph.as_ref().unwrap();
         // Inter Display Bold: bullet advance 877/2048 em,
-        // ink bounds (119,263)-(759,903). Skia uses this glyph at 1.3x.
+        // ink bounds (119,263)-(759,903). Spicy uses twice the original 1.3x size.
+        assert!((f64::from(dot.size) - track.cached[2].size * 1.3 * 2.0).abs() < 0.02);
         assert!((dot.width - f64::from(dot.size) * 877.0 / 2048.0).abs() < 0.02);
         assert!((dot.ink.width() - f64::from(dot.size) * 640.0 / 2048.0).abs() < 0.02);
         assert_eq!(

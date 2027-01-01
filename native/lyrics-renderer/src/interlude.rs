@@ -39,7 +39,7 @@ pub(crate) struct DotGlyph {
 impl DotGlyph {
     pub fn prepare(fonts: &mut crate::typography::Fonts, row_size: f64) -> Self {
         use skrifa::{FontRef, MetadataProvider, instance::Size};
-        let size = (row_size * SPICY_FONT) as f32;
+        let size = (row_size * SPICY_FONT * 2.0) as f32;
         let mut layouts = parley::LayoutContext::new();
         let mut layout = crate::scene::shape(
             "•",
