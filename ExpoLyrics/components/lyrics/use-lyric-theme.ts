@@ -85,7 +85,8 @@ export function useAlbumSample(source: string, match = true) {
           timer = setTimeout(() => load(attempt + 1), 500);
           return;
         }
-        setSample({ uri: source, background: sample.background, palette });
+        // A native picker that keeps failing still leaves the cover's own main hue.
+        setSample({ uri: source, background: sample.background, palette: palette ?? coverPalette(null, sample.coverage) });
       } catch {
         if (live && attempt < 2) timer = setTimeout(() => load(attempt + 1), 500);
       }

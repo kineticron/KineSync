@@ -46,27 +46,33 @@ export function colorCoverage(pixels: Uint8Array | Float32Array) {
     colorful++;
     hues[Math.round(rgbToHsv(r,g,b).h*36)%36]++;
   }
-  // Dark pixels cannot nominate a hue, but still count as cover area.
+  // Dark pixels cannot nominate a hue, but still count as cover area. 12% sits
+  // between a neutral cover with warm noise (8 to 10%) and a pink one (15%).
   const area = pixels.length / 4;
-  if (!area || colorful < area * 0.15) return null;
+  if (!area || colorful < area * 0.12) return null;
   return { hues, minimumSupport: Math.max(visible * 0.06, area * 0.01) };
 }
 
-export function coverPalette(colors: ImageColorsResult, coverage: ReturnType<typeof colorCoverage>) {
+export function coverPalette(colors: ImageColorsResult | null, coverage: ReturnType<typeof colorCoverage>) {
   if (!coverage) return null;
-  const candidates = colors.platform === 'ios'
+  const candidates = !colors ? [] : colors.platform === 'ios'
     ? [colors.primary, colors.secondary, colors.detail, colors.background]
     : [colors.vibrant, colors.lightVibrant, colors.darkVibrant, colors.dominant, colors.muted, colors.lightMuted, colors.darkMuted];
-  const supported = candidates.filter(c=>/^#[0-9a-f]{6}$/i.test(c)).map(fromHex).filter(({h,s,v})=>{
-    if (s < 0.2 || v < 0.14) return false;
-    // Count nearby hues within 20 degrees to tolerate palette quantization.
-    const bin = Math.round(h*36);
-    let count = 0;
-    for(let d=-2;d<=2;d++) count+=coverage.hues[(bin+d+36)%36];
-    return count >= coverage.minimumSupport;
-  });
+  // Count nearby hues within 20 degrees to tolerate palette quantization.
+  const support = (bin: number) => [-2,-1,0,1,2].reduce((sum,d)=>sum+coverage.hues[(bin+d+36)%36], 0);
+  const supported = candidates.filter(c=>/^#[0-9a-f]{6}$/i.test(c)).map(fromHex).filter(({h,s,v})=>
+    s >= 0.2 && v >= 0.14 && support(Math.round(h*36)) >= coverage.minimumSupport);
+  if (!supported.length) {
+    // iOS ranks exact repeated colors, so a small flat black area can beat a whole
+    // blue cover and leave no usable swatch. Use the cover's own main hue then.
+    const main = coverage.hues.reduce((best,count,bin,all)=>{
+      const gain = support(bin)-support(best);
+      return gain > 0 || (!gain && count > all[best]) ? bin : best;
+    }, 0);
+    if (support(main) < coverage.minimumSupport) return null;
+    supported.push({h:main/36, s:0.55, v:1});
+  }
   const highlight = supported[0];
-  if(!highlight) return null;
   const accent = supported.find(c=>{
     const delta=Math.abs(c.h-highlight.h);
     return Math.min(delta,1-delta)>0.1;

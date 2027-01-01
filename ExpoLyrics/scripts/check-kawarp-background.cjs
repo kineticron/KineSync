@@ -83,6 +83,43 @@ const populated = coverSamples([[0,0,0,1359], [0,160,200,240], [255,0,0,1]]);
 assert.equal(toHex(coverPalette(speckColors, colorCoverage(populated)).highlight), '#00A0C8',
   'at 15% whole-cover support the populated hue wins over a single vibrant speck');
 
+// GIRLSET, Tweak (Spotify 3BuaksAZoXoIr8NoxAsIOO). Its 640, 300 and 64 pixel copies have about 253, 242 and
+// 233 colorful samples, so a limit of 240 let the copy decide between pink and white. This is the 64 pixel copy.
+const tweak = coverSamples([
+  [58,58,73,5], [168,106,124,119], [187,137,146,11], [180,109,137,101], [146,148,157,186], [221,214,219,29],
+  [158,172,182,133], [66,66,77,236], [92,89,97,256], [115,107,116,231], [134,126,136,224], [182,192,203,69],
+]);
+// The iOS swatches below come from a line by line port of UIImageColors, not from a phone.
+const tweakColors = { platform: 'ios', background: '#B3698C', primary: '#E9C6D2', secondary: '#FFFFFF', detail: '#FFFFFF' };
+// Rush, Counterparts. A flat blue cover whose small black box has the most repeated exact color.
+const rush = coverSamples([
+  [37,121,189,401], [53,115,183,604], [18,118,188,271], [93,93,62,14], [18,25,24,161], [124,128,111,7],
+  [45,47,35,13], [15,21,18,129],
+]);
+const rushColors = { platform: 'ios', background: '#111717', primary: '#87896C', secondary: '#FFFFFF', detail: '#FFFFFF' };
+for (const [name, pixels, colors, from, to] of [
+  ['Tweak must be pink', tweak, tweakColors, 0.9, 0.97],
+  ['Counterparts must be blue even though iOS offers no blue swatch', rush, rushColors, 0.53, 0.6],
+]) {
+  const cover = coverPalette(colors, colorCoverage(pixels));
+  for (const field of ['highlight', 'accent']) {
+    for (const dynamic of [true, false]) {
+      const { h, s } = fromHex(albumSwatch(cover, [128,117,129], dynamic, 'native', field));
+      assert.ok(s >= 0.3 && h >= from && h <= to, `${name} (${field}, got hue ${h} saturation ${s})`);
+    }
+  }
+}
+const broad = new Array(36).fill(0);
+for (const bin of [20, 21, 22, 23, 24]) broad[bin] = 90;
+broad[0] = 100;
+assert.equal(coverPalette(null, { hues: broad, minimumSupport: 96 }).highlight.h, 22 / 36,
+  'a broad blue area must beat one taller red spike');
+// JETLGGD, Apple Music copy. About 8% warm shadow noise must keep it white.
+assert.equal(colorCoverage(coverSamples([
+  [193,133,62,34], [131,112,77,51], [186,103,32,24], [85,67,42,26], [17,21,18,916], [58,72,70,67],
+  [24,26,25,233], [41,53,53,88], [32,37,37,126], [91,95,83,35],
+])), null, 'JETLGGD stays neutral in its more colorful copy');
+
 const gray = new Uint8Array(40 * 40 * 4).fill(126);
 const androidColors = { platform: 'android', vibrant: '#00A0C8', lightVibrant: '#E8601E',
   darkVibrant: '#FF00FF', dominant: '#FFFFFF', muted: '#808080', lightMuted: '#FFFFFF', darkMuted: '#000000' };

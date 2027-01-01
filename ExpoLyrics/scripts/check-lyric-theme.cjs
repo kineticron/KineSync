@@ -209,6 +209,18 @@ async function checkDelayedPalette() {
   assert.notEqual(hook.resolveAlbumColors(card.theme, sample).renderer.highlight, '#FFFFFF');
   assert.ok(shouldCapture(new Map(), keyForSample()));
   cleanup();
+
+  let calls = 0;
+  sample = undefined;
+  deps['react-native-image-colors'] = { getColors: async () => { calls++; throw new Error('picker failed'); } };
+  hook.useAlbumSample('test-cover');
+  for (let i = 0; i < 100 && !sample; i++) await new Promise(done => setTimeout(done, 50));
+  cleanup();
+  assert.equal(calls, 3);
+  for (const field of ['highlight', 'accent']) {
+    assert.notEqual(hook.resolveAlbumColors({ ...card.theme, highlight: 'album', accent: 'album' }, sample)[field], '#FFFFFF',
+      `a failing picker must not leave the ${field} white on a colorful cover`);
+  }
 }
 checkDelayedPalette().catch(error => { console.error(error); process.exitCode = 1; });
 
