@@ -93,7 +93,11 @@ fn required_blur_tiers(
     }
 }
 
+/// Uniform offsets have to be a multiple of this on every device.
+const BLOCK: u64 = 256;
+
 struct Filter {
+    radius: u32,
     downsample: ComputePipeline,
     downsample_group: BindGroup,
     extent: (u32, u32),
@@ -101,7 +105,8 @@ struct Filter {
     groups: Vec<BindGroup>,
     composite: ComputePipeline,
     composite_group: BindGroup,
-    band: Buffer,
+    /// The protected band, then the origin of each changed area, `BLOCK` bytes apart.
+    frame: Buffer,
     blur: Buffer,
     tint: Buffer,
     gaussian: Vec<Buffer>,
@@ -137,6 +142,8 @@ pub struct Gpu {
     last_atlas_prep_ms: f64,
     last_atlas_uploads: usize,
     last_overlap_pairs: usize,
+    /// The glyphs `sharp` and `target` show, and everything else that shaped them.
+    painted: Option<([u32; 6], crate::glyph_atlas::PreparedAtlas)>,
     last_clip_count: usize,
     timestamps: Option<Timestamps>,
     width: u32,
@@ -268,6 +275,16 @@ fn composite_hw_bilinear_source() -> &'static str {
     include_str!("composite_hw_bilinear.wgsl")
 }
 
+/// The same shader, starting at the pixel in the uniform at `binding`, so a
+/// dispatch can cover only the changed area.
+fn from_origin(source: &str, binding: u32) -> String {
+    const HEAD: &str = "@builtin(global_invocation_id) gid: vec3<u32>) {";
+    assert_eq!(source.matches(HEAD).count(), 1, "one compute entry point");
+    let offset = "@builtin(global_invocation_id) id: vec3<u32>) {\n    let gid = id + origin;";
+    let body = source.replace(HEAD, offset);
+    format!("{body}\n@group(0) @binding({binding}) var<uniform> origin: vec3<u32>;\n")
+}
+
 fn supports_hw_bilinear(adapter: &Adapter) -> bool {
     adapter
         .get_texture_format_features(TextureFormat::Rgba16Float)
@@ -323,7 +340,7 @@ impl Filter {
         let pipeline = pipeline(
             device,
             "shared separable blur",
-            include_str!("blur.wgsl"),
+            &from_origin(include_str!("blur.wgsl"), 3),
             "blur",
         );
         let composite = crate::gpu::pipeline(
@@ -333,17 +350,20 @@ impl Filter {
             } else {
                 "protected composite"
             },
-            if use_hw_bilinear {
-                composite_hw_bilinear_source()
-            } else {
-                composite_source()
-            },
+            &from_origin(
+                if use_hw_bilinear {
+                    composite_hw_bilinear_source()
+                } else {
+                    composite_source()
+                },
+                9,
+            ),
             "composite",
         );
         let downsample = crate::gpu::pipeline(
             device,
             "linear premultiplied box downsample",
-            include_str!("downsample.wgsl"),
+            &from_origin(include_str!("downsample.wgsl"), 2),
             "downsample",
         );
         // Keep Vello and protected glyphs full resolution. Only the shared
@@ -374,11 +394,31 @@ impl Filter {
             .collect();
         let sharp_view = sharp.create_view(&Default::default());
         let target_view = target.create_view(&Default::default());
+        let frame = device.create_buffer(&BufferDescriptor {
+            label: Some("protected band and changed areas"),
+            size: 4 * BLOCK + 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let block = |binding, i: u64| BindGroupEntry {
+            binding,
+            resource: BindingResource::Buffer(BufferBinding {
+                buffer: &frame,
+                offset: i * BLOCK,
+                size: BufferSize::new(16),
+            }),
+        };
         let downsample_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("downsample inputs"),
             layout: &downsample.get_bind_group_layout(0),
-            entries: &[view_entry(0, &sharp_view), view_entry(1, &views[0])],
+            entries: &[
+                view_entry(0, &sharp_view),
+                view_entry(1, &views[0]),
+                block(2, 1),
+            ],
         });
+        let radius =
+            gaussian_radius(1.5 * scale * LYRIC_BLUR_SIGMA_SCALE).expect("valid sigma") as u32;
         let sigma = sigma_uniforms(scale, LYRIC_BLUR_SIGMA_SCALE);
         let specs = [
             (&views[0], &views[1]),
@@ -390,7 +430,8 @@ impl Filter {
         let groups = specs
             .into_iter()
             .zip(sigma)
-            .map(|((input, output), values)| {
+            .enumerate()
+            .map(|(axis, ((input, output), values))| {
                 let usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("cached normalized Gaussian weights"),
@@ -407,13 +448,13 @@ impl Filter {
                             binding: 2,
                             resource: params.as_entire_binding(),
                         },
+                        block(3, 2 + axis as u64 % 2),
                     ],
                 });
                 gaussian.push(params);
                 group
             })
             .collect();
-        let band = uniform(device, "protected active and next band", [0.0; 4]);
         let blur = uniform(device, "inactive line blur strength", [1.0, 0.0, 0.0, 0.0]);
         let tint = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("final lyric tint"),
@@ -438,10 +479,6 @@ impl Filter {
             view_entry(3, &target_view),
             view_entry(5, &overlay_view),
             BindGroupEntry {
-                binding: 4,
-                resource: band.as_entire_binding(),
-            },
-            BindGroupEntry {
                 binding: 6,
                 resource: blur.as_entire_binding(),
             },
@@ -449,6 +486,8 @@ impl Filter {
                 binding: 7,
                 resource: tint.as_entire_binding(),
             },
+            block(4, 0),
+            block(9, 4),
         ];
         if let Some(sampler) = &linear_sampler {
             comp_entries.push(BindGroupEntry {
@@ -462,6 +501,7 @@ impl Filter {
             entries: &comp_entries,
         });
         Self {
+            radius,
             downsample,
             downsample_group,
             extent,
@@ -469,14 +509,63 @@ impl Filter {
             groups,
             composite,
             composite_group,
-            band,
+            frame,
             blur,
             tint,
             gaussian,
             _textures: textures,
         }
     }
-    fn encode(&self, encoder: &mut CommandEncoder, width: u32, height: u32, tiers: usize) {
+    fn encode(
+        &self,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        (width, height): (u32, u32),
+        tiers: usize,
+        band: [f32; 4],
+        dirty: Option<[u32; 4]>,
+    ) {
+        let (qw, qh) = self.extent;
+        let mut areas = [
+            [0, 0, qw, qh],
+            [0, 0, qw, qh],
+            [0, 0, qw, qh],
+            [0, 0, width, height],
+        ];
+        if let Some([x0, y0, x1, y1]) = dirty {
+            // Each output texel reads rows 4j-2..=4j+5, then the blur spreads by its radius.
+            let r = self.radius;
+            let q = [
+                x0 / 4,
+                y0.saturating_sub(5) / 4,
+                x1.div_ceil(4).min(qw),
+                ((y1 + 1) / 4 + 1).min(qh),
+            ];
+            let h = [q[0].saturating_sub(r), q[1], (q[2] + r).min(qw), q[3]];
+            let v = [h[0], q[1].saturating_sub(r), h[2], (q[3] + r).min(qh)];
+            let c = [
+                (v[0] * 4).saturating_sub(4),
+                (v[1] * 4).saturating_sub(4),
+                (v[2] * 4 + 4).min(width),
+                (v[3] * 4 + 4).min(height),
+            ];
+            areas = [q, h, v, c];
+        }
+        // One upload. Each one costs a staging buffer.
+        let mut bytes = [0; 4 * BLOCK as usize + 16];
+        bytes[..16].copy_from_slice(&band.map(f32::to_le_bytes).concat());
+        for (i, a) in areas.iter().enumerate() {
+            let at = (i + 1) * BLOCK as usize;
+            bytes[at..at + 16]
+                .copy_from_slice(&crate::glyph_atlas::region_bytes([a[0], a[1], 0, 0]));
+        }
+        queue.write_buffer(&self.frame, 0, &bytes);
+        let size = |i: usize| {
+            (
+                (areas[i][2] - areas[i][0]).div_ceil(8),
+                (areas[i][3] - areas[i][1]).div_ceil(8),
+            )
+        };
         if tiers > 0 {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: Some("quarter-resolution 4x4 box"),
@@ -484,16 +573,16 @@ impl Filter {
             });
             pass.set_pipeline(&self.downsample);
             pass.set_bind_group(0, &self.downsample_group, &[]);
-            pass.dispatch_workgroups(self.extent.0.div_ceil(8), self.extent.1.div_ceil(8), 1);
+            pass.dispatch_workgroups(size(0).0, size(0).1, 1);
         }
-        for group in self.groups.iter().take(tiers * 2) {
+        for (axis, group) in self.groups.iter().enumerate().take(tiers * 2) {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: Some("shared blur tier/axis"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(self.extent.0.div_ceil(8), self.extent.1.div_ceil(8), 1);
+            pass.dispatch_workgroups(size(1 + axis % 2).0, size(1 + axis % 2).1, 1);
         }
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("protected composite"),
@@ -501,7 +590,7 @@ impl Filter {
         });
         pass.set_pipeline(&self.composite);
         pass.set_bind_group(0, &self.composite_group, &[]);
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        pass.dispatch_workgroups(size(3).0, size(3).1, 1);
     }
 }
 impl Gpu {
@@ -695,6 +784,7 @@ impl Gpu {
             last_atlas_prep_ms: 0.0,
             last_atlas_uploads: 0,
             last_overlap_pairs: 0,
+            painted: None,
             last_clip_count: 0,
             timestamps,
             width,
@@ -1041,8 +1131,43 @@ impl Gpu {
             fallback_reason = Some(FallbackReason::Disabled);
         }
         let used_atlas = prepared_atlas.is_some();
+        let mut dirty = None;
+        let mut unchanged = false;
+        let gen_bits = self.retained.resource_gen();
+        let look = [
+            protection.0.to_bits(),
+            protection.1.to_bits(),
+            blur.to_bits(),
+            u32::from(glow),
+            gen_bits as u32,
+            (gen_bits >> 32) as u32,
+        ];
+        let before = self.painted.take();
+        if overlay.is_none() && !self.overlay_needs_clear
+            && let (Some((old_look, old)), Some(new)) = (&before, &prepared_atlas)
+            && *old_look == look
+            // The filter radius above belongs to the shipped sigma.
+            && self.tuning_effects.sigma_scale == LYRIC_BLUR_SIGMA_SCALE
+        {
+            use crate::glyph_atlas::{Change, change};
+            match change(old, new, self.width, self.height) {
+                Change::Nothing => unchanged = true,
+                Change::Area(area) => dirty = Some(area),
+                Change::Everything => {}
+            }
+        }
+        if unchanged {
+            self.painted = before;
+            return Ok(FrameStats {
+                cpu_encode_ms: 0.0,
+                wait_readback_ms: 0.0,
+                gpu_interval_ms: None,
+            });
+        }
         self.last_used_atlas = used_atlas;
         self.last_fallback_reason = fallback_reason;
+        let painted = prepared_atlas;
+        let prepared_atlas = painted.as_ref();
 
         let start = Instant::now();
         let timestamps = self.timestamps.as_ref().filter(|_| profile);
@@ -1066,6 +1191,7 @@ impl Gpu {
                     &atlas_data.instances,
                     &atlas_data.runs,
                     &atlas_data.groups,
+                    dirty,
                 );
         } else {
             self.renderer.render_to_texture(
@@ -1097,7 +1223,7 @@ impl Gpu {
             )?;
         }
         let blur = blur * self.tuning_effects.blur_strength;
-        let values = [
+        let band = [
             protection.0,
             protection.1,
             if blur > 0.0 { 1.0 } else { 0.0 }
@@ -1105,8 +1231,6 @@ impl Gpu {
                 + if glow { 4.0 } else { 0.0 },
             self.scale,
         ];
-        let band: [u8; 16] = std::array::from_fn(|i| values[i / 4].to_le_bytes()[i % 4]);
-        self.queue.write_buffer(&self.filter.band, 0, &band);
         let blur_strength = blur.clamp(0.0, 1.0).to_le_bytes();
         self.queue
             .write_buffer(&self.filter.blur, 0, &blur_strength);
@@ -1121,9 +1245,9 @@ impl Gpu {
             self.overlay_needs_clear = false;
         }
         self.filter.encode(
+            &self.queue,
             &mut encoder,
-            self.width,
-            self.height,
+            (self.width, self.height),
             required_blur_tiers(
                 self.height,
                 protection,
@@ -1131,6 +1255,8 @@ impl Gpu {
                 blur > 0.0,
                 appearance && glow,
             ),
+            band,
+            dirty,
         );
         if let Some(ts) = timestamps {
             encoder.write_timestamp(&ts.queries, 1);
@@ -1155,6 +1281,9 @@ impl Gpu {
         if let Err(err) = self.check_error() {
             self.retained.invalidate_and_bump();
             return Err(err);
+        }
+        if overlay.is_none() {
+            self.painted = painted.map(|p| (look, p));
         }
         // Only commit if the backend actually used matches the key's `atlas_backend` bit.
         if allow_reuse && self.frame_reuse_enabled && used_atlas == atlas_requested {
@@ -1287,16 +1416,16 @@ impl Gpu {
                 &atlas_data.instances,
                 &atlas_data.runs,
                 &atlas_data.groups,
+                None,
             );
+        self.painted = None;
         let blur_val = (if blur { 1.0 } else { 0.0 }) * self.tuning_effects.blur_strength;
-        let values = [
+        let band = [
             protection.0,
             protection.1,
             if blur_val > 0.0 { 1.0 } else { 0.0 } + 2.0 + if glow { 4.0 } else { 0.0 },
             self.scale,
         ];
-        let band: [u8; 16] = std::array::from_fn(|i| values[i / 4].to_le_bytes()[i % 4]);
-        self.queue.write_buffer(&self.filter.band, 0, &band);
         let blur_strength = blur_val.clamp(0.0, 1.0).to_le_bytes();
         self.queue
             .write_buffer(&self.filter.blur, 0, &blur_strength);
@@ -1309,10 +1438,12 @@ impl Gpu {
             self.overlay_needs_clear = false;
         }
         self.filter.encode(
+            &self.queue,
             &mut encoder,
-            self.width,
-            self.height,
+            (self.width, self.height),
             required_blur_tiers(self.height, protection, self.scale, blur_val > 0.0, glow),
+            band,
+            None,
         );
         if let Some(ts) = timestamps {
             encoder.write_timestamp(&ts.queries, 1);

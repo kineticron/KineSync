@@ -11,15 +11,16 @@ use skrifa::{FontRef, GlyphId, Tag};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Buffer, BufferBindingType,
-    BufferDescriptor, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, Device,
-    Extent3d, FilterMode, FragmentState, LoadOp, Operations, Origin3d, PipelineLayoutDescriptor,
-    PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, StoreOp, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
-    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat,
-    VertexState, VertexStepMode,
+    BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Buffer, BufferBinding,
+    BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState,
+    ColorWrites, CommandEncoder, Device, Extent3d, FilterMode, FragmentState, LoadOp, Operations,
+    Origin3d, PipelineLayoutDescriptor, PrimitiveState, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, SamplerBindingType,
+    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
+    TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState,
+    VertexStepMode,
 };
 
 pub(crate) const ATLAS_SIZE: u32 = 2048;
@@ -30,15 +31,19 @@ const SHADER_UNPREMUL: &str = r#"
 @group(0) @binding(0) var premul_src: texture_2d<f32>;
 @group(0) @binding(1) var sharp_dst: texture_storage_2d<rgba8unorm, write>;
 
+// The changed pixels. The source strip starts at its top row, and a full repaint starts at 0.
+@group(0) @binding(2) var<uniform> area: vec4<u32>;
+
 @compute @workgroup_size(8, 8)
-fn unpremul_to_sharp(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn unpremul_to_sharp(@builtin(global_invocation_id) id: vec3<u32>) {
+    let gid = id.xy + area.xy;
     let size = textureDimensions(sharp_dst);
-    if any(gid.xy >= size) {
+    if any(gid >= min(size, area.zw)) {
         return;
     }
-    let p = textureLoad(premul_src, gid.xy, 0);
+    let p = textureLoad(premul_src, gid - vec2<u32>(0u, area.y), 0);
     let rgb = select(vec3<f32>(0.0), clamp(p.rgb / p.a, vec3<f32>(0.0), vec3<f32>(1.0)), p.a > 1e-6);
-    textureStore(sharp_dst, gid.xy, vec4<f32>(rgb, clamp(p.a, 0.0, 1.0)));
+    textureStore(sharp_dst, gid, vec4<f32>(rgb, clamp(p.a, 0.0, 1.0)));
 }
 "#;
 
@@ -262,6 +267,114 @@ fn instances_as_bytes(insts: &[GlyphInstance]) -> &[u8] {
 fn f32s_as_bytes(vals: &[f32]) -> &[u8] {
     // SAFETY: `f32` is POD with no padding.
     unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals)) }
+}
+
+/// Rows of the reusable strip. Taller changes repaint the whole surface.
+pub(crate) const STRIP_ROWS: u32 = 384;
+
+/// Where the changed area sits in the globals buffer, a uniform offset every device allows.
+const AREA_AT: u64 = 256;
+
+pub(crate) fn region_bytes(v: [u32; 4]) -> [u8; 16] {
+    std::array::from_fn(|i| v[i / 4].to_le_bytes()[i % 4])
+}
+
+fn overlap(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (r[0] < r[2] && r[1] < r[3]).then_some(r)
+}
+
+/// What has to be painted again to turn `old` into `new`.
+pub(crate) enum Change {
+    Nothing,
+    Area([u32; 4]),
+    Everything,
+}
+
+pub(crate) fn change(old: &PreparedAtlas, new: &PreparedAtlas, width: u32, height: u32) -> Change {
+    let same_shape = old.refills == new.refills
+        && old.instances.len() == new.instances.len()
+        && old.runs.len() == new.runs.len()
+        && old
+            .runs
+            .iter()
+            .zip(&new.runs)
+            .all(|(a, b)| a.1 == b.1 && (a.0 == 0) == (b.0 == 0));
+    if !same_shape {
+        return Change::Everything;
+    }
+    let mut area: Option<[u32; 4]> = None;
+    let mut add = |insts: [&[GlyphInstance]; 2]| {
+        for r in insts.into_iter().filter_map(|i| ink_rect(i, width, height)) {
+            area = Some(area.map_or(r, |a| {
+                [
+                    a[0].min(r[0]),
+                    a[1].min(r[1]),
+                    a[2].max(r[2]),
+                    a[3].max(r[3]),
+                ]
+            }));
+        }
+    };
+    for ((old_gid, range), (new_gid, _)) in old.runs.iter().zip(&new.runs) {
+        let range = range.start as usize..range.end as usize;
+        let (a, b) = (&old.instances[range.clone()], &new.instances[range]);
+        if *old_gid > 0 {
+            let (g, h) = (
+                old.groups[*old_gid as usize - 1],
+                new.groups[*new_gid as usize - 1],
+            );
+            if g.alpha != h.alpha
+                || g.bounds != h.bounds
+                || g.transform != h.transform
+                || instances_as_bytes(a) != instances_as_bytes(b)
+            {
+                add([a, b]);
+            }
+            continue;
+        }
+        for (a, b) in a.chunks(1).zip(b.chunks(1)) {
+            if instances_as_bytes(a) != instances_as_bytes(b) {
+                add([a, b]);
+            }
+        }
+    }
+    match area {
+        None => Change::Nothing,
+        Some(a) if a[3] - a[1] <= STRIP_ROWS => Change::Area(a),
+        Some(_) => Change::Everything,
+    }
+}
+
+/// Whole-pixel box around the ink of `insts` inside the viewport.
+fn ink_rect(insts: &[GlyphInstance], width: u32, height: u32) -> Option<[u32; 4]> {
+    let mut all = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for b in insts.iter().map(GlyphInstance::screen_bounds) {
+        all = [
+            all[0].min(b[0]),
+            all[1].min(b[1]),
+            all[2].max(b[2]),
+            all[3].max(b[3]),
+        ];
+    }
+    // Float casts saturate, so off-screen edges clamp to the viewport.
+    let r = [
+        all[0].floor() as u32,
+        all[1].floor() as u32,
+        (all[2].ceil() as u32).min(width),
+        (all[3].ceil() as u32).min(height),
+    ];
+    (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
 
 /// Counts overlapping screen-space quad pairs among ordered instances (instrumentation).
@@ -582,6 +695,9 @@ pub(crate) struct GlyphAtlas {
     inst_buf: Buffer,
     inst_cap: usize,
     total_uploads: usize,
+    full_frames: u32,
+    refills: u32,
+    strip: [(Texture, TextureView); 2],
     premul_tex: Texture,
     premul_view: TextureView,
     group_tex: Texture,
@@ -619,6 +735,8 @@ pub(crate) struct PreparedAtlas {
     pub(crate) overlaps: usize,
     pub(crate) uploads: usize,
     pub(crate) prep_ms: f64,
+    /// A refill can put another glyph at the same texture position.
+    pub(crate) refills: u32,
 }
 
 impl GlyphAtlas {
@@ -646,20 +764,11 @@ impl GlyphAtlas {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let init_g: [f32; 8] = [
-            width as f32,
-            height as f32,
-            ATLAS_SIZE as f32,
-            ATLAS_SIZE as f32,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ];
-        let globals_buf = device.create_buffer_init(&BufferInitDescriptor {
+        let globals_buf = device.create_buffer(&BufferDescriptor {
             label: Some("glyph-atlas-globals"),
-            contents: f32s_as_bytes(&init_g),
+            size: AREA_AT + 16,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("glyph-atlas-shader"),
@@ -913,6 +1022,16 @@ impl GlyphAtlas {
                     },
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let unpremul_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -939,6 +1058,12 @@ impl GlyphAtlas {
             inst_buf,
             inst_cap: MAX_INSTANCES,
             total_uploads: 0,
+            full_frames: 0,
+            refills: 0,
+            strip: [
+                create_premul_texture(device, width, STRIP_ROWS),
+                create_premul_texture(device, width, STRIP_ROWS),
+            ],
             premul_tex,
             premul_view,
             group_tex,
@@ -1028,6 +1153,31 @@ impl GlyphAtlas {
         queue: &Queue,
         frame: &AtlasFrame,
     ) -> Result<PreparedAtlas, FallbackReason> {
+        let first = self.try_prepare_instances(queue, frame);
+        if !matches!(first, Err(FallbackReason::AtlasOverflow)) {
+            return first;
+        }
+        // Glyphs from earlier rows, sizes and songs filled the texture. Keep only
+        // this frame's. A frame too large on its own must not refill every frame.
+        if self.full_frames > 0 {
+            self.full_frames -= 1;
+            return first;
+        }
+        self.entries.clear();
+        self.packer = ShelfPacker::new(ATLAS_SIZE);
+        self.refills = self.refills.wrapping_add(1);
+        let retry = self.try_prepare_instances(queue, frame);
+        if retry.is_err() {
+            self.full_frames = 240;
+        }
+        retry
+    }
+
+    fn try_prepare_instances(
+        &mut self,
+        queue: &Queue,
+        frame: &AtlasFrame,
+    ) -> Result<PreparedAtlas, FallbackReason> {
         let prep_start = Instant::now();
         if let Some(reason) = frame.fallback_reason {
             return Err(reason);
@@ -1100,9 +1250,13 @@ impl GlyphAtlas {
             overlaps,
             uploads,
             prep_ms,
+            refills: self.refills,
         })
     }
 
+    /// Paints `dirty`, or everything, with one isolation pass and one composite
+    /// pass for every run of groups whose pixels stay apart. Each group is
+    /// scissored to its own ink on the way back.
     #[allow(
         clippy::too_many_arguments,
         reason = "Explicit atlas pass encoding inputs"
@@ -1118,6 +1272,7 @@ impl GlyphAtlas {
         instances: &[GlyphInstance],
         runs: &[(u32, std::ops::Range<u32>)],
         groups: &[AtlasGroup],
+        dirty: Option<[u32; 4]>,
     ) -> usize {
         if self.premul_size != (width, height) {
             let (tex, view) = create_premul_texture(device, width, height);
@@ -1127,6 +1282,10 @@ impl GlyphAtlas {
             self.group_tex = gtex;
             self.group_view = gview;
             self.premul_size = (width, height);
+            self.strip = [
+                create_premul_texture(device, width, STRIP_ROWS),
+                create_premul_texture(device, width, STRIP_ROWS),
+            ];
         }
         let globals: [f32; 8] = [
             width as f32,
@@ -1138,83 +1297,36 @@ impl GlyphAtlas {
             0.0,
             0.0,
         ];
-        queue.write_buffer(&self.globals_buf, 0, f32s_as_bytes(&globals));
+        let area = dirty.unwrap_or([0, 0, width, height]);
+        let mut bytes = [0; AREA_AT as usize + 16];
+        bytes[..32].copy_from_slice(f32s_as_bytes(&globals));
+        bytes[AREA_AT as usize..].copy_from_slice(&region_bytes(area));
+        queue.write_buffer(&self.globals_buf, 0, &bytes);
         if !instances.is_empty() {
             queue.write_buffer(&self.inst_buf, 0, instances_as_bytes(instances));
         }
 
-        // Always clear `premul_tex` first.
-        {
-            let _clear_rp = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("glyph-atlas-clear-premul"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &self.premul_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-
-        let mut draw_count = 0usize;
-        for (gid, range) in runs {
-            if *gid == 0 {
-                let mut rp = encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("glyph-atlas-active-pass"),
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &self.premul_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: Operations {
-                            load: LoadOp::Load,
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rp.set_pipeline(&self.pipeline);
-                rp.set_bind_group(0, &self.bind_group, &[]);
-                rp.set_vertex_buffer(0, self.quad_buf.slice(..));
-                rp.set_vertex_buffer(1, self.inst_buf.slice(..));
-                rp.draw(0..6, range.clone());
-                draw_count += 1;
-            } else {
-                let grp = groups[(*gid - 1) as usize];
-                // 1. Render group glyphs at full opacity into isolated `group_tex`.
-                let mut rp = encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("glyph-atlas-group-fill"),
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &self.group_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: Operations {
-                            load: LoadOp::Clear(Color::TRANSPARENT),
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rp.set_pipeline(&self.pipeline);
-                rp.set_bind_group(0, &self.bind_group, &[]);
-                rp.set_vertex_buffer(0, self.quad_buf.slice(..));
-                rp.set_vertex_buffer(1, self.inst_buf.slice(..));
-                rp.draw(0..6, range.clone());
-                drop(rp);
-
-                // 2. Composite `group_tex` once onto `premul_tex` with `grp.alpha` and transformed `grp.bounds`.
+        // A small change is painted into a strip and copied to its place, so the
+        // full-size layers are neither loaded nor stored.
+        let (premul_view, group_view) = match dirty {
+            Some(_) => (&self.strip[0].1, &self.strip[1].1),
+            None => (&self.premul_view, &self.group_view),
+        };
+        let top = area[1];
+        let rects: Vec<_> = runs
+            .iter()
+            .map(|(_, r)| {
+                ink_rect(&instances[r.start as usize..r.end as usize], width, height)
+                    .and_then(|r| overlap(r, area))
+                    .map(|r| [r[0], r[1] - top, r[2], r[3] - top])
+            })
+            .collect();
+        let composites: Vec<_> = runs
+            .iter()
+            .zip(&rects)
+            .map(|((gid, _), rect)| {
+                (*rect)?;
+                let grp = groups.get((*gid as usize).checked_sub(1)?)?;
                 let uniform: [f32; 16] = [
                     width as f32,
                     height as f32,
@@ -1238,7 +1350,7 @@ impl GlyphAtlas {
                     contents: f32s_as_bytes(&uniform),
                     usage: BufferUsages::UNIFORM,
                 });
-                let gbg = device.create_bind_group(&BindGroupDescriptor {
+                Some(device.create_bind_group(&BindGroupDescriptor {
                     label: Some("glyph-atlas-group-bg"),
                     layout: &self.group_bgl,
                     entries: &[
@@ -1248,43 +1360,111 @@ impl GlyphAtlas {
                         },
                         BindGroupEntry {
                             binding: 1,
-                            resource: BindingResource::TextureView(&self.group_view),
+                            resource: BindingResource::TextureView(group_view),
                         },
                     ],
-                });
-                let mut cp_rp = encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("glyph-atlas-group-composite"),
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &self.premul_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: Operations {
-                            load: LoadOp::Load,
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                cp_rp.set_pipeline(&self.group_pipeline);
-                cp_rp.set_bind_group(0, &gbg, &[]);
-                cp_rp.draw(0..6, 0..1);
-                draw_count += 2;
+                }))
+            })
+            .collect();
+        let draw = |rp: &mut wgpu::RenderPass<'_>, range: &std::ops::Range<u32>| {
+            rp.set_pipeline(&self.pipeline);
+            rp.set_bind_group(0, &self.bind_group, &[]);
+            rp.set_vertex_buffer(0, self.quad_buf.slice(..));
+            rp.set_vertex_buffer(1, self.inst_buf.slice(..));
+            rp.draw(0..6, range.clone());
+        };
+        let mut draw_count = 0;
+        let mut first = 0;
+        let mut load = LoadOp::Clear(Color::TRANSPARENT);
+        // The first composite pass also clears, so an empty frame still needs it.
+        while first < runs.len() || matches!(load, LoadOp::Clear(_)) {
+            let mut held: Vec<[u32; 4]> = Vec::new();
+            let mut end = first;
+            while end < runs.len() {
+                if runs[end].0 != 0
+                    && let Some(r) = rects[end]
+                {
+                    if held.iter().any(|&h| overlap(r, h).is_some()) {
+                        break;
+                    }
+                    held.push(r);
+                }
+                end += 1;
             }
+            let pass = |view, load| RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load,
+                    store: StoreOp::Store,
+                },
+            };
+            if !held.is_empty() {
+                let mut rp = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("glyph-atlas-group-fill"),
+                    color_attachments: &[Some(pass(group_view, LoadOp::Clear(Color::TRANSPARENT)))],
+                    ..Default::default()
+                });
+                rp.set_viewport(0.0, -(top as f32), width as f32, height as f32, 0.0, 1.0);
+                for i in (first..end).filter(|&i| runs[i].0 != 0 && rects[i].is_some()) {
+                    draw(&mut rp, &runs[i].1);
+                    draw_count += 1;
+                }
+            }
+            let mut rp = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("glyph-atlas-composite"),
+                color_attachments: &[Some(pass(premul_view, load))],
+                ..Default::default()
+            });
+            rp.set_viewport(0.0, -(top as f32), width as f32, height as f32, 0.0, 1.0);
+            for i in first..end {
+                let Some(r) = rects[i] else { continue };
+                if let Some(bind_group) = &composites[i] {
+                    rp.set_scissor_rect(r[0], r[1], r[2] - r[0], r[3] - r[1]);
+                    rp.set_pipeline(&self.group_pipeline);
+                    rp.set_bind_group(0, bind_group, &[]);
+                    rp.draw(0..6, 0..1);
+                } else {
+                    rp.set_scissor_rect(r[0], r[1], r[2] - r[0], r[3] - r[1]);
+                    draw(&mut rp, &runs[i].1);
+                }
+                draw_count += 1;
+            }
+            load = LoadOp::Load;
+            first = end;
         }
+        self.encode_unpremul(device, encoder, target_view, premul_view, area);
+        draw_count
+    }
+
+    fn encode_unpremul(
+        &self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        target_view: &TextureView,
+        premul_view: &TextureView,
+        area: [u32; 4],
+    ) {
         let unpremul_bg = device.create_bind_group(&BindGroupDescriptor {
             label: Some("glyph-atlas-unpremul-bg"),
             layout: &self.unpremul_bgl,
             entries: &[
                 BindGroupEntry {
                     binding: 0,
-                    resource: BindingResource::TextureView(&self.premul_view),
+                    resource: BindingResource::TextureView(premul_view),
                 },
                 BindGroupEntry {
                     binding: 1,
                     resource: BindingResource::TextureView(target_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: &self.globals_buf,
+                        offset: AREA_AT,
+                        size: BufferSize::new(16),
+                    }),
                 },
             ],
         });
@@ -1294,9 +1474,11 @@ impl GlyphAtlas {
         });
         cp.set_pipeline(&self.unpremul_pipeline);
         cp.set_bind_group(0, &unpremul_bg, &[]);
-        cp.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-        drop(cp);
-        draw_count
+        cp.dispatch_workgroups(
+            (area[2] - area[0]).div_ceil(8),
+            (area[3] - area[1]).div_ceil(8),
+            1,
+        );
     }
 
     pub(crate) fn total_uploads(&self) -> usize {
@@ -1359,6 +1541,64 @@ mod tests {
         };
         assert_eq!(count_screen_overlaps(&[mk(0.0), mk(50.0)]), 0);
         assert_eq!(count_screen_overlaps(&[mk(0.0), mk(20.0), mk(30.0)]), 3);
+    }
+
+    #[test]
+    fn a_repaint_covers_exactly_what_changed() {
+        let mk = |tx: f32, ty: f32| GlyphInstance {
+            dst_origin: [0.0, 0.0],
+            dst_size: [40.0, 40.0],
+            uv_origin: [0.0, 0.0],
+            uv_size: [40.0, 40.0],
+            xform_0: [1.0, 0.0, tx],
+            xform_1: [0.0, 1.0, ty],
+            grad_params: [0.0, 40.0, 1.0, 1.0],
+            glow_params: [0.0; 4],
+            clip_rect: [0.0; 4],
+            mode: 1.0,
+        };
+        let group = AtlasGroup {
+            alpha: 0.5,
+            bounds: [0.0, 0.0, 1000.0, 1000.0],
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        };
+        let frame = |edit: fn(&mut PreparedAtlas)| {
+            let mut frame = PreparedAtlas {
+                instances: vec![mk(10.0, 10.0), mk(60.0, 10.0), mk(10.0, 700.0)],
+                runs: vec![(0, 0..2), (1, 2..3)],
+                groups: vec![group],
+                overlaps: 0,
+                uploads: 0,
+                prep_ms: 0.0,
+                refills: 0,
+            };
+            edit(&mut frame);
+            frame
+        };
+        let area = |edit| match change(&frame(|_| {}), &frame(edit), 1000, 2000) {
+            Change::Nothing => None,
+            Change::Area(area) => Some(area),
+            Change::Everything => Some([0, 0, 1000, 2000]),
+        };
+        assert_eq!(area(|_| {}), None);
+        // A lit glyph repaints itself, a moved one also repaints where it was.
+        assert_eq!(
+            area(|f| f.instances[1].grad_params[2] = 0.5),
+            Some([60, 10, 100, 50])
+        );
+        assert_eq!(
+            area(|f| f.instances[1].xform_0[2] = 80.0),
+            Some([60, 10, 120, 50])
+        );
+        assert_eq!(area(|f| f.groups[0].alpha = 0.6), Some([10, 700, 50, 740]));
+        // Changes too far apart for the strip, or another set of glyphs, repaint it all.
+        let all = Some([0, 0, 1000, 2000]);
+        assert_eq!(
+            area(|f| f.instances.iter_mut().for_each(|i| i.mode = 2.0)),
+            all
+        );
+        assert_eq!(area(|f| f.instances.truncate(2)), all);
+        assert_eq!(area(|f| f.refills = 1), all);
     }
 
     #[test]

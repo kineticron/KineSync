@@ -583,3 +583,5 @@ mod background_tests;
 mod cold_prepare_tests;
 #[cfg(test)]
 mod credits_switch_tests;
+#[cfg(test)]
+mod repaint_tests;
