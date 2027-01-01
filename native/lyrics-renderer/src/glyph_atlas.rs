@@ -330,6 +330,10 @@ pub(crate) const STRIP_ROWS: u32 = 384;
 
 /// Where the changed area sits in the globals buffer, a uniform offset every device allows.
 const AREA_AT: u64 = 256;
+/// After the globals and the changed area: one block per run, then the instances.
+const RUNS_AT: u64 = 512;
+const RUN_BLOCK: u64 = 256;
+const MAX_RUNS: usize = 1024;
 
 pub(crate) fn region_bytes(v: [u32; 4]) -> [u8; 16] {
     std::array::from_fn(|i| v[i / 4].to_le_bytes()[i % 4])
@@ -770,10 +774,11 @@ pub(crate) struct GlyphAtlas {
     packer: ShelfPacker,
     entries: HashMap<GlyphKey, AtlasEntry>,
     pipeline: RenderPipeline,
-    globals_buf: Buffer,
+    /// All a frame changes, so it takes one upload. Each one costs a staging buffer.
+    frame_buf: Buffer,
+    frame_bytes: Vec<u8>,
     bind_group: BindGroup,
     quad_buf: Buffer,
-    inst_buf: Buffer,
     inst_cap: usize,
     total_uploads: usize,
     full_frames: u32,
@@ -786,8 +791,12 @@ pub(crate) struct GlyphAtlas {
     premul_size: (u32, u32),
     unpremul_pipeline: wgpu::ComputePipeline,
     unpremul_bgl: wgpu::BindGroupLayout,
+    /// Full size and strip, with the target they were made for.
+    unpremul_groups: [Option<(TextureView, BindGroup)>; 2],
     group_pipeline: RenderPipeline,
     group_bgl: wgpu::BindGroupLayout,
+    /// Full size and strip.
+    group_bind_groups: [BindGroup; 2],
 }
 
 fn create_premul_texture(device: &Device, width: u32, height: u32) -> (Texture, TextureView) {
@@ -807,6 +816,32 @@ fn create_premul_texture(device: &Device, width: u32, height: u32) -> (Texture, 
     });
     let view = tex.create_view(&TextureViewDescriptor::default());
     (tex, view)
+}
+
+fn group_bind_group(
+    device: &Device,
+    layout: &wgpu::BindGroupLayout,
+    frame_buf: &Buffer,
+    view: &TextureView,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("glyph-atlas-group-bg"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: frame_buf,
+                    offset: 0,
+                    size: BufferSize::new(64),
+                }),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(view),
+            },
+        ],
+    })
 }
 
 pub(crate) struct PreparedAtlas {
@@ -844,10 +879,12 @@ impl GlyphAtlas {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let globals_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("glyph-atlas-globals"),
-            size: AREA_AT + 16,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        let frame_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("glyph-atlas-frame"),
+            size: RUNS_AT
+                + MAX_RUNS as u64 * RUN_BLOCK
+                + (MAX_INSTANCES * std::mem::size_of::<GlyphInstance>()) as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -891,7 +928,11 @@ impl GlyphAtlas {
             entries: &[
                 BindGroupEntry {
                     binding: 0,
-                    resource: globals_buf.as_entire_binding(),
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: &frame_buf,
+                        offset: 0,
+                        size: BufferSize::new(32),
+                    }),
                 },
                 BindGroupEntry {
                     binding: 1,
@@ -913,12 +954,6 @@ impl GlyphAtlas {
             label: Some("glyph-atlas-quad"),
             contents: f32s_as_bytes(&quad),
             usage: BufferUsages::VERTEX,
-        });
-        let inst_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("glyph-atlas-instances"),
-            size: (MAX_INSTANCES * std::mem::size_of::<GlyphInstance>()) as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let stride = std::mem::size_of::<GlyphInstance>() as u64;
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -1028,7 +1063,7 @@ impl GlyphAtlas {
                     visibility: ShaderStages::VERTEX_FRAGMENT,
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: None,
                     },
                     count: None,
@@ -1045,6 +1080,12 @@ impl GlyphAtlas {
                 },
             ],
         });
+        let strip = [
+            create_premul_texture(device, width, STRIP_ROWS),
+            create_premul_texture(device, width, STRIP_ROWS),
+        ];
+        let group_bind_groups = [&group_view, &strip[1].1]
+            .map(|view| group_bind_group(device, &group_bgl, &frame_buf, view));
         let group_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("glyph-atlas-group-pl"),
             bind_group_layouts: &[Some(&group_bgl)],
@@ -1132,18 +1173,15 @@ impl GlyphAtlas {
             packer: ShelfPacker::new(ATLAS_SIZE),
             entries: HashMap::new(),
             pipeline,
-            globals_buf,
+            frame_buf,
+            frame_bytes: Vec::new(),
             bind_group,
             quad_buf,
-            inst_buf,
             inst_cap: MAX_INSTANCES,
             total_uploads: 0,
             full_frames: 0,
             refills: 0,
-            strip: [
-                create_premul_texture(device, width, STRIP_ROWS),
-                create_premul_texture(device, width, STRIP_ROWS),
-            ],
+            strip,
             premul_tex,
             premul_view,
             group_tex,
@@ -1151,8 +1189,10 @@ impl GlyphAtlas {
             premul_size: (width, height),
             unpremul_pipeline,
             unpremul_bgl,
+            unpremul_groups: [None, None],
             group_pipeline,
             group_bgl,
+            group_bind_groups,
         }
     }
 
@@ -1325,6 +1365,9 @@ impl GlyphAtlas {
                 runs.push((g.group_id, idx..idx + 1));
             }
         }
+        if runs.len() > MAX_RUNS {
+            return Err(FallbackReason::InstanceOverflow);
+        }
         if touches(&frame.dots, &instances[frame.dots.len()..]) {
             return Err(FallbackReason::UnsupportedContent);
         }
@@ -1371,6 +1414,9 @@ impl GlyphAtlas {
                 create_premul_texture(device, width, STRIP_ROWS),
                 create_premul_texture(device, width, STRIP_ROWS),
             ];
+            self.group_bind_groups = [&self.group_view, &self.strip[1].1]
+                .map(|view| group_bind_group(device, &self.group_bgl, &self.frame_buf, view));
+            self.unpremul_groups = [None, None];
         }
         let globals: [f32; 8] = [
             width as f32,
@@ -1383,20 +1429,13 @@ impl GlyphAtlas {
             0.0,
         ];
         let area = dirty.unwrap_or([0, 0, width, height]);
-        let mut bytes = [0; AREA_AT as usize + 16];
-        bytes[..32].copy_from_slice(f32s_as_bytes(&globals));
-        bytes[AREA_AT as usize..].copy_from_slice(&region_bytes(area));
-        queue.write_buffer(&self.globals_buf, 0, &bytes);
-        if !instances.is_empty() {
-            queue.write_buffer(&self.inst_buf, 0, instances_as_bytes(instances));
-        }
-
         // A small change is painted into a strip and copied to its place, so the
         // full-size layers are neither loaded nor stored.
         let (premul_view, group_view) = match dirty {
             Some(_) => (&self.strip[0].1, &self.strip[1].1),
             None => (&self.premul_view, &self.group_view),
         };
+        let kind = usize::from(dirty.is_some());
         let top = area[1];
         let rects: Vec<_> = runs
             .iter()
@@ -1411,51 +1450,48 @@ impl GlyphAtlas {
             .zip(&rects)
             .map(|((gid, _), rect)| {
                 (*rect)?;
-                let grp = groups.get((*gid as usize).checked_sub(1)?)?;
-                let uniform: [f32; 16] = [
-                    width as f32,
-                    height as f32,
-                    grp.alpha,
-                    0.0,
-                    grp.bounds[0],
-                    grp.bounds[1],
-                    grp.bounds[2],
-                    grp.bounds[3],
-                    grp.transform[0],
-                    grp.transform[2],
-                    grp.transform[4],
-                    0.0,
-                    grp.transform[1],
-                    grp.transform[3],
-                    grp.transform[5],
-                    0.0,
-                ];
-                let ubuf = device.create_buffer_init(&BufferInitDescriptor {
-                    label: Some("glyph-atlas-group-u"),
-                    contents: f32s_as_bytes(&uniform),
-                    usage: BufferUsages::UNIFORM,
-                });
-                Some(device.create_bind_group(&BindGroupDescriptor {
-                    label: Some("glyph-atlas-group-bg"),
-                    layout: &self.group_bgl,
-                    entries: &[
-                        BindGroupEntry {
-                            binding: 0,
-                            resource: ubuf.as_entire_binding(),
-                        },
-                        BindGroupEntry {
-                            binding: 1,
-                            resource: BindingResource::TextureView(group_view),
-                        },
-                    ],
-                }))
+                groups.get((*gid as usize).checked_sub(1)?)
             })
             .collect();
+        let instances_at = RUNS_AT + runs.len() as u64 * RUN_BLOCK;
+        let bytes = &mut self.frame_bytes;
+        bytes.clear();
+        bytes.resize(instances_at as usize, 0);
+        let mut put = |at: u64, v: &[u8]| bytes[at as usize..][..v.len()].copy_from_slice(v);
+        put(0, f32s_as_bytes(&globals));
+        put(AREA_AT, &region_bytes(area));
+        for (at, grp) in (RUNS_AT..)
+            .step_by(RUN_BLOCK as usize)
+            .zip(&composites)
+            .filter_map(|(at, grp)| Some((at, (*grp)?)))
+        {
+            let uniform: [f32; 16] = [
+                width as f32,
+                height as f32,
+                grp.alpha,
+                0.0,
+                grp.bounds[0],
+                grp.bounds[1],
+                grp.bounds[2],
+                grp.bounds[3],
+                grp.transform[0],
+                grp.transform[2],
+                grp.transform[4],
+                0.0,
+                grp.transform[1],
+                grp.transform[3],
+                grp.transform[5],
+                0.0,
+            ];
+            put(at, f32s_as_bytes(&uniform));
+        }
+        bytes.extend_from_slice(instances_as_bytes(instances));
+        queue.write_buffer(&self.frame_buf, 0, bytes);
         let draw = |rp: &mut wgpu::RenderPass<'_>, range: &std::ops::Range<u32>| {
             rp.set_pipeline(&self.pipeline);
             rp.set_bind_group(0, &self.bind_group, &[]);
             rp.set_vertex_buffer(0, self.quad_buf.slice(..));
-            rp.set_vertex_buffer(1, self.inst_buf.slice(..));
+            rp.set_vertex_buffer(1, self.frame_buf.slice(instances_at..));
             rp.draw(0..6, range.clone());
         };
         let mut draw_count = 0;
@@ -1505,10 +1541,11 @@ impl GlyphAtlas {
             rp.set_viewport(0.0, -(top as f32), width as f32, height as f32, 0.0, 1.0);
             for i in first..end {
                 let Some(r) = rects[i] else { continue };
-                if let Some(bind_group) = &composites[i] {
+                if composites[i].is_some() {
                     rp.set_scissor_rect(r[0], r[1], r[2] - r[0], r[3] - r[1]);
                     rp.set_pipeline(&self.group_pipeline);
-                    rp.set_bind_group(0, bind_group, &[]);
+                    let at = RUNS_AT + i as u64 * RUN_BLOCK;
+                    rp.set_bind_group(0, &self.group_bind_groups[kind], &[at as u32]);
                     rp.draw(0..6, 0..1);
                 } else {
                     rp.set_scissor_rect(r[0], r[1], r[2] - r[0], r[3] - r[1]);
@@ -1519,19 +1556,39 @@ impl GlyphAtlas {
             load = LoadOp::Load;
             first = end;
         }
-        self.encode_unpremul(device, encoder, target_view, premul_view, area);
+        // A resize can hand over another target.
+        if self.unpremul_groups[kind]
+            .as_ref()
+            .is_none_or(|(target, _)| target != target_view)
+        {
+            let group = self.unpremul_group(device, target_view, premul_view);
+            self.unpremul_groups[kind] = Some((target_view.clone(), group));
+        }
+        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("glyph-atlas-unpremul-pass"),
+            timestamp_writes: None,
+        });
+        cp.set_pipeline(&self.unpremul_pipeline);
+        cp.set_bind_group(
+            0,
+            self.unpremul_groups[kind].as_ref().map(|(_, group)| group),
+            &[],
+        );
+        cp.dispatch_workgroups(
+            (area[2] - area[0]).div_ceil(8),
+            (area[3] - area[1]).div_ceil(8),
+            1,
+        );
         draw_count
     }
 
-    fn encode_unpremul(
+    fn unpremul_group(
         &self,
         device: &Device,
-        encoder: &mut CommandEncoder,
         target_view: &TextureView,
         premul_view: &TextureView,
-        area: [u32; 4],
-    ) {
-        let unpremul_bg = device.create_bind_group(&BindGroupDescriptor {
+    ) -> BindGroup {
+        device.create_bind_group(&BindGroupDescriptor {
             label: Some("glyph-atlas-unpremul-bg"),
             layout: &self.unpremul_bgl,
             entries: &[
@@ -1546,24 +1603,13 @@ impl GlyphAtlas {
                 BindGroupEntry {
                     binding: 2,
                     resource: BindingResource::Buffer(BufferBinding {
-                        buffer: &self.globals_buf,
+                        buffer: &self.frame_buf,
                         offset: AREA_AT,
                         size: BufferSize::new(16),
                     }),
                 },
             ],
-        });
-        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("glyph-atlas-unpremul-pass"),
-            timestamp_writes: None,
-        });
-        cp.set_pipeline(&self.unpremul_pipeline);
-        cp.set_bind_group(0, &unpremul_bg, &[]);
-        cp.dispatch_workgroups(
-            (area[2] - area[0]).div_ceil(8),
-            (area[3] - area[1]).div_ceil(8),
-            1,
-        );
+        })
     }
 
     pub(crate) fn total_uploads(&self) -> usize {

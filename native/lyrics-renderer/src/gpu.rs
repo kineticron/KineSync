@@ -108,6 +108,7 @@ struct Filter {
     /// The protected band, then the origin of each changed area, `BLOCK` bytes apart.
     frame: Buffer,
     blur: Buffer,
+    strength: [u8; 4],
     tint: Buffer,
     gaussian: Vec<Buffer>,
     // Textures retained for the lifetime of the bind groups, avoiding per-frame allocation.
@@ -328,6 +329,13 @@ fn read_buffer(device: &Device, buffer: &Buffer) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 impl Filter {
+    /// Playback keeps one strength, and every upload costs a staging buffer.
+    fn set_strength(&mut self, queue: &Queue, strength: [u8; 4]) {
+        if self.strength != strength {
+            queue.write_buffer(&self.blur, 0, &strength);
+            self.strength = strength;
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn new(
         device: &Device,
@@ -513,6 +521,7 @@ impl Filter {
             composite_group,
             frame,
             blur,
+            strength: 1.0_f32.to_le_bytes(),
             tint,
             gaussian,
             _textures: textures,
@@ -1232,8 +1241,7 @@ impl Gpu {
             self.scale,
         ];
         let blur_strength = blur.clamp(0.0, 1.0).to_le_bytes();
-        self.queue
-            .write_buffer(&self.filter.blur, 0, &blur_strength);
+        self.filter.set_strength(&self.queue, blur_strength);
         if overlay.is_none() && self.overlay_needs_clear {
             // The composite always samples this texture. Clear it once on
             // allocation or after credits, on the same queue as the composite.
@@ -1431,8 +1439,7 @@ impl Gpu {
             self.scale,
         ];
         let blur_strength = blur_val.clamp(0.0, 1.0).to_le_bytes();
-        self.queue
-            .write_buffer(&self.filter.blur, 0, &blur_strength);
+        self.filter.set_strength(&self.queue, blur_strength);
         if self.overlay_needs_clear {
             encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("clear empty footer"),
