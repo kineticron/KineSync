@@ -37,6 +37,8 @@ pub(crate) struct DotGlyph {
     pub height: f64,
     pub glyph: vello::Glyph,
     pub ink: vello::kurbo::Rect,
+    /// The bullet is a circle, so it can be drawn without its outline.
+    pub round: bool,
 }
 impl DotGlyph {
     pub fn prepare(fonts: &mut crate::typography::Fonts, row_size: f64) -> Self {
@@ -81,7 +83,9 @@ impl DotGlyph {
             x: ((width - f64::from(ink.x_max - ink.x_min)) / 2.0 - f64::from(ink.x_min)) as f32,
             y: (height / 2.0 + f64::from(ink.y_max + ink.y_min) / 2.0) as f32,
         };
+        let round = crate::glyph_atlas::is_round(&font, size, id);
         Self {
+            round,
             font,
             size,
             width,

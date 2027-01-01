@@ -7,7 +7,7 @@ use crate::{
 };
 use vello::{
     Scene,
-    kurbo::{Affine, BezPath, Circle, Rect, Shape},
+    kurbo::{Affine, BezPath, Circle, Point, Rect, Shape},
     peniko::{BlendMode, Color, Fill, Gradient, color::ColorSpaceTag},
 };
 pub(crate) struct Slice {
@@ -753,7 +753,9 @@ impl TrackScene {
         scene: &mut Scene,
         effect: Effect,
     ) -> ((f32, f32), crate::glyph_atlas::AtlasFrame) {
-        use crate::glyph_atlas::{AtlasFrame, AtlasGlyph, FallbackReason, GlyphEncodeMode};
+        use crate::glyph_atlas::{
+            AtlasDot, AtlasFrame, AtlasGlyph, FallbackReason, GlyphEncodeMode,
+        };
 
         let band = self.frame_appearance(time, scroll, adjust, state, scene, effect);
         let mut atlas = AtlasFrame {
@@ -764,15 +766,33 @@ impl TrackScene {
             atlas.mark_fallback(FallbackReason::UnsupportedContent);
             return (band, atlas);
         }
-        if self.interlude_at(time).is_some() {
+        let spicy = self.style() == Some(Style::Spicy);
+        let scale = f64::from(self.scale);
+        let dots = self.interlude_dots(time, scroll, adjust, state);
+        // Only a round bullet can be drawn as a circle. Other fonts keep the slow path.
+        if spicy && dots.is_some() && !self.dot_glyph.as_ref().is_some_and(|dot| dot.round) {
             atlas.mark_fallback(FallbackReason::UnsupportedContent);
             return (band, atlas);
+        }
+        for dot in dots.into_iter().flatten() {
+            let (fill, shadow) = if spicy {
+                (crate::interlude::SPICY_ALPHA, dot.shadow())
+            } else {
+                (1.0, 0.0)
+            };
+            atlas.dots.push(AtlasDot {
+                center: [dot.center.x as f32, dot.center.y as f32],
+                scale: dot.scale as f32,
+                radius: dot.radius as f32,
+                sigma: (dot.sigma() * scale) as f32,
+                fill: fill as f32,
+                shadow: (fill * shadow) as f32,
+                opacity: dot.opacity as f32,
+            });
         }
 
         let window = self.window(time);
         let active = window.active();
-        let spicy = self.style() == Some(Style::Spicy);
-        let scale = f64::from(self.scale);
         let anchor = self.scroll_anchor();
         let (interlude_row, extra) = self.interlude_shift(time);
         let shift =
@@ -1170,8 +1190,93 @@ impl TrackScene {
         (band, atlas)
     }
 
-    /// Spicy bullet dots / AMLL breathing dots for the active interlude. Drawn
-    /// before the rows at the padded slot origin so no row layer clips them.
+    /// Spicy bullet dots / AMLL breathing dots for the active interlude, at the
+    /// padded slot origin.
+    fn interlude_dots(
+        &self,
+        time: f64,
+        scroll: f64,
+        adjust: &[f64],
+        state: &AppearanceState,
+    ) -> Option<[Dot; 3]> {
+        let (row, slot) = self.interlude_at(time)?;
+        let cached = &self.cached[row];
+        let font = cached.size;
+        if font <= 0.0 || cached.lane <= 0.0 {
+            return None;
+        }
+        let spicy = self.style() == Some(Style::Spicy);
+        let top = self.scroll_anchor() + self.row_top(row) + cached.top - scroll
+            + adjust.get(row).copied().unwrap_or(0.0);
+        let slot_height =
+            crate::interlude::slot_height(&slot, spicy, font, f64::from(self.width), time);
+        if top + slot_height < -40.0 || top > f64::from(self.height) + 40.0 {
+            return None;
+        }
+        let dpr = f64::from(self.scale);
+        let left = |width: f64| {
+            if cached.right {
+                cached.x + cached.lane - width
+            } else {
+                cached.x
+            }
+        };
+        if spicy {
+            if state.interlude.row() != Some(row) {
+                return None;
+            }
+            let (group_scale, group_opacity) =
+                crate::interlude::spicy_group(slot.start, slot.end, time);
+            if group_opacity <= 0.001 || group_scale <= 0.001 {
+                return None;
+            }
+            let dot = self.dot_glyph.as_ref()?;
+            let cell = dot.width;
+            let gap = crate::interlude::SPICY_GAP * dpr;
+            let width = cell * 3.0 + gap * 2.0;
+            let x0 = left(width);
+            let origin = Point::new(x0 + width * 0.5, top + dot.height * 0.5);
+            Some(std::array::from_fn(|index| {
+                let (dot_scale, dot_y, glow, opacity) = state.interlude.dot(index);
+                let cx = x0 + cell * 0.5 + index as f64 * (cell + gap);
+                let cy = origin.y + dot_y * font;
+                Dot {
+                    center: origin + (Point::new(cx, cy) - origin) * group_scale,
+                    scale: dot_scale * group_scale,
+                    radius: (dot.ink.width() + dot.ink.height()) * 0.25,
+                    glow,
+                    opacity: (group_opacity * opacity).clamp(0.0, 1.0),
+                }
+            }))
+        } else {
+            let size = font * crate::interlude::AMLL_DIAMETER;
+            let gap = font * crate::interlude::AMLL_GAP + crate::interlude::AMLL_MARGIN * dpr;
+            let width = size * 3.0 + gap * 2.0;
+            let x0 = left(width);
+            let (group_scale, dots) = crate::interlude::amll_snapshot(
+                time,
+                slot.start,
+                slot.end - crate::interlude::AMLL_SNAPSHOT_BEFORE_END,
+            );
+            if group_scale <= 0.001 {
+                return None;
+            }
+            let origin_x = if cached.right { x0 + width } else { x0 };
+            let origin_y = top + font * crate::interlude::AMLL_TOP + size * 0.5;
+            Some(std::array::from_fn(|index| {
+                let cx = x0 + size * 0.5 + index as f64 * (size + gap);
+                Dot {
+                    center: Point::new(origin_x + (cx - origin_x) * group_scale, origin_y),
+                    scale: group_scale,
+                    radius: size * 0.5,
+                    glow: 0.0,
+                    opacity: dots[index] * state.row(row).map_or(1.0, |r| r.outer),
+                }
+            }))
+        }
+    }
+
+    /// Drawn before the rows so no row layer clips the dots.
     pub(crate) fn draw_interlude_dots(
         &self,
         time: f64,
@@ -1180,136 +1285,92 @@ impl TrackScene {
         state: &AppearanceState,
         scene: &mut Scene,
     ) {
-        let Some((row, slot)) = self.interlude_at(time) else {
-            return;
-        };
-        let cached = &self.cached[row];
-        let font = cached.size;
-        if font <= 0.0 || cached.lane <= 0.0 {
-            return;
-        }
-        let spicy = self.style() == Some(Style::Spicy);
-        let top = self.scroll_anchor() + self.row_top(row) + cached.top - scroll
-            + adjust.get(row).copied().unwrap_or(0.0);
-        let slot_height =
-            crate::interlude::slot_height(&slot, spicy, font, f64::from(self.width), time);
-        if top + slot_height < -40.0 || top > f64::from(self.height) + 40.0 {
-            return;
-        }
         let dpr = f64::from(self.scale);
-        if spicy {
-            if state.interlude.row() != Some(row) {
-                return;
-            }
-            let (group_scale, group_opacity) =
-                crate::interlude::spicy_group(slot.start, slot.end, time);
-            if group_opacity <= 0.001 || group_scale <= 0.001 {
-                return;
-            }
-            let Some(dot) = &self.dot_glyph else { return };
-            let cell = dot.width;
-            let gap = crate::interlude::SPICY_GAP * dpr;
-            let width = cell * 3.0 + gap * 2.0;
-            let x0 = if cached.right {
-                cached.x + cached.lane - width
-            } else {
-                cached.x
-            };
-            let box_height = dot.height;
-            let origin_x = x0 + width * 0.5;
-            let origin_y = top + box_height * 0.5;
-            for index in 0..3 {
-                let (dot_scale, dot_y, glow, opacity) = state.interlude.dot(index);
-                let cx = x0 + cell * 0.5 + index as f64 * (cell + gap);
-                let cy = origin_y + dot_y * font;
-                let px = origin_x + (cx - origin_x) * group_scale;
-                let py = origin_y + (cy - origin_y) * group_scale;
-                let dot_transform = Affine::translate((px, py))
-                    * Affine::scale(dot_scale * group_scale)
-                    * Affine::translate((-cell * 0.5, -box_height * 0.5));
-                // Apply opacity to the combined glyph+shadow, as Animated.View
-                // does. Draw the shadow at its continuously varying local sigma
-                // instead of mixing the shared 2.5/6px row-blur bases.
-                // LIMITATION: Vello 0.12 has no arbitrary glyph-mask blur.
-                // This rounded ink-bounds shadow is an approximation, not
-                // Skia glyph-mask parity; see the review follow-up report.
-                scene.push_layer(
-                    Fill::NonZero,
-                    BlendMode::default(),
-                    (group_opacity * opacity).clamp(0.0, 1.0) as f32,
-                    dot_transform,
-                    &Rect::new(
-                        -32.0 * dpr,
-                        -32.0 * dpr,
-                        cell + 32.0 * dpr,
-                        box_height + 32.0 * dpr,
-                    ),
-                );
-                let shadow = (glow * 0.9).clamp(0.0, 1.0);
-                if shadow > 0.0 {
-                    scene.draw_blurred_rounded_rect(
-                        dot_transform,
-                        dot.ink,
-                        Color::new([
-                            1.0,
-                            0.0,
-                            0.0,
-                            (crate::interlude::SPICY_ALPHA * shadow) as f32,
-                        ]),
-                        dot.ink.width().min(dot.ink.height()) * 0.5,
-                        (4.0 + 6.0 * glow) / 2.0 * dpr,
-                    );
-                }
-                scene
-                    .draw_glyphs(&dot.font)
-                    .font_size(dot.size)
-                    .transform(dot_transform)
-                    .brush(Color::new([
-                        1.0,
-                        0.0,
-                        0.0,
-                        crate::interlude::SPICY_ALPHA as f32,
-                    ]))
-                    .draw(Fill::NonZero, [dot.glyph].into_iter());
-                scene.pop_layer();
-            }
-        } else {
-            let size = font * crate::interlude::AMLL_DIAMETER;
-            let gap = font * crate::interlude::AMLL_GAP + crate::interlude::AMLL_MARGIN * dpr;
-            let width = size * 3.0 + gap * 2.0;
-            let x0 = if cached.right {
-                cached.x + cached.lane - width
-            } else {
-                cached.x
-            };
-            let (group_scale, dots) = crate::interlude::amll_snapshot(
-                time,
-                slot.start,
-                slot.end - crate::interlude::AMLL_SNAPSHOT_BEFORE_END,
-            );
-            if group_scale <= 0.001 {
-                return;
-            }
-            let origin_x = if cached.right { x0 + width } else { x0 };
-            let origin_y = top + font * crate::interlude::AMLL_TOP + size * 0.5;
-            for (index, alpha) in dots.iter().enumerate() {
-                let cx = x0 + size * 0.5 + index as f64 * (size + gap);
-                let px = origin_x + (cx - origin_x) * group_scale;
+        let bullet = self
+            .dot_glyph
+            .as_ref()
+            .filter(|_| self.style() == Some(Style::Spicy));
+        let dots = self.interlude_dots(time, scroll, adjust, state);
+        for shown in dots.into_iter().flatten() {
+            let Some(dot) = bullet else {
                 // Red is coverage; green/blue are exclusively glow emission.
                 // White here silently added a halo even though AMLL has none.
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    encoded(
-                        *alpha * state.row(row).map_or(1.0, |r| r.outer),
-                        0.0,
-                        0.0,
-                        dpr,
-                    ),
+                    encoded(shown.opacity, 0.0, 0.0, dpr),
                     None,
-                    &Circle::new((px, origin_y), size * 0.5 * group_scale),
+                    &Circle::new(shown.center, shown.radius * shown.scale),
+                );
+                continue;
+            };
+            let dot_transform = Affine::translate(shown.center.to_vec2())
+                * Affine::scale(shown.scale)
+                * Affine::translate((-dot.width * 0.5, -dot.height * 0.5));
+            // Apply opacity to the combined glyph+shadow, as Animated.View
+            // does. Draw the shadow at its continuously varying local sigma
+            // instead of mixing the shared 2.5/6px row-blur bases.
+            // LIMITATION: Vello 0.12 has no arbitrary glyph-mask blur.
+            // This rounded ink-bounds shadow is an approximation, not
+            // Skia glyph-mask parity; see the review follow-up report.
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::default(),
+                shown.opacity as f32,
+                dot_transform,
+                &Rect::new(
+                    -32.0 * dpr,
+                    -32.0 * dpr,
+                    dot.width + 32.0 * dpr,
+                    dot.height + 32.0 * dpr,
+                ),
+            );
+            let shadow = shown.shadow();
+            if shadow > 0.0 {
+                scene.draw_blurred_rounded_rect(
+                    dot_transform,
+                    dot.ink,
+                    Color::new([
+                        1.0,
+                        0.0,
+                        0.0,
+                        (crate::interlude::SPICY_ALPHA * shadow) as f32,
+                    ]),
+                    dot.ink.width().min(dot.ink.height()) * 0.5,
+                    shown.sigma() * dpr,
                 );
             }
+            scene
+                .draw_glyphs(&dot.font)
+                .font_size(dot.size)
+                .transform(dot_transform)
+                .brush(Color::new([
+                    1.0,
+                    0.0,
+                    0.0,
+                    crate::interlude::SPICY_ALPHA as f32,
+                ]))
+                .draw(Fill::NonZero, [dot.glyph].into_iter());
+            scene.pop_layer();
         }
+    }
+}
+
+/// One interlude dot, in surface pixels. Its radius is before `scale`.
+struct Dot {
+    center: Point,
+    scale: f64,
+    radius: f64,
+    glow: f64,
+    opacity: f64,
+}
+
+impl Dot {
+    fn shadow(&self) -> f64 {
+        (self.glow * 0.9).clamp(0.0, 1.0)
+    }
+    /// Shadow blur before `scale`, in logical pixels.
+    fn sigma(&self) -> f64 {
+        (4.0 + 6.0 * self.glow) / 2.0
     }
 }

@@ -5,7 +5,7 @@ struct Globals {
     viewport_size: vec2<f32>,
     atlas_size: vec2<f32>,
     // x: 0.0 = white RGBA, 1.0 = encoded appearance (srgb(a), srgb(gn), srgb(gf), cov),
-    //    2.0 = inactive red (1, 0, 0, a * cov)
+    //    2.0 = inactive red (1, 0, 0, a * cov), 3.0 = interlude dot
     // y: unused (reserved)
     encode_mode: vec4<f32>,
 }
@@ -25,7 +25,7 @@ struct VertexIn {
     @location(7) grad_params: vec4<f32>, // (grad_x0, grad_x1, bright_alpha, dark_alpha)
     @location(8) glow_params: vec4<f32>, // (gb_near, gb_far, gd_near, gd_far)
     @location(9) clip_rect: vec4<f32>,   // local (x0, y0, x1, y1); x1 <= x0 means unclipped
-    @location(10) mode: f32,            // 0.0=white, 1.0=encoded appearance, 2.0=inactive red
+    @location(10) mode: f32,            // 0.0=white, 1.0=encoded appearance, 2.0=inactive red, 3.0=dot
 }
 
 struct VertexOut {
@@ -66,12 +66,50 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return out;
 }
 
+// The same approximation of erf that Vello uses.
+fn erf7(x: f32) -> f32 {
+    let y = clamp(x * 1.1283791671, -100.0, 100.0);
+    let yy = y * y;
+    let z = y + (0.24295 + (0.03395 + 0.0104 * yy) * yy) * (y * yy);
+    return z / sqrt(1.0 + z * z);
+}
+
+// Exact part of a pixel on the inner side of a straight edge, `d` pixels inside it.
+fn edge_coverage(d: f32, normal: vec2<f32>) -> f32 {
+    let n = abs(normal);
+    let a = max(n.x, n.y);
+    let b = max(min(n.x, n.y), 1e-4);
+    let far = 0.5 * (a + b) - abs(d);
+    let outside = select(0.5 - abs(d) / a, max(far, 0.0) * max(far, 0.0) / (2.0 * a * b), abs(d) > 0.5 * (a - b));
+    return select(outside, 1.0 - outside, d > 0.0);
+}
+
+// Circle over its own shadow, faded together. The shadow is Vello's blurred
+// rounded rectangle for a square whose corner radius is half its side.
+fn dot_color(p: vec2<f32>, pixel: f32, shape: vec4<f32>, opacity: f32) -> vec4<f32> {
+    let d = length(p) - shape.x;
+    let fill = shape.z * edge_coverage(-d / pixel, p / max(length(p), 1e-5));
+    var shadow = 0.0;
+    if shape.w > 0.0 {
+        let inv = 1.0 / max(shape.y, 1e-5);
+        let gain = 0.5 * erf7(inv * 0.75 * shape.x);
+        // Vello samples its blur at the pixel corner.
+        let s = length(p - 0.5 * pixel) - shape.x;
+        shadow = shape.w * gain * (erf7(inv * (2.0 * shape.x + s)) - erf7(inv * s));
+    }
+    let a = opacity * (fill + shadow * (1.0 - fill));
+    return vec4<f32>(a, 0.0, 0.0, a);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var cov = textureSampleLevel(atlas_tex, atlas_samp, in.uv, 0.0).r;
 
     // Derivatives must be evaluated in uniform control flow.
     let fw = max(fwidth(in.local_pos), vec2<f32>(1e-5));
+    if in.mode > 2.5 {
+        return dot_color(in.local_pos, fw.x, in.grad_params, in.glow_params.x);
+    }
     if in.clip_rect.z > in.clip_rect.x {
         let dx = min(in.local_pos.x - in.clip_rect.x, in.clip_rect.z - in.local_pos.x);
         let dy = min(in.local_pos.y - in.clip_rect.y, in.clip_rect.w - in.local_pos.y);

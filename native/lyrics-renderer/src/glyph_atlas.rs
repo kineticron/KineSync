@@ -1,4 +1,5 @@
 //! Live glyph atlas using `skrifa` analytical non-zero winding rasterization.
+//! Interlude dots are drawn as circles in the same pass.
 //! Unsupported glyphs, clips, paints, or atlas overflow fall back to whole-scene Vello.
 
 use std::collections::HashMap;
@@ -171,10 +172,25 @@ pub struct AtlasGlyph {
     pub group_id: u32,
 }
 
+/// A filled circle with a soft shadow, painted below every glyph. Sizes are before `scale`.
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasDot {
+    /// Surface pixels.
+    pub center: [f32; 2],
+    pub scale: f32,
+    pub radius: f32,
+    pub sigma: f32,
+    pub fill: f32,
+    pub shadow: f32,
+    /// Of the circle and its shadow together.
+    pub opacity: f32,
+}
+
 /// Per-frame ordered atlas draw list plus instrumentation and fallback flag.
 #[derive(Default)]
 pub struct AtlasFrame {
     pub band: (f32, f32),
+    pub dots: Vec<AtlasDot>,
     pub glyphs: Vec<AtlasGlyph>,
     pub groups: Vec<AtlasGroup>,
     pub clip_count: usize,
@@ -257,6 +273,46 @@ impl GlyphInstance {
         }
         [min_x, min_y, max_x, max_y]
     }
+}
+
+fn dot_instance(dot: &AtlasDot) -> GlyphInstance {
+    // Vello paints its blurred rectangle up to 2.5 sigma outside the edge.
+    let reach = if dot.shadow > 0.0 {
+        2.5 * dot.sigma
+    } else {
+        1.0 / dot.scale
+    };
+    let half = dot.radius + reach;
+    GlyphInstance {
+        dst_origin: [-half; 2],
+        dst_size: [2.0 * half; 2],
+        uv_origin: [0.0; 2],
+        uv_size: [0.0; 2],
+        xform_0: [dot.scale, 0.0, dot.center[0]],
+        xform_1: [0.0, dot.scale, dot.center[1]],
+        grad_params: [dot.radius, dot.sigma, dot.fill, dot.shadow],
+        glow_params: [dot.opacity, 0.0, 0.0, 0.0],
+        clip_rect: [0.0; 4],
+        mode: 3.0,
+    }
+}
+
+/// Glyphs replace what lies under them, so dots must not show through text. Glow
+/// beyond 1.25 sigma is at most 2.5 percent and can hide under text unseen.
+fn touches(dots: &[AtlasDot], text: &[GlyphInstance]) -> bool {
+    dots.iter().filter(|dot| dot.opacity > 0.0).any(|dot| {
+        let glow = if dot.shadow > 0.0 {
+            1.25 * dot.sigma
+        } else {
+            0.0
+        };
+        let reach = (dot.radius + glow) * dot.scale;
+        let [x, y] = dot.center;
+        text.iter().any(|glyph| {
+            let b = glyph.screen_bounds();
+            b[0] < x + reach && b[2] > x - reach && b[1] < y + reach && b[3] > y - reach
+        })
+    })
 }
 
 fn instances_as_bytes(insts: &[GlyphInstance]) -> &[u8] {
@@ -540,6 +596,31 @@ fn font_has_color_glyph_tables(font: &FontRef<'_>) -> bool {
         || font.table_data(Tag::new(b"CBDT")).is_some()
         || font.table_data(Tag::new(b"sbix")).is_some()
         || font.table_data(Tag::new(b"SVG ")).is_some()
+}
+
+/// Whether a glyph is one circle, to within one percent of its radius.
+pub(crate) fn is_round(font: &parley::FontData, size: f32, glyph: u32) -> bool {
+    let mut pen = FlatPen::new();
+    let drawn = FontRef::from_index(font.data.as_ref(), font.index)
+        .ok()
+        .and_then(|font| font.outline_glyphs().get(GlyphId::new(glyph)))
+        .is_some_and(|outline| {
+            let settings = DrawSettings::unhinted(Size::new(size), LocationRef::default());
+            outline.draw(settings, &mut pen).is_ok()
+        });
+    let (mut low, mut high) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for s in &pen.segs {
+        low = [low[0].min(s.x0), low[1].min(s.y0)];
+        high = [high[0].max(s.x0), high[1].max(s.y0)];
+    }
+    let center = [(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5];
+    let radius = (high[0] - low[0] + high[1] - low[1]) * 0.25;
+    drawn
+        && radius > 0.0
+        && pen.segs.iter().all(|s| {
+            let distance = (s.x0 - center[0]).hypot(s.y0 - center[1]);
+            (distance - radius).abs() <= radius * 0.01
+        })
 }
 
 /// Rasterizes a single glyph outline using analytical non-zero winding coverage (R8Unorm).
@@ -1182,7 +1263,7 @@ impl GlyphAtlas {
         if let Some(reason) = frame.fallback_reason {
             return Err(reason);
         }
-        if frame.glyphs.len() > self.inst_cap {
+        if frame.dots.len() + frame.glyphs.len() > self.inst_cap {
             return Err(FallbackReason::InstanceOverflow);
         }
         for grp in &frame.groups {
@@ -1194,8 +1275,12 @@ impl GlyphAtlas {
                 return Err(FallbackReason::UnsupportedClip);
             }
         }
-        let mut instances = Vec::with_capacity(frame.glyphs.len());
+        let mut instances: Vec<_> = frame.dots.iter().map(dot_instance).collect();
+        instances.reserve(frame.glyphs.len());
         let mut runs: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
+        if !instances.is_empty() {
+            runs.push((0, 0..instances.len() as u32));
+        }
         let mut uploads = 0usize;
         for g in &frame.glyphs {
             if let Some(r) = g.clip_rect
@@ -1240,6 +1325,9 @@ impl GlyphAtlas {
             } else {
                 runs.push((g.group_id, idx..idx + 1));
             }
+        }
+        if touches(&frame.dots, &instances[frame.dots.len()..]) {
+            return Err(FallbackReason::UnsupportedContent);
         }
         let overlaps = count_screen_overlaps(&instances);
         let prep_ms = prep_start.elapsed().as_secs_f64() * 1000.0;

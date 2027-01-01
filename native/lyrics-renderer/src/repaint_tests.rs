@@ -1,5 +1,5 @@
 //! A partial repaint has to leave the same picture as painting everything.
-use crate::glyph_atlas::{AtlasFrame, AtlasGlyph, AtlasGroup, GlyphEncodeMode};
+use crate::glyph_atlas::{AtlasDot, AtlasFrame, AtlasGlyph, AtlasGroup, GlyphEncodeMode};
 use crate::gpu::Gpu;
 
 const SIZE: (u32, u32) = (640, 1200);
@@ -10,10 +10,21 @@ fn font() -> parley::FontData {
     parley::FontData::new(vello::peniko::Blob::new(std::sync::Arc::new(bytes)), 0)
 }
 
-/// Eight rows. Every second row is an isolated group with its own opacity.
+/// Three dots below eight rows. Every second row is an isolated group with its own opacity.
 fn frame(font: &parley::FontData, first_glyph: u32) -> AtlasFrame {
     let transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut frame = AtlasFrame::default();
+    for i in 0..3u8 {
+        frame.dots.push(AtlasDot {
+            center: [60.0 + f32::from(i) * 50.0, 1100.0],
+            scale: 0.9,
+            radius: 18.0,
+            sigma: 6.0,
+            fill: 0.85,
+            shadow: 0.5,
+            opacity: 0.6,
+        });
+    }
     for row in 0..8u32 {
         let y = 120.0 + row as f32 * 130.0;
         if row % 2 == 1 {
@@ -81,7 +92,9 @@ fn partial_repaint_matches_a_full_one() {
     let mut now = frame(&font, 100);
     let mut previous = paint(&mut live, &now);
     type Step = (&'static str, fn(&mut AtlasFrame));
-    let steps: [Step; 7] = [
+    let steps: [Step; 9] = [
+        ("a dot grows", |f| f.dots[1].scale = 1.05),
+        ("a dot lights up", |f| f.dots[2].opacity = 1.0),
         ("one glyph brightens", |f| f.glyphs[18].dark_alpha = 0.9),
         ("one glyph lifts", |f| f.glyphs[18].transform[5] = -3.5),
         ("a blurred row brightens", |f| f.glyphs[50].dark_alpha = 0.8),
@@ -90,6 +103,7 @@ fn partial_repaint_matches_a_full_one() {
         ("everything scrolls", |f| {
             f.glyphs.iter_mut().for_each(|g| g.transform[5] -= 17.25);
             f.groups.iter_mut().for_each(|g| g.transform[5] -= 17.25);
+            f.dots.iter_mut().for_each(|d| d.center[1] -= 17.25);
         }),
         ("a glyph leaves", |f| drop(f.glyphs.pop())),
     ];
