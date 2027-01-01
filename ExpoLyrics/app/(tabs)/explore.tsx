@@ -573,7 +573,7 @@ export default function BridgeSettingsScreen() {
               <View style={styles.headerCopy}>
                 <Text style={styles.title}>Settings</Text>
               </View>
-              <Image source={require('@/assets/images/R.png')} style={styles.headerLogo} accessibilityLabel="KineSync" />
+              <Image source={require('@/assets/images/logo-small.png')} style={styles.headerLogo} accessibilityLabel="KineSync" />
             </View>
             <View style={styles.summary}>
               <View

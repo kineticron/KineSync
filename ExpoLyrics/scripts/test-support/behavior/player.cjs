@@ -42,7 +42,7 @@ function mountPlayer({ playback, commands, tour, bridge, browser, translate, ale
     'expo-blur': { BlurView: 'BlurView' }, 'expo-linear-gradient': { LinearGradient: 'LinearGradient' },
     'expo-router': { useFocusEffect: noop, useRouter: () => ({}) },
     'expo-keep-awake': { useKeepAwake: noop }, 'expo-file-system/legacy': {}, 'expo-sharing': {},
-    '@/assets/images/R.png': 1,
+    '@/assets/images/R.png': 1, '@/assets/images/logo-small.png': 1,
     '@/components/ui/native-touchable': { NativeTouchable: 'NativeTouchable' },
     '@/components/ui/marquee-text': { MarqueeText: 'MarqueeText' },
     '@/components/onboarding/player-tour-overlay': { PlayerTourOverlay: 'TourOverlay' },

@@ -102,7 +102,7 @@ export const TopBar = memo(function TopBar({
             recyclingKey={`topbar-${artworkUrl}`}
           />
         ) : (
-          <Image source={require('@/assets/images/R.png')} style={styles.coverArt} />
+          <Image source={require('@/assets/images/logo-small.png')} style={styles.coverArt} />
         )}
 
         <View collapsable={false} style={styles.titleWrap}>

@@ -670,7 +670,7 @@ function OnboardingScreen({ onDismiss }: { onDismiss: () => void }) {
               <View style={[index === 0 ? styles.welcomeRow : styles.stepLayout, columnLayout && styles.stepLandscape, index === 1 && threeColumns && styles.appearanceLayoutLandscape]}>
               <View style={[index === 0 ? styles.welcomeArtColumn : styles.stepHeading, columnLayout && styles.headingLandscape, index === 1 && threeColumns && styles.appearanceHeadingLandscape]}>
               {index === 0 ? (
-                  <Image source={require("@/assets/images/R.png")} style={[styles.welcomeLogo, landscape && styles.welcomeLogoLandscape]} accessibilityLabel="KineSync logo" />
+                  <Image source={require("@/assets/images/logo-small.png")} style={[styles.welcomeLogo, landscape && styles.welcomeLogoLandscape]} accessibilityLabel="KineSync logo" />
               ) : (
                 <>
                   {index === 2 && <GlassIcon icon={stepData.icon} active={index === step} />}

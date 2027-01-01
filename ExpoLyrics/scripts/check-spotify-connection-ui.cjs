@@ -207,7 +207,7 @@ async function checkStatusBarSetting() {
     '@react-native-vector-icons/ionicons': 'Icon',
     'expo-image': { Image: 'Image' }, 'expo-blur': { BlurView: 'BlurView' },
     'expo-camera': { useCameraPermissions: () => [] },
-    '@/assets/images/R.png': 1,
+    '@/assets/images/logo-small.png': 1,
     'react-native-gesture-handler': { ScrollView: 'GestureScroll', GestureHandlerRootView: 'GestureRoot' },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
     'react-native-reanimated': { View: 'AnimatedView', FadeInDown: fade, ReduceMotion: {} },

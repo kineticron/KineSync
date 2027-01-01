@@ -36,7 +36,7 @@ function mountScanner(onboarding, { onDismiss = () => {}, serverUrl = '', camera
     'expo-blur': { BlurView: 'BlurView' }, 'expo-image': { Image: 'Image' },
     'expo-linear-gradient': { LinearGradient: 'LinearGradient' }, 'expo-router': { router: {} },
     'expo-camera': { CameraView: 'Camera', useCameraPermissions: () => [{ granted: cameraGranted }, deferred(permissions)] },
-    '@/assets/images/R.png': 1,
+    '@/assets/images/logo-small.png': 1,
     '@/lib/bridge-settings': { saveBridgeSettings: deferred(saves) },
     '@/lib/bridge-client': { bridgeClient: { reconnectNow: () => activation.push(['connect']), disconnect: () => activation.push(['disconnect']) } },
     '@/lib/mobile-lyrics-settings': { saveMobileLyricsSettings: async () => {} },
