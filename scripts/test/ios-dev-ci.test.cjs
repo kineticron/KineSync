@@ -755,8 +755,7 @@ test('Rust lyric surface keeps a full-size viewport, soft moving edge and real d
   assert.doesNotMatch(player, /bottom: 0,\s*overflow: "hidden" as const/);
   // The moving edge is an alpha mask. The opaque band and the transparent
   // gradient fade meet at the dock edge so glyphs never end on a hard cut.
-  // Android's native TextureView requires hardware composition.
-  assert.match(player, /<MaskedView\b[^<>]*\bandroidRenderingMode="hardware"\s+maskElement=/);
+  assert.match(player, /<LyricsEdgeFade\s+mask=/);
   assert.doesNotMatch(player, /\bandroidRenderingMode\s*=\s*\{?\s*["']software["']/);
   assert.match(player, /const lyricsEdgeMaskSolidStyle = useAnimatedStyle\(\(\) => \{[\s\S]*?LYRICS_EDGE_FADE_HEIGHT \* Math\.max\(0, Math\.min\(1, controlsOpacity\.value\)\)[\s\S]*?height: Math\.max\(0, edge - fade\)/);
   assert.match(player, /const lyricsEdgeMaskFadeStyle = useAnimatedStyle\(\(\) => \{[\s\S]*?transform: \[\{ translateY: Math\.max\(0, edge - fade\) \}\],[\s\S]*?height: fade/);
@@ -798,7 +797,7 @@ test('portrait rotation releases the timed iOS Metal surface without retaining i
   const view = fs.readFileSync(path.join(repo, 'ExpoLyrics/components/lyrics/rust/rust-lyrics-view.tsx'), 'utf8');
   const portrait = player.slice(player.indexOf('      {lyricsMounted && ('), player.indexOf('      {!fullscreenAlbumMode && ('));
   assert.doesNotMatch(portrait, /\bexiting=/, 'the masked viewport ancestors cannot retain the native surface');
-  assert.match(portrait, /<MaskedView[\s\S]*?\{portraitLyrics\}/);
+  assert.match(portrait, /<LyricsEdgeFade[\s\S]*?\{portraitLyrics\}/);
   assert.match(player, /const portraitLyrics = Platform\.OS === "ios"\s*\? cloneElement\(rustLyricsView, \{\s*renderContainer: renderPortraitLyrics,\s*fallbackContent: showLyricsRenderer \? undefined : listeningEmptyState,\s*\}\)\s*: renderPortraitLyrics\(listeningEmptyState \?\? lyricsRenderer\)/,
     'the iOS portrait renderer stays at one position through fallback transitions');
   const wrapper = player.slice(player.indexOf('  const renderPortraitLyrics ='), player.indexOf('  const fullscreenChromeOpacityStyle'));

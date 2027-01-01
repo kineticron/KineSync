@@ -100,6 +100,7 @@ Rust gotchas:
 - `ExpoLyrics/modules/kinesync-rust-lyrics/ios/KineSyncRustLyrics.podspec` and `ExpoLyrics/modules/kinesync-rust-lyrics/ios/Fonts/` are iOS packaging and fonts.
 - `ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/KineSyncRustLyricsModule.kt` exposes the Expo module.
 - `ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/KineSyncRustLyricsView.kt` owns the TextureView, Choreographer, touch, and surface lifecycle.
+- `ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/EdgeFadeView.kt` fades the lyrics above the player controls.
 - `ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/RustBridge.kt` declares JNI externals and `ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/java/dev/kineticron/rustlyrics/RustOwner.kt` owns native lifetime and metrics state.
 - `ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/cpp/kinesync_rust_lyrics.cpp` is the JNI shim over the shared C ABI.
 - `ExpoLyrics/modules/kinesync-rust-lyrics/android/src/main/cpp/CMakeLists.txt` links the static Rust archive.

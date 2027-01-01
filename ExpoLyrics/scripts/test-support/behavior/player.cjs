@@ -37,7 +37,7 @@ function mountPlayer({ playback, commands, tour, bridge, browser, translate, ale
       useSharedValue: value => host.react.useRef({ value, get() { return this.value; }, set(next) { this.value = next; } }).current,
     },
     'react-native-safe-area-context': { SafeAreaView: 'SafeArea', useSafeAreaInsets: () => ({ top: safeTop(), bottom: 0, left: 0, right: 0 }) },
-    '@react-native-masked-view/masked-view': 'MaskedView', '@react-native-vector-icons/ionicons': 'Ionicons',
+    '@react-native-masked-view/masked-view': 'MaskedView', 'expo-modules-core': { requireNativeViewManager: (_, name) => name }, '@react-native-vector-icons/ionicons': 'Ionicons',
     'expo-asset': { Asset: { fromModule: () => ({ uri: 'fixture' }) } },
     'expo-blur': { BlurView: 'BlurView' }, 'expo-linear-gradient': { LinearGradient: 'LinearGradient' },
     'expo-router': { useFocusEffect: noop, useRouter: () => ({}) },

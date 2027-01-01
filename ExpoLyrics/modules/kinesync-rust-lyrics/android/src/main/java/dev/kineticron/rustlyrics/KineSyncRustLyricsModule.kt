@@ -69,5 +69,6 @@ class KineSyncRustLyricsModule : Module() {
       AsyncFunction("fling") { view: KineSyncRustLyricsView, velocity: Double, epoch: Double, generation: Double -> view.fling(velocity, epoch, generation) }.runOnQueue(Queues.MAIN)
       AsyncFunction("hitTest") { view: KineSyncRustLyricsView, x: Double, y: Double, promise: Promise -> view.hitTest(x, y, promise) }.runOnQueue(Queues.MAIN)
     }
+    View(EdgeFadeView::class) {}
   }
 }

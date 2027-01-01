@@ -341,9 +341,31 @@ for (const gesture of ['scrub', 'previous long hold', 'next long hold']) {
 // The renderer viewport stays full size. Only the soft alpha mask moves.
 assert.match(source, /collapsable=\{false\}\s+style=\{\[styles.lyricsWrap, lyricsViewportStyle\]\}/);
 assert.match(source, /position: 'absolute', left: 0, right: 0, top: 0, height: Math.max\(0, screenHeight - lyricTop\)/);
-const portraitMask = source.match(/<MaskedView\b[^<>]*\bandroidRenderingMode="hardware"\s+maskElement=[\s\S]*?<\/MaskedView>/)?.[0];
-assert.ok(portraitMask, 'the portrait lyrics mask uses hardware composition');
-assert.match(portraitMask, /\{portraitLyrics\}/, 'the hardware mask owns one stable portrait content slot');
+const portraitMask = source.match(/<LyricsEdgeFade\s+mask=[\s\S]*?<\/LyricsEdgeFade>/)?.[0];
+assert.ok(portraitMask, 'the portrait lyrics fade out above the controls');
+assert.match(portraitMask, /\{portraitLyrics\}/, 'the fade owns one stable portrait content slot');
+// EdgeFadeView.kt reads the opaque part, the soft part and the lyrics by position.
+assert.match(portraitMask, /lyricsEdgeMaskSolidStyle[\s\S]*lyricsEdgeMaskFadeStyle[\s\S]*\{portraitLyrics\}/);
+for (const OS of ['android', 'ios']) {
+  const fade = { exports: {} };
+  const jsx = (type, props) => ({ type, props });
+  const modules = { 'react/jsx-runtime': { jsx, jsxs: jsx }, '@react-native-masked-view/masked-view': 'MaskedView',
+    'react-native': { Platform: { OS }, StyleSheet: { absoluteFill: 'fill' }, View: 'View' },
+    'expo-modules-core': { requireNativeViewManager: (module, view) => `${module}.${view}` } };
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root, 'components/lyrics/lyrics-edge-fade.tsx'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText, { ...fade, require: name => modules[name] });
+  const { type, props } = fade.exports.LyricsEdgeFade({ mask: 'mask', children: 'lyrics' });
+  if (OS === 'android') {
+    assert.equal(type, 'KineSyncRustLyrics.EdgeFadeView', 'Android fades without a mask bitmap');
+    const [mask, lyrics, ...rest] = props.children;
+    assert.deepEqual([mask, lyrics.props.children, lyrics.props.collapsable, rest.length], ['mask', 'lyrics', false, 0]);
+  } else {
+    assert.equal(type.default ?? type, 'MaskedView');
+    assert.equal(props.maskElement, 'mask');
+    assert.equal(props.children, 'lyrics');
+  }
+}
 assert.match(source, /const renderPortraitLyrics = useCallback\([\s\S]*?style=\{\[styles\.lyricsContentInner, lyricsChromeOpacityStyle\]\}\s*>\s*\{content\}/,
   'the portrait wrapper applies chrome opacity to the selected content');
 assert.doesNotMatch(source, /\bandroidRenderingMode\s*=\s*\{?\s*["']software["']/, 'the player never requests software mask composition');

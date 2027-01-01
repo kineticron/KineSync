@@ -1,4 +1,3 @@
-import MaskedView from "@react-native-masked-view/masked-view";
 import { controlsAppIsForeground, controlsShowEdge } from '@/lib/controls-motion';
 import { RustLyricsView } from "@/components/lyrics/rust/rust-lyrics-view";
 import { useSpotifyConnectionStore } from '@/store/spotify-connection-store';
@@ -6,6 +5,7 @@ import { SpotifyConnectionStrip } from '@/components/lyrics/spotify-connection-s
 import { BlurView, BlurTargetView } from "expo-blur";
 import { useAndroidBlurTarget } from "@/components/lyrics/use-android-blur-target";
 import { Asset } from "expo-asset";
+import { LyricsEdgeFade } from "@/components/lyrics/lyrics-edge-fade";
 import { LyricsTypeIcon } from "@/components/lyrics/lyrics-type-icon";
 import { NativeTouchable } from "@/components/ui/native-touchable";
 import { LinearGradient } from "expo-linear-gradient";
@@ -1950,13 +1950,8 @@ export default function HomeScreen() {
           collapsable={false}
           style={[styles.lyricsWrap, lyricsViewportStyle]}
         >
-          {/* Android's native TextureView requires hardware composition.
-              The mask bitmap still invalidates when the dock mask changes. */}
-          <MaskedView
-            pointerEvents="box-none"
-            style={StyleSheet.absoluteFill}
-            androidRenderingMode="hardware"
-            maskElement={
+          <LyricsEdgeFade
+            mask={
               <View
                 pointerEvents="none"
                 accessible={false}
@@ -1983,7 +1978,7 @@ export default function HomeScreen() {
           <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: Math.max(0, screenHeight - lyricTop) }}>
             {portraitLyrics}
           </View>
-          </MaskedView>
+          </LyricsEdgeFade>
         </Reanimated.View>
       )}
 
