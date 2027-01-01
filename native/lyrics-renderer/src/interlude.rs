@@ -20,14 +20,16 @@ pub(crate) const AMLL_SNAPSHOT_BEFORE_END: f64 = 250.0;
 pub(crate) const SPICY_FONT: f64 = 1.3;
 pub(crate) const SPICY_HEIGHT: f64 = 0.65;
 pub(crate) const SPICY_GAP: f64 = 2.88;
+/// Inter Display Bold's bullet advance over its ink width.
+const SPICY_CELL: f64 = 877.0 / 640.0;
 pub(crate) const SPICY_ALPHA: f64 = 0.85;
 pub(crate) const AMLL_DIAMETER: f64 = 0.5;
 pub(crate) const AMLL_GAP: f64 = 0.25;
 pub(crate) const AMLL_MARGIN: f64 = 4.0;
 pub(crate) const AMLL_TOP: f64 = 0.4;
 
-/// The primary bold bullet used by SpicyDot. Its advance
-/// and ink bounds determine the cell, rather than guessed circle dimensions.
+/// The primary bold bullet used by SpicyDot. Its ink bounds determine the cell,
+/// so the gaps do not depend on the side bearings of the iOS system font.
 pub(crate) struct DotGlyph {
     pub font: parley::FontData,
     pub size: f32,
@@ -71,8 +73,8 @@ impl DotGlyph {
         let parsed = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
         let metrics = parsed.glyph_metrics(Size::new(size), &[][..]);
         let glyph_id = skrifa::GlyphId::new(id);
-        let width = f64::from(metrics.advance_width(glyph_id).unwrap());
         let ink = metrics.bounds(glyph_id).unwrap();
+        let width = f64::from(ink.x_max - ink.x_min) * SPICY_CELL;
         let height = row_size * SPICY_FONT * SPICY_HEIGHT;
         let glyph = vello::Glyph {
             id,
@@ -400,6 +402,41 @@ mod tests {
             background_end,
             atoms: Vec::new(),
             backgrounds: Vec::new(),
+        }
+    }
+
+    /// Noto's bullet advance is 3.9 times its ink, Inter's is 1.37 times.
+    #[test]
+    fn spicy_dot_spacing_ignores_wide_font_side_bearings() {
+        for (path, advance) in [
+            ("assets/fonts/InterDisplay-Bold.otf", 877.0 / 640.0),
+            (
+                "modules/kinesync-rust-lyrics/ios/Fonts/NotoSansCJKsc-Bold.otf",
+                1000.0 / 256.0,
+            ),
+        ] {
+            let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ExpoLyrics/");
+            let bytes = std::fs::read(format!("{root}{path}")).unwrap();
+            let font = skrifa::FontRef::new(&bytes).unwrap();
+            let mut fonts = crate::typography::Fonts::default();
+            fonts.context.collection.register_fonts(
+                bytes.clone().into(),
+                Some(parley::fontique::FontInfoOverride {
+                    family_name: Some("Inter Display"),
+                    ..Default::default()
+                }),
+            );
+            let dot = DotGlyph::prepare(&mut fonts, 32.0);
+            assert!(dot.font.data.as_ref() == bytes, "{path}");
+            assert_eq!(dot.size, 32.0 * 1.3 * 2.0);
+            use skrifa::MetadataProvider;
+            let metrics = font.glyph_metrics(skrifa::instance::Size::new(dot.size), &[][..]);
+            let slot = metrics.advance_width(skrifa::GlyphId::new(dot.glyph.id));
+            let ink = dot.ink.width();
+            assert!((f64::from(slot.unwrap()) / ink - advance).abs() < 0.01);
+            assert!((dot.width / ink - 877.0 / 640.0).abs() < 1e-4, "{path}");
+            // The visible dot stays centered in its cell.
+            assert!((dot.ink.x0 + dot.ink.x1 - dot.width).abs() < 1e-3);
         }
     }
 
