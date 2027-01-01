@@ -3,7 +3,8 @@ type ClockState = { playbackRate?: number; anchorPositionMs: number; anchorMonot
 export type RustPaintVoice = { translation?: string; start: number; end: number; text: string; words: { text: string; offset: number; start: number; end: number; joined: boolean; gap_after: boolean; group: number | null; graphemes: string[]; appearance: { emphasized: boolean; origin: number; rtl: boolean; last: boolean; emphasis: { start: number; end: number; index: number; count: number; last: boolean } | null } }[]; cjk_breaks: number[]; opposite: boolean; duet: boolean };
 export type RustCredits = { songwriters?: string[]; attribution?: { provider?: string; community?: boolean; maker?: string; uploader?: string; maker_url?: string; uploader_url?: string } };
 export type RustEmptyState = { title: string; subtitle: string };
-type PreparedTrack = { settings: { style: 'spicy' | 'amll'; font_scale: number; landscape: boolean }; paints: RustPaintVoice[]; backgrounds?: RustPaintVoice[][]; credits?: RustCredits | null; empty?: RustEmptyState | null };
+export type RustTranslation = { scale: number; whole_line: boolean };
+type PreparedTrack = { settings: { style: 'spicy' | 'amll'; font_scale: number; landscape: boolean; translation?: RustTranslation }; paints: RustPaintVoice[]; backgrounds?: RustPaintVoice[][]; credits?: RustCredits | null; empty?: RustEmptyState | null };
 type RustTrackBody = {
   schema: number; track_id: string; settings?: PreparedTrack['settings']; credits?: RustCredits;
   empty?: RustEmptyState; lines: readonly unknown[];

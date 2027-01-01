@@ -42,6 +42,8 @@ pub(crate) struct Policy {
     spicy: bool,
     #[serde(skip)]
     background: bool,
+    #[serde(skip)]
+    whole_line: bool,
 }
 
 fn is_zero(value: &f32) -> bool {
@@ -56,8 +58,9 @@ impl Policy {
         font_size: f32,
         text_width: f32,
     ) -> Self {
+        let scale = settings.translation.scale;
         if settings.style == Style::Spicy {
-            let size = font_size * if background { 0.56 } else { 0.45 };
+            let size = font_size * scale * if background { 0.56 } else { 0.45 };
             let inset = (size * 0.25).min((text_width - dpr).max(0.0));
             // Express the overlay's block padding in translation ems so it
             // follows the mobile type scale and DPR along with the glyphs.
@@ -71,9 +74,10 @@ impl Policy {
                 bottom: size * if background { 0.625 } else { 0.75 },
                 spicy: true,
                 background,
+                whole_line: settings.translation.whole_line,
             };
         }
-        let size = (10.0 * dpr).max(font_size * 0.5);
+        let size = (10.0 * dpr).max(font_size * 0.5) * scale;
         Self {
             size,
             leading: size * 1.5,
@@ -84,6 +88,7 @@ impl Policy {
             bottom: 0.0,
             spicy: false,
             background,
+            whole_line: false,
         }
     }
 }
@@ -102,6 +107,8 @@ struct WordFill {
     pieces: Vec<WordInk>,
     groups: Vec<(usize, usize, usize)>,
     smooth: bool,
+    /// Light every word together instead of following the source words.
+    whole_line: bool,
     history: Mutex<History>,
 }
 
@@ -225,7 +232,12 @@ fn coverage_bounds(run: &parley::Run<'_, ()>, glyphs: &[vello::Glyph]) -> Option
         .reduce(|a, b| a.union(b))
 }
 
-fn prepare_words(layout: &parley::Layout<()>, text: &str, source: &PaintVoice) -> WordFill {
+fn prepare_words(
+    layout: &parley::Layout<()>,
+    text: &str,
+    source: &PaintVoice,
+    whole_line: bool,
+) -> WordFill {
     let mut ranges: Vec<_> = translation_words(text)
         .map(|word| {
             let start = word.as_ptr() as usize - text.as_ptr() as usize;
@@ -383,6 +395,7 @@ fn prepare_words(layout: &parley::Layout<()>, text: &str, source: &PaintVoice) -
     WordFill {
         pieces,
         smooth: smooth_fill(&source.text, ratio),
+        whole_line,
         history: Mutex::new(History {
             time: f64::NAN,
             gradients: vec![f64::NAN; ranges.len()],
@@ -425,13 +438,37 @@ fn has_color_glyphs(font: &parley::FontData) -> bool {
 
 // Follow the existing media clock for both render paths, including after
 // seeks and cache promotion. A short voice releases from its entry level.
-fn spicy_levels(time: f64, (start, end): (f64, f64)) -> (f64, f64) {
+fn spicy_phases(time: f64, (start, end): (f64, f64)) -> (f64, f64) {
     let ease = |elapsed| bezier(elapsed / TRANSITION_MS, 0.37, 0.0, 0.63, 1.0);
-    let entry = ease(time.min(end) - start);
-    let exit = ease(time - end);
-    let mix = |from, to, t| from + (to - from) * t;
+    (ease(time.min(end) - start), ease(time - end))
+}
+
+fn mix(from: f64, to: f64, t: f64) -> f64 {
+    from + (to - from) * t
+}
+
+fn spicy_levels(time: f64, interval: (f64, f64)) -> (f64, f64) {
+    let (entry, exit) = spicy_phases(time, interval);
     let entered = mix(FUTURE_OPACITY, 1.0, entry);
     (mix(entered, SUNG_OPACITY, exit), entry * (1.0 - exit))
+}
+
+/// One level for a whole translated line. It eases between the levels its words
+/// have before, at the end of, and after their own fill.
+fn whole_line_fill(time: f64, interval: (f64, f64), glow: f64, background: bool) -> Ramp {
+    let (entry, exit) = spicy_phases(time, interval);
+    let (_, future, future_opacity, _) = word_style(-20.0, false, false, background);
+    let (active, _, active_opacity, _) = word_style(100.0, true, false, background);
+    let (sung, _, sung_opacity, _) = word_style(100.0, false, true, background);
+    let entered = mix(
+        future * future_opacity * FUTURE_OPACITY,
+        active * active_opacity,
+        entry,
+    );
+    Ramp::solid(
+        mix(entered, sung * sung_opacity * SUNG_OPACITY, exit),
+        if background { 0.0 } else { 0.4 * glow },
+    )
 }
 
 impl Translation {
@@ -487,7 +524,7 @@ impl Translation {
                 ..AlignmentOptions::default()
             },
         );
-        let words = timed.map(|v| prepare_words(&layout, shape_text, v));
+        let words = timed.map(|v| prepare_words(&layout, shape_text, v, p.whole_line));
         let mut scene = Scene::new();
         let mut runs = Vec::new();
         let mut fallback = None;
@@ -807,7 +844,8 @@ impl Translation {
                 let (opacity, active) = spicy_levels(time, interval);
                 let glow = if glow { active } else { 0.0 };
                 for piece in &words.pieces {
-                    let fill = piece.fill(
+                    let fill = words.fill(
+                        piece,
                         history.gradients[piece.index],
                         time,
                         interval,
@@ -973,6 +1011,24 @@ impl WordInk {
 }
 
 impl WordFill {
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &self,
+        piece: &WordInk,
+        position: f64,
+        time: f64,
+        interval: (f64, f64),
+        opacity: f64,
+        glow: f64,
+        background: bool,
+    ) -> Ramp {
+        if self.whole_line {
+            whole_line_fill(time, interval, glow, background)
+        } else {
+            piece.fill(position, time, interval, opacity, glow, background)
+        }
+    }
+
     fn settle(&self, time: f64, sung: bool) {
         let mut history = self.history.lock().unwrap();
         if time != history.time {
@@ -1003,7 +1059,8 @@ impl WordFill {
         };
         let active = time >= interval.0 && time <= interval.1;
         let sung = time > interval.1;
-        let overall = if active && self.smooth {
+        let by_word = active && !self.whole_line;
+        let overall = if by_word && self.smooth {
             ordinal_progress(source.words.len(), (0..source.words.len()).map(gradient_at))
         } else {
             0.0
@@ -1018,7 +1075,7 @@ impl WordFill {
             for (i, (&(mapped, slot, size), previous)) in
                 self.groups.iter().zip(&mut history.gradients).enumerate()
             {
-                *previous = if active {
+                *previous = if by_word {
                     let target = if self.smooth {
                         segment_gradient(overall, i, count)
                     } else {
@@ -1034,7 +1091,7 @@ impl WordFill {
                     } else {
                         follow_gradient(target, *previous)
                     }
-                } else if sung {
+                } else if active || sung {
                     100.0
                 } else {
                     -20.0
@@ -1043,7 +1100,8 @@ impl WordFill {
             history.time = time;
         }
         for piece in &self.pieces {
-            let fill = piece.fill(
+            let fill = self.fill(
+                piece,
                 history.gradients[piece.index],
                 time,
                 interval,
@@ -1498,7 +1556,7 @@ mod tests {
                 _ => Vec::new(),
             })
             .collect();
-        let prepared = prepare_words(&rtl, "لا", source);
+        let prepared = prepare_words(&rtl, "لا", source, false);
         let actual: Vec<_> = prepared
             .pieces
             .iter()
@@ -1510,7 +1568,7 @@ mod tests {
 
         let text = "WWWWWWWWWWWWWWWWWWWW next";
         let wrapped = shape(text, 70.0);
-        let words = prepare_words(&wrapped, text, source);
+        let words = prepare_words(&wrapped, text, source, false);
         let fragments: Vec<_> = words
             .pieces
             .iter()
@@ -1534,7 +1592,7 @@ mod tests {
         let wrapped = shape(&text, 70.0);
         assert!(wrapped.is_rtl());
         assert!(wrapped.len() > 1);
-        let words = prepare_words(&wrapped, &text, source);
+        let words = prepare_words(&wrapped, &text, source, false);
         assert!(words.pieces.len() >= 2);
         for piece in &words.pieces {
             assert!(!piece.runs.is_empty());
@@ -1556,7 +1614,7 @@ mod tests {
         assert!(words.pieces.last().unwrap().inline_offset.abs() < 1e-9);
 
         let spaced = shape("A B", 150.0);
-        let words = prepare_words(&spaced, "A B", source);
+        let words = prepare_words(&spaced, "A B", source, false);
         let advance: f64 = spaced
             .lines()
             .flat_map(|line| line.runs())
@@ -1586,6 +1644,118 @@ mod tests {
                 word_style(100.0, false, true, background),
                 (0.50, 0.35, 0.6, 0.0)
             );
+        }
+    }
+
+    #[test]
+    fn translation_scale_resizes_only_the_translation_in_both_styles() {
+        for item in data()["packets"].as_array().unwrap() {
+            let (mut plain, time, plain_key) = track(item, true);
+            let mut larger = item.clone();
+            larger["visible"]["settings"]["translation"] =
+                serde_json::json!({"scale": 1.5, "whole_line": true});
+            let (mut scaled, _, scaled_key) = track(&larger, true);
+            for track in [&mut plain, &mut scaled] {
+                track.prepare(time).unwrap();
+                track.layout_json().unwrap();
+            }
+            assert_ne!(plain_key, scaled_key);
+            let size = |track: &TrackScene| {
+                let lead = track.cached[0].lead();
+                let policy = &lead.translation.as_ref().unwrap().diagnostics["policy"];
+                let value = |key: &str| policy[key].as_f64().unwrap();
+                (lead.height, value("size"), value("leading"))
+            };
+            let (height, points, leading) = size(&plain);
+            let (scaled_height, scaled_points, scaled_leading) = size(&scaled);
+            assert_eq!(height, scaled_height);
+            assert!((scaled_points / points - 1.5).abs() < 1e-5);
+            assert!((scaled_leading / leading - 1.5).abs() < 1e-5);
+            assert!(scaled.cached[0].height > plain.cached[0].height);
+            for invalid in [
+                serde_json::json!({"scale": 2.5}),
+                serde_json::json!({"scale": 1.0, "other": true}),
+            ] {
+                larger["visible"]["settings"]["translation"] = invalid;
+                let bytes = serde_json::to_vec(&larger["visible"]).unwrap();
+                assert!(TrackPacket::parse(&bytes).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn whole_line_translation_lights_every_word_together() {
+        let fixture = data();
+        let (track, _, _) = track(&fixture["packets"][0], true);
+        let source = track.lines()[0].voice(0).unwrap();
+        let (start, end) = source.interval();
+        let mut fonts = fonts();
+        let mut layouts = LayoutContext::new();
+        for background in [false, true] {
+            let mut prepare = |whole_line| {
+                let settings = Settings {
+                    style: Style::Spicy,
+                    font_scale: 1.0,
+                    translation: crate::typography::TranslationSettings {
+                        scale: 1.0,
+                        whole_line,
+                    },
+                    landscape: false,
+                };
+                Translation::prepare(
+                    "one two three four five six",
+                    &Policy::voice(&settings, 1.0, background, 36.0, 300.0),
+                    false,
+                    0.0,
+                    &mut fonts,
+                    &mut layouts,
+                    false,
+                    Some(source),
+                )
+            };
+            let (words, line) = (prepare(false), prepare(true));
+            // The levels the live painter draws, in glyph order.
+            let levels = |t: &Translation, time: f64| {
+                let interval = (start, end);
+                let (mut scene, mut atlas) = (Scene::new(), AtlasFrame::default());
+                let voice = Some((source, None));
+                t.draw(
+                    &mut scene,
+                    Affine::IDENTITY,
+                    1.0,
+                    time,
+                    interval,
+                    true,
+                    voice,
+                );
+                assert!(t.push_atlas(&mut atlas, Affine::IDENTITY, 1.0, time, interval, true));
+                let glyphs = atlas.glyphs.iter();
+                glyphs
+                    .flat_map(|g| [g.bright_alpha, g.dark_alpha])
+                    .collect::<Vec<_>>()
+            };
+            let one = |time| {
+                let all = levels(&line, time);
+                assert!(!all.is_empty() && all.iter().all(|level| *level == all[0]));
+                all[0]
+            };
+            let middle = (start + end) / 2.0;
+            let sweep = levels(&words, middle);
+            assert!(sweep.iter().any(|level| *level != sweep[0]));
+            // Idle lines look the same in both modes, and every change is eased.
+            for time in [start - 1.0, end + TRANSITION_MS] {
+                assert!((one(time) - levels(&words, time)[0]).abs() < 1e-6);
+            }
+            let lit = one(middle);
+            assert!((lit - if background { 0.75 } else { 0.85 }).abs() < 1e-6);
+            let mut previous = one(start - 1.0);
+            let mut time = start;
+            while time < end + TRANSITION_MS {
+                let level = one(time);
+                assert!((level - previous).abs() < 0.02, "{previous} to {level}");
+                assert!(time > end || level >= previous);
+                (previous, time) = (level, time + 1.0);
+            }
         }
     }
 
@@ -1632,6 +1802,7 @@ mod tests {
             &Settings {
                 style: Style::Spicy,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             },
             1.0,
@@ -1733,6 +1904,7 @@ mod tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let p = Policy::voice(&settings, 2.0, true, 50.0, 300.0);
@@ -1841,6 +2013,7 @@ mod tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let fixture = data();
@@ -2074,6 +2247,7 @@ mod tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let fixture = data();
@@ -2112,6 +2286,7 @@ mod tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let fixture = data();
@@ -2176,6 +2351,7 @@ mod tests {
             &Settings {
                 style: Style::Spicy,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             },
             1.0,
@@ -2261,6 +2437,7 @@ mod tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let p = Policy::voice(&settings, 1.0, true, 36.0, 300.0);
@@ -2312,6 +2489,7 @@ mod tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let p = Policy::voice(&settings, 1.0, false, 33.6, 250.0);
@@ -2467,6 +2645,7 @@ mod tests {
                     bottom: number("bottom"),
                     spicy: true,
                     background: false,
+                    whole_line: false,
                 };
                 let legacy = Translation::prepare(
                     t.diagnostics["text"].as_str().unwrap(),

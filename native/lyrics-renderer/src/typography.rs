@@ -29,6 +29,29 @@ pub struct Settings {
     pub style: Style,
     pub font_scale: f32,
     pub landscape: bool,
+    #[serde(default)]
+    pub translation: TranslationSettings,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TranslationSettings {
+    /// Size relative to each style's own translation size.
+    pub scale: f32,
+    /// Spicy only: light the whole line with its voice, not word by word.
+    pub whole_line: bool,
+}
+impl Default for TranslationSettings {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            whole_line: false,
+        }
+    }
+}
+impl Settings {
+    pub(crate) fn valid(&self) -> bool {
+        (0.5..=2.0).contains(&self.font_scale) && (0.5..=2.0).contains(&self.translation.scale)
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -847,6 +870,7 @@ mod tests {
                 let s = Settings {
                     style,
                     font_scale: 1.0,
+                    translation: Default::default(),
                     landscape,
                 };
                 let w = if landscape { 844 } else { 390 };
@@ -867,6 +891,7 @@ mod tests {
         let s = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let g = s.geometry(390, 1.0, &v);

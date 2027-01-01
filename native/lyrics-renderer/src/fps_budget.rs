@@ -183,6 +183,7 @@ fn settings(style: Style, extent: Extent) -> Settings {
     Settings {
         style,
         font_scale: 1.0,
+        translation: Default::default(),
         landscape: extent.landscape,
     }
 }

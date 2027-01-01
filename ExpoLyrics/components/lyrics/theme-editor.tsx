@@ -15,6 +15,7 @@ import {
   Modal,
   Platform,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -96,10 +97,11 @@ import { useAlbumColors, useAlbumSample, resolveAlbumColors } from './use-lyric-
 const fadeIn = FadeIn.duration(220);
 const fadeOut = FadeOut.duration(180);
 const cover = require('@/assets/images/R.png');
-const steps = ['style', 'size', 'highlight', 'accent', 'dynamic', 'surrounding'] as const;
+const steps = ['style', 'size', 'translation', 'highlight', 'accent', 'dynamic', 'surrounding'] as const;
 const labels = [
   'Lyric style',
   'Text size',
+  'Translation options',
   'Highlight color',
   'UI accent',
   'Background',
@@ -108,12 +110,14 @@ const labels = [
 const stepIcons = [
   'text-outline',
   'resize-outline',
+  'language-outline',
   'color-wand-outline',
   'sparkles-outline',
   'layers-outline',
   'contrast-outline',
 ] as const;
 
+const SWITCH_TRACK_COLOR = { false: '#47534F', true: '#8FF0C4' } as const;
 const art = 'Match album art';
 const display = (value: string) => (value === 'native' ? 'Default' : value === 'album' ? art : value);
 
@@ -1069,6 +1073,7 @@ export function ThemeEditor({
   const values = [
     draft.style === 'spicy' ? 'Spicy' : 'AMLL',
     draft.size + '%',
+    (draft.translationSize ?? 100) + '%' + (draft.style === 'spicy' && draft.translationWholeLine ? ' · Whole line' : ''),
     display(draft.highlight),
     display(draft.accent),
     draft.dynamic
@@ -1574,6 +1579,35 @@ export function ThemeEditor({
                                 });
                               }}
                             />
+                          )}
+
+                          {field === 'translation' && (
+                            <>
+                              <Text style={s.sliderMiniLabel}>Translation size</Text>
+                              <PercentageSlider
+                                scrollRef={scrollRef}
+                                label="Translation size"
+                                value={draft.translationSize ?? 100}
+                                min={80}
+                                max={160}
+                                change={(translationSize) => change({ ...draft, translationSize })}
+                              />
+                              {draft.style === 'spicy' && (
+                                <View style={s.row}>
+                                  <View style={s.flex}>
+                                    <Text style={s.label}>Light whole line at once</Text>
+                                    <Text style={s.note}>Instead of word by word</Text>
+                                  </View>
+                                  <Switch
+                                    accessibilityLabel="Light whole translated line at once"
+                                    value={!!draft.translationWholeLine}
+                                    onValueChange={(translationWholeLine) => change({ ...draft, translationWholeLine })}
+                                    trackColor={SWITCH_TRACK_COLOR}
+                                    thumbColor="#FFFFFF"
+                                  />
+                                </View>
+                              )}
+                            </>
                           )}
 
                           {(field === 'highlight' || field === 'accent') && (

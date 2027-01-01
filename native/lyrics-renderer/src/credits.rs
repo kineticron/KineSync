@@ -365,6 +365,7 @@ fn provider_link_is_limited_to_shaped_name() {
                 style,
                 landscape,
                 font_scale: 1.0,
+                translation: Default::default(),
             };
             let mut credits = Credits {
                 songwriters: vec!["Writer".into()],

@@ -69,7 +69,7 @@ const imports = {
   'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: 'ios' }, AppState: {},
     StyleSheet: { create: x => x }, useWindowDimensions: () => ({ width: 390, height: 640 }),
     Linking: { openURL: url => { opened.push(url); return Promise.resolve(); } }, PanResponder: { create: handlers => ({ panHandlers: handlers }) } },
-  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 13, monotonicMs: () => 1000 }), requireNativeViewManager: () => 'NativeView' },
+  'expo-modules-core': { requireOptionalNativeModule: () => ({ abiVersion: () => 14, monotonicMs: () => 1000 }), requireNativeViewManager: () => 'NativeView' },
   '@/store/playback-store': { usePlaybackStore: Object.assign(select => select(state), { getState: () => state, subscribe: subscribeStore }) },
   '@/lib/lrc-red-link': require('../lib/lrc-red-link.js'),
   '@/lib/rust-lyrics-protocol': require('../lib/rust-lyrics-protocol.js'),
@@ -127,6 +127,22 @@ assert.ok(!staticRender.some(n => n.type === 'NativeView'), 'static Spicy lyrics
 const plainContent = nodes(plainView.type(plainView.props));
 assert.equal(plainContent[0].type, 'ScrollView');
 assert.ok(plainContent.some(n => n.type === 'Text' && n.props.children === 'Plain text'));
+assert.equal(plainView.props.translationScale, 1);
+const translationTheme = (translationSize, translationWholeLine) =>
+  ({ theme: { highlight: '', size: 100, surrounding: 60, translationSize, translationWholeLine } });
+const resizedStatic = renderPortrait(translationTheme(140, false)).find(n => n.type === staticView.exports.StaticLyricsView);
+assert.equal(resizedStatic.props.translationScale, 1.4, 'plain lyrics use the saved translation size');
+for (const lyricsStyle of ['spicy', 'amll']) {
+  state = { ...initial, lyricsStyle, lyrics: [{ ...partialLine, translatedText: 'Premier' }] };
+  const packet = theme => JSON.parse(render(theme).find(n => n.type === 'NativeView').props.trackJson);
+  const before = packet();
+  assert.deepEqual(before.settings.translation, { scale: 1, whole_line: false });
+  const larger = packet(translationTheme(140, false));
+  assert.deepEqual(larger.settings.translation, { scale: 1.4, whole_line: false }, 'a saved size reaches a mounted view');
+  const whole = packet(translationTheme(140, true));
+  assert.deepEqual(whole.settings.translation, { scale: 1.4, whole_line: true });
+  assert.ok(before.generation < larger.generation && larger.generation < whole.generation, 'each change revises the packet');
+}
 state = { ...initial, lyrics: [partialLine, staticLine], lyricsSource: 'spicy-lyrics-syllable' };
 const partialPacket = JSON.parse(render().find(n => n.type === 'NativeView').props.trackJson);
 assert.ok(partialPacket.lines.length > 0, 'partial timed data remains renderable');

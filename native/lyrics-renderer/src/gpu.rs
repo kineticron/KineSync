@@ -2938,6 +2938,7 @@ mod ownership_tests {
         let settings = crate::typography::Settings {
             style: crate::typography::Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let footer = crate::credits::build(

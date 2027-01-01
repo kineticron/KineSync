@@ -16,6 +16,10 @@ export type Theme = {
   staticBlur?: number;
   /** Static cover dim scrim (0-90, default 50). */
   staticDim?: number;
+  /** Translated line size, relative to the lyric style's own (80-160, default 100). */
+  translationSize?: number;
+  /** Spicy only: light the whole translated line at once. */
+  translationWholeLine?: boolean;
 };
 
 /** Curated coolors.co-inspired swatch palettes with pure white included for reveal & UI accent. */
@@ -144,7 +148,13 @@ export function contrast(a: string, b: string) {
 
 export function rendererTheme(theme: Theme, reveal: string) {
   const stock = theme.highlight === 'native' && theme.surrounding === 60 && !theme.explicitBrightness;
-  return { size: theme.size, highlight: stock ? '' : reveal, surrounding: theme.surrounding };
+  return {
+    size: theme.size,
+    highlight: stock ? '' : reveal,
+    surrounding: theme.surrounding,
+    translationSize: theme.translationSize ?? 100,
+    translationWholeLine: !!theme.translationWholeLine,
+  };
 }
 
 export function encodeTheme(t: Theme) {
@@ -163,6 +173,8 @@ export function encodeTheme(t: Theme) {
     ...(t.staticStyle === 'solid' ? ['ss=o'] : []),
     ...(t.staticBlur !== undefined && t.staticBlur !== 60 ? ['sb=' + t.staticBlur] : []),
     ...(t.staticDim !== undefined && t.staticDim !== 50 ? ['sd=' + t.staticDim] : []),
+    ...(t.translationSize !== undefined && t.translationSize !== 100 ? ['ts=' + t.translationSize] : []),
+    ...(t.translationWholeLine ? ['tw=1'] : []),
   ].join(';');
 }
 
@@ -204,6 +216,13 @@ export function decodeTheme(code: string): Theme {
         break;
       case 'sd':
         t.staticDim = number(v, 0, 90);
+        break;
+      case 'ts':
+        t.translationSize = number(v, 80, 160);
+        break;
+      case 'tw':
+        if (v !== '1') invalid();
+        t.translationWholeLine = true;
         break;
       case 'd':
         t.dynamic = v === '1' ? true : v === '0' ? false : invalid();

@@ -131,7 +131,7 @@ function loadNative(): { api: NativeApi | null; view: React.ComponentType<Props>
   if (Platform.OS !== 'ios' && Platform.OS !== 'android') return { api: null, view: null, error: 'Rust native surfaces require iOS or Android' };
   try {
     const api = requireOptionalNativeModule<NativeApi>('KineSyncRustLyrics');
-    if (!api || api.abiVersion() !== 13) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
+    if (!api || api.abiVersion() !== 14) return { api: null, view: null, error: 'Use a KineSync build with the compatible Rust lyrics module. Expo Go is unsupported.' };
     return { api, view: requireNativeViewManager<Props>('KineSyncRustLyrics'), error: '' };
   } catch (error) { return { api: null, view: null, error: `Rust module unavailable: ${String(error)}` }; }
 }
@@ -217,7 +217,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   theme, onDemoPresented, demoLyrics, demoPlayback, demoDurationMs = 25000, demoStyle = 'spicy', demoInteractive = false, cardPreview = false, fontScale: demoFontScale, showTranslatedText, renderContainer, fallbackContent }: {
   active: boolean; deferPlaybackAnchors?: boolean; previewPositionMs?: number | null; previewPositionSource?: ScrubPreviewSource; tapToSeekEnabled: boolean; autoFollowEnabled?: boolean; resumeAutoFollowSignal?: number;
   albumWakeID?: number | null; onAlbumWakeReady?: (wakeID: number) => void; onWakeDrawSupported?: (supported: boolean) => void;
-  theme?: {highlight: string; size: number; surrounding: number};
+  theme?: {highlight: string; size: number; surrounding: number; translationSize: number; translationWholeLine: boolean};
   demoLyrics?: LyricLine[]; demoPlayback?: PreviewPlaybackAnchor; demoDurationMs?: number; demoStyle?: LyricsStyle;
   demoInteractive?: boolean; cardPreview?: boolean;
   onDemoPresented?: (presented: boolean) => void;
@@ -293,18 +293,21 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   const fontScale = ((isDemo ? demoFontScale : undefined) ?? (landscape ? LANDSCAPE_FONT_SCALE : 1)) * ((theme?.size ?? 100) / 100);
   const highlight = theme?.highlight;
   const level = theme?.surrounding;
+  const translationScale = (theme?.translationSize ?? 100) / 100;
+  const translationWholeLine = theme?.translationWholeLine ?? false;
   const prepared = useMemo(() => {
     const started = performance.now();
     if (showingFallback || showStaticLyrics) return { body: null, key: '', error: '', started };
     try {
-      const base = prepareRustTrackBody(trackId, lyrics, style === 'amll' ? 'amll' : 'spicy', fontScale, landscape, showTranslation, credits, empty);
+      const base = prepareRustTrackBody(trackId, lyrics, style === 'amll' ? 'amll' : 'spicy', fontScale, landscape, showTranslation, credits, empty,
+        { scale: translationScale, whole_line: translationWholeLine });
       const body = highlight ? { ...base, theme: [
         ...[1, 3, 5].map(i => parseInt(highlight.slice(i, i + 2), 16)), level,
       ] } : base;
       return { body, key: rustTrackContentKey(body), error: '', started };
     }
     catch (error) { return { body: null, key: '', error: String(error), started }; }
-  }, [highlight, level, lyrics, trackId, style, fontScale, landscape, showTranslation, credits, empty, showingFallback, showStaticLyrics]);
+  }, [highlight, level, lyrics, trackId, style, fontScale, landscape, showTranslation, translationScale, translationWholeLine, credits, empty, showingFallback, showStaticLyrics]);
   const [previousRevision, setRevision] = useState<PacketRevision | null>(null);
   const contentKey = prepared.error || prepared.key;
   let packetRevision = previousRevision;
@@ -723,7 +726,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   }
   if (showStaticLyrics) {
     const staticLyrics = <StaticLyricsView key={trackId} lines={rawLyrics} fontScale={fontScale} landscape={landscape}
-      showTranslation={showTranslation} credits={credits} providerUrl={metadata?.attribution?.url} interactive={interactive}
+      showTranslation={showTranslation} translationScale={translationScale} credits={credits} providerUrl={metadata?.attribution?.url} interactive={interactive}
       shouldRevealTap={shouldRevealTap} onUserInteraction={onUserInteraction} />;
     const content = debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
     return renderContainer ? renderContainer(content, false) : content;

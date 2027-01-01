@@ -88,7 +88,7 @@ Parity gotchas:
 
 Rust gotchas:
 
-- Current ABI is 11.
+- Current ABI is 14.
 - ABI changes must stay aligned across `native/lyrics-renderer/src/ffi.rs`, `native/lyrics-renderer/include/KineSyncLyrics.h`, the Swift module guard, the JS guard in `ExpoLyrics/components/lyrics/rust/rust-lyrics-view.tsx`, and Rust tests.
 - Rebuild the custom development client after ABI or native changes. Expo Go cannot load the Rust surface.
 - On rescue, plain `cargo` has no configured default. Explicit `+1.97.0` works. Use an installed project-compatible toolchain elsewhere rather than installing or changing defaults blindly.

@@ -4,7 +4,7 @@ import type { LyricLine } from '@/types/bridge';
 import { buildNativeVoice, type NativeLyricsStyle, type NativeVoice } from '@/components/lyrics/native/native-lyrics-model';
 import { spicyIsRtl } from '@/components/lyrics/native/spicy-text-policy';
 import { isCJK } from '@/components/lyrics/native/amll-reference-is-cjk';
-import { buildRustTrackBody, encodeRustTrack, type RustCredits, type RustEmptyState } from './rust-lyrics-protocol';
+import { buildRustTrackBody, encodeRustTrack, type RustCredits, type RustEmptyState, type RustTranslation } from './rust-lyrics-protocol';
 
 export type { RustCredits };
 
@@ -28,7 +28,7 @@ function backgroundBlocks(line: LyricLine, style: NativeLyricsStyle) {
 
 export function prepareRustTrackBody(trackId: string, lines: LyricLine[],
   style: NativeLyricsStyle, fontScale = 1, landscape = false, showTranslation = true,
-  credits: RustCredits | null = null, empty: RustEmptyState | null = null) {
+  credits: RustCredits | null = null, empty: RustEmptyState | null = null, translation?: RustTranslation) {
   const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'word' }) : new Segmenter(undefined, { granularity: 'word' });
   const duet = lines.some(row => landscape ? !row.oppositeAligned : !!row.oppositeAligned);
   const edges = (voice: NativeVoice) => {
@@ -63,11 +63,11 @@ export function prepareRustTrackBody(trackId: string, lines: LyricLine[],
   });
   const paints = packetLines.map(line => paint(buildNativeVoice(line.syllables, line.lineStartTime, line.lineEndTime,
     style, showTranslation ? line.translatedText : undefined), !!line.oppositeAligned));
-  return buildRustTrackBody(trackId, packetLines, { settings: { style, font_scale: fontScale, landscape }, paints, backgrounds, credits, empty });
+  return buildRustTrackBody(trackId, packetLines, { settings: { style, font_scale: fontScale, landscape, ...(translation ? { translation } : {}) }, paints, backgrounds, credits, empty });
 }
 
 export function prepareRustTrack(trackId: string, generation: number, lines: LyricLine[],
   style: NativeLyricsStyle, fontScale?: number, landscape?: boolean, showTranslation?: boolean,
-  credits?: RustCredits | null, empty?: RustEmptyState | null) {
-  return encodeRustTrack(prepareRustTrackBody(trackId, lines, style, fontScale, landscape, showTranslation, credits, empty), generation);
+  credits?: RustCredits | null, empty?: RustEmptyState | null, translation?: RustTranslation) {
+  return encodeRustTrack(prepareRustTrackBody(trackId, lines, style, fontScale, landscape, showTranslation, credits, empty, translation), generation);
 }

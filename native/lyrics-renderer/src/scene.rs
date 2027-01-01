@@ -661,8 +661,7 @@ impl TrackScene {
             || !scale.is_finite()
             || !(0.5..=4.0).contains(&scale)
             || !fonts.ready
-            || !settings.font_scale.is_finite()
-            || !(0.5..=2.0).contains(&settings.font_scale)
+            || !settings.valid()
         {
             return Err("Invalid lazy layout settings or fonts".into());
         }
@@ -2487,6 +2486,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let track = TrackScene::with_fonts_eager(
@@ -2578,6 +2578,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut full = TrackScene::with_fonts(
@@ -2713,6 +2714,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut track = TrackScene::with_fonts(
@@ -2754,6 +2756,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut lines = source(1000);
@@ -2847,6 +2850,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut track =
@@ -2949,6 +2953,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -2988,6 +2993,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -3133,6 +3139,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -3190,6 +3197,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let key = LayoutCache::key("test-track", &lines, &settings, 390, 640, 1.0).unwrap();
@@ -3252,6 +3260,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut track =
@@ -3296,6 +3305,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut fonts = fonts();
@@ -3358,6 +3368,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut track =
@@ -3409,6 +3420,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let credits = crate::live::Credits {
@@ -3474,6 +3486,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let credits = crate::live::Credits {
@@ -3518,6 +3531,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let credits = crate::live::Credits {
@@ -3581,6 +3595,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let credits = crate::live::Credits {
@@ -3642,6 +3657,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -4123,6 +4139,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track = TrackScene::with_fonts(
@@ -4178,6 +4195,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -4224,6 +4242,7 @@ mod lazy_tests {
                 Some(&Settings {
                     style: Style::Amll,
                     font_scale: 1.0,
+                    translation: Default::default(),
                     landscape: false,
                 }),
                 &mut fonts(),
@@ -4271,6 +4290,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -4337,6 +4357,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -4550,6 +4571,7 @@ mod lazy_tests {
                 let settings = Settings {
                     style,
                     font_scale: 1.0,
+                    translation: Default::default(),
                     landscape: false,
                 };
                 let mut track = TrackScene::with_fonts(
@@ -4623,6 +4645,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -4669,6 +4692,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Spicy,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =
@@ -4756,6 +4780,7 @@ mod lazy_tests {
             let settings = Settings {
                 style: Style::Spicy,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut track =
@@ -4814,6 +4839,7 @@ mod lazy_tests {
                         let settings = Settings {
                             style,
                             font_scale: 1.0,
+                            translation: Default::default(),
                             landscape: false,
                         };
                         let mut lines = source(12);
@@ -4945,6 +4971,7 @@ mod lazy_tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut track = TrackScene::with_fonts(
@@ -5113,6 +5140,7 @@ mod lazy_tests {
         let settings = Settings {
             style: Style::Amll,
             font_scale: 1.0,
+            translation: Default::default(),
             landscape: false,
         };
         let mut track =

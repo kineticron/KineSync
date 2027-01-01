@@ -391,6 +391,7 @@ fn run(
     let settings = Settings {
         style,
         font_scale: 1.0,
+        translation: Default::default(),
         landscape: false,
     };
     let mut track = TrackScene::with_fonts(

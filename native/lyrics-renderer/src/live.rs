@@ -89,10 +89,7 @@ impl TrackPacket {
         // client-compatibility gate. Old packets parse with no backgrounds.
         if packet.schema != 6
             || packet.theme.is_some_and(|t| !(40..=90).contains(&t[3]))
-            || packet
-                .settings
-                .as_ref()
-                .is_some_and(|s| !s.font_scale.is_finite() || !(0.5..=2.0).contains(&s.font_scale))
+            || packet.settings.as_ref().is_some_and(|s| !s.valid())
             || packet.generation == 0
             || packet.render_epoch == Some(0)
             || packet.track_id.is_empty()

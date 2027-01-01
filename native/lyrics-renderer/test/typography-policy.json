@@ -43,7 +43,7 @@
     },
     {
       "path": "ExpoLyrics/lib/rust-lyrics-preparation.ts",
-      "sha256": "78945cf987f219a4d849327997d6af39b98ff28d629d6a096682cab683982bd3"
+      "sha256": "143c84b4d68e4b62106ce057c84362bb3f9e0a6427f01610c9e30b0ebd6f3c13"
     },
     {
       "path": "ExpoLyrics/components/lyrics/native/spicy-native-layout.ts",

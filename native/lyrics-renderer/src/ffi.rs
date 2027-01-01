@@ -274,7 +274,7 @@ fn dimensions(width: u32, height: u32, scale: f32) -> Result<(), String> {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kr_abi_version() -> u32 {
-    13
+    14
 }
 /// # Safety
 /// `layer` is a CAMetalLayer on iOS or ANativeWindow on Android.
@@ -2403,6 +2403,7 @@ mod tests {
             let settings = Settings {
                 style: Style::Amll,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             let mut fonts = Fonts::default();
@@ -3225,7 +3226,7 @@ mod tests {
 
     #[test]
     fn abi_v11_metrics_layout_matches_header() {
-        assert_eq!(kr_abi_version(), 13);
+        assert_eq!(kr_abi_version(), 14);
         assert_eq!(std::mem::size_of::<Metrics>(), 168);
         assert_eq!(std::mem::offset_of!(Metrics, capabilities), 80);
         assert_eq!(std::mem::offset_of!(Metrics, animating), 84);
@@ -3352,6 +3353,7 @@ mod tests {
             let settings = Settings {
                 style,
                 font_scale: 1.0,
+                translation: Default::default(),
                 landscape: false,
             };
             for hz in [60, 120] {

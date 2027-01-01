@@ -390,6 +390,7 @@ fn credits_switch_maps_changed_row_sets_by_lyric_or_time() {
             style: Style::Amll,
             landscape: false,
             font_scale: 1.0,
+            translation: Default::default(),
         };
         let mut next =
             TrackScene::with_fonts(lines, 390, 640, 1.0, Some(&settings), &mut fonts).unwrap();
@@ -460,6 +461,7 @@ fn rewritten_row_restores_the_saved_manual_time_before_considering_playback() {
     let settings = crate::typography::Settings {
         style: Style::Spicy,
         font_scale: 1.0,
+        translation: Default::default(),
         landscape: false,
     };
     let mut next =

@@ -112,6 +112,7 @@ fn host_typography_effect_budget() {
                 let settings = Settings {
                     style,
                     font_scale: if landscape { 0.9 } else { 1.0 },
+                    translation: Default::default(),
                     landscape,
                 };
                 let mut variant = TrackScene::with_fonts(

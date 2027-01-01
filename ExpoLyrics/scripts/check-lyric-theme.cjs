@@ -21,7 +21,15 @@ assert.deepEqual(decodeTheme('KS1;s=s;z=100;h=7CF5D8;a=3FA7FF;d=1;b=06202B;l=60'
 assert.equal(rendererTheme(defaultTheme, '#FFFFFF').highlight, '');
 const explicit = { ...defaultTheme, explicitBrightness: true };
 assert.deepEqual(rendererTheme(decodeTheme(encodeTheme(explicit)), '#FFFFFF'),
-  { size: 100, highlight: '#FFFFFF', surrounding: 60 });
+  { size: 100, highlight: '#FFFFFF', surrounding: 60, translationSize: 100, translationWholeLine: false });
+for (const style of ['spicy', 'amll']) {
+  const theme = { ...defaultTheme, style, translationSize: 135, translationWholeLine: true };
+  assert.deepEqual(decodeTheme(encodeTheme(theme)), theme);
+  const { translationSize, translationWholeLine } = rendererTheme(theme, '#FFFFFF');
+  assert.deepEqual([translationSize, translationWholeLine], [135, true]);
+}
+// Untouched translation options leave existing codes unchanged.
+assert.equal(encodeTheme({ ...defaultTheme, translationSize: 100, translationWholeLine: false }), encodeTheme(defaultTheme));
 for (const surrounding of [40, 60, 75, 80, 85, 90]) {
   const theme = { ...presets.Tide, highlight: 'album', surrounding };
   assert.deepEqual(decodeTheme(encodeTheme(theme)), theme);
@@ -38,6 +46,9 @@ for (const bad of [
   'KS1;a=12345G',
   'KS1;s=a;s=s',
   'KS1;l=95',
+  'KS1;ts=75',
+  'KS1;ts=165',
+  'KS1;tw=0',
   'KS1;d=2',
   'KS1;other=1',
 ]) {

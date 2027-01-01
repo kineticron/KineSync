@@ -19,12 +19,13 @@ export function getStaticLineText(line: LyricLine) {
   return getStaticText(line, line.syllables);
 }
 
-export function StaticLyricsView({ lines, fontScale, landscape, showTranslation, credits, providerUrl, interactive,
+export function StaticLyricsView({ lines, fontScale, landscape, showTranslation, translationScale, credits, providerUrl, interactive,
   shouldRevealTap, onUserInteraction }: {
   lines: LyricLine[];
   fontScale: number;
   landscape: boolean;
   showTranslation: boolean;
+  translationScale: number;
   credits: RustCredits | null;
   providerUrl?: string;
   interactive: boolean;
@@ -45,6 +46,7 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
   }), [lines]);
   const revealTouch = useRef<{ x: number; y: number; startedAt: number } | null>(null);
   const scale = Math.max(0.82, Math.min(1.35, fontScale));
+  const translationSize = scale * translationScale;
   const alignment = landscape ? styles.rightText : undefined;
   const rowAlignment = landscape ? styles.rightRow : undefined;
   const attribution = credits?.attribution;
@@ -101,7 +103,7 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
             {row.text}
           </Text>
           {showTranslation && row.translation ? (
-            <Text style={[styles.translation, fonts?.secondary, alignment, { fontSize: 18 * scale, lineHeight: 18 * scale * 1.44 }]}>
+            <Text style={[styles.translation, fonts?.secondary, alignment, { fontSize: 18 * translationSize, lineHeight: 18 * translationSize * 1.44 }]}>
               {row.translation}
             </Text>
           ) : null}
@@ -111,7 +113,7 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
                 {row.background}
               </Text>
               {showTranslation && row.backgroundTranslation ? (
-                <Text style={[styles.backgroundTranslation, fonts?.secondary, alignment, { fontSize: 15 * scale, lineHeight: 15 * scale * 1.4 }]}>
+                <Text style={[styles.backgroundTranslation, fonts?.secondary, alignment, { fontSize: 15 * translationSize, lineHeight: 15 * translationSize * 1.4 }]}>
                   {row.backgroundTranslation}
                 </Text>
               ) : null}
