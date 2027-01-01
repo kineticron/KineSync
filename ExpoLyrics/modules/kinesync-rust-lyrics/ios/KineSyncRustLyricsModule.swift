@@ -463,10 +463,14 @@ private final class RustOwner: @unchecked Sendable {
     var adjustment = 0
     for tag in tags {
       guard let bytes = CTFontCopyTable(font, tag, []) else { return nil }
-      var table = bytes as Data
-      let length = table.count
+      let length = CFDataGetLength(bytes)
       let offset = 12 + 16 * count + body.count
       guard length <= 16_000_000 - offset - ((4 - length % 4) % 4) else { return nil }
+      // CoreText tables can reference read-only mapped storage. Own the bytes
+      // before clearing checkSumAdjustment or appending alignment padding.
+      var table = withExtendedLifetime(bytes) {
+        Data(UnsafeBufferPointer(start: CFDataGetBytePtr(bytes), count: length))
+      }
       if tag == 0x68656164 {
         guard length >= 12 else { return nil }
         adjustment = offset + 8
