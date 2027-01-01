@@ -805,6 +805,8 @@ function createLyricsService({
       if (!isCurrentSelection() || sourceCachesByTrack.get(cacheKey) !== sourceRecord) {
         return { trackId: cacheKey, lyrics: [], source: "stale-lyrics-request" };
       }
+      // A resolver closes over a specific playback generation and catalog deadline.
+      if (track.resolveRecording) sourceRecord.metadataTrack = null;
       sourceRecord.metadataTrack ||= attachLyricsTrackMetadata(
         { ...track, [lyricsTrackMetadata]: undefined },
         { getSpotifyAccessToken },

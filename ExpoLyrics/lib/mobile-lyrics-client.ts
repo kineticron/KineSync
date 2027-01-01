@@ -4,6 +4,7 @@ import {
   fetchLrcRedExportLyrics,
   isLikelySameTrack,
 } from "@/lib/mobile-lyrics-service";
+import { recordingResolver } from "./track-identity-resolver";
 import { lookupMobileVaultLyrics, startMobileVaultRefresh, refreshMobileVault } from "@/lib/mobile-lyrics-vault";
 import { AppState } from 'react-native';
 import {
@@ -164,19 +165,18 @@ function buildMobileTrackCacheKey({
 }
 
 function toMobileTrack(track: Track) {
-  const title = cleanTrackMetadata(track.title);
-  const artist = cleanTrackMetadata(track.artist);
-  const album = cleanTrackMetadata(track.album);
+  const clean = track.nativeTrackId ? (value?: string) => value?.trim() ?? "" : cleanTrackMetadata;
+  const title = clean(track.title);
+  const artist = clean(track.artist);
+  const album = clean(track.album);
   const durationMs = Number(track.durationMs || 0);
-  const spotifyTrackId = String(track.spotifyTrackId || "").trim();
+  const supplied = String(track.spotifyTrackId || "").trim();
+  const spotifyTrackId = /^[a-zA-Z0-9]{22}$/.test(supplied) ? supplied : "";
   return {
-    trackId: buildMobileTrackCacheKey({
-      title,
-      artist,
-      album,
-      durationMs,
-      spotifyTrackId,
-    }),
+    trackId: track.nativeTrackId ? JSON.stringify([track.sourceKind, track.playerKey, track.nativeTrackId,
+      track.appleStoreId, track.title, track.artist, track.album, durationMs, spotifyTrackId, track.isrc,
+      Boolean(storedSpotifyToken() || readEnv("EXPO_PUBLIC_SPOTIFY_ACCESS_TOKEN", "SPOTIFY_ACCESS_TOKEN"))]) :
+      buildMobileTrackCacheKey({ title, artist, album, durationMs, spotifyTrackId }),
     title,
     artist,
     album,
@@ -236,6 +236,11 @@ export async function fetchMobileLyricsForTrack(
     return toActiveLyricsPacket(track, translated);
   }
   const vaultPacket = await lookupMobileVaultLyrics(track);
+  const active = usePlaybackStore.getState();
+  if (track.trackGeneration !== undefined && (active.modeGeneration !== current.modeGeneration ||
+      active.currentTrack?.trackGeneration !== track.trackGeneration || active.currentTrack.id !== track.id)) {
+    return { type: "lyrics", trackId: track.id, lyrics: [], source: "stale-lyrics-request" };
+  }
   if (vaultPacket && (preferredSource === "auto" || preferredSource === "local-vault")) {
     const packet = { type: "lyrics" as const, ...vaultPacket };
     onSyncedLyrics?.(packet);
@@ -252,6 +257,21 @@ export async function fetchMobileLyricsForTrack(
   }
 
   const mobileTrack = toMobileTrack(track);
+  if (!mobileTrack.spotifyTrackId && track.title && track.artist) {
+    const resolver = recordingResolver(track, storedSpotifyToken() ||
+      readEnv("EXPO_PUBLIC_SPOTIFY_ACCESS_TOKEN", "SPOTIFY_ACCESS_TOKEN"));
+    const generation = current.modeGeneration;
+    const resolveRecording = async () => {
+      const result = await resolver.resolveRecording();
+      const latest = usePlaybackStore.getState();
+      if (latest.modeGeneration !== generation || latest.currentTrack?.id !== track.id ||
+          latest.currentTrack?.trackGeneration !== track.trackGeneration) return {};
+      usePlaybackStore.setState({ recordingMatch: result });
+      return result;
+    };
+    Object.assign(mobileTrack, { resolveRecording, searchDeezer: resolver.searchDeezer });
+    void resolveRecording();
+  }
   const result = await mobileLyricsService.fetchSyncedLyrics(mobileTrack, {
     force,
     preferredSource,
@@ -305,7 +325,8 @@ export async function resolveSpotifyCatalogMatch(track: {
     album: cleanTrackMetadata(track.album),
     durationMs,
   };
-  const spotifyTrackId = String(track.spotifyTrackId || "").trim();
+  const supplied = String(track.spotifyTrackId || "").trim();
+  const spotifyTrackId = /^[a-zA-Z0-9]{22}$/.test(supplied) ? supplied : "";
   let match = spotifyTrackId
     ? await mobileLyricsService.resolveSpotifyCatalogTrackById(
         spotifyTrackId,

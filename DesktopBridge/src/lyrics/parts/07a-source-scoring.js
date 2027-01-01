@@ -204,6 +204,16 @@ async function resolveLyricsTrackMetadata(track, requiredFields, options = {}) {
   };
   const snapshot = current();
   if (requiredFields.every(field => hasLyricsTrackMetadata(snapshot, field))) return snapshot;
+  if (!context.base.spotifyTrackId && typeof context.base.resolveRecording === "function" &&
+      requiredFields.some(field => field === "isrc" || field === "spotifyTrackId")) {
+    context.pending ||= context.base.resolveRecording().then(details => {
+      context.details = details;
+      context.snapshot = mergeLyricsTrackMetadata(context.base, details);
+      context.snapshotKey = lyricsRecordingInputKey(context.snapshot);
+    }).catch(() => {});
+    await context.pending;
+    return current();
+  }
   if (!context.base.spotifyTrackId ||
       !(typeof context.base.resolveTrackMetadata === "function" ||
         typeof context.base.resolveIsrc === "function" || context.spotifyAccessToken ||
@@ -944,7 +954,7 @@ async function fetchBestSyncedLyrics(
   const safeSpotifyWebToken = String(spotifyWebToken || "").trim();
   const safeSpotifyAccessToken = String(spotifyAccessToken || "").trim();
   track = attachLyricsTrackMetadata(track, { spotifyAccessToken: safeSpotifyAccessToken });
-  const hasSpotifyTrackId = Boolean(String(track?.spotifyTrackId || "").trim());
+  const hasSpotifyTrackId = Boolean(String(track?.spotifyTrackId || "").trim()) || typeof track.resolveRecording === "function";
   const attemptOrder = getSourceAttemptOrder(preferredSource, {
     hasMusixmatchUserToken: Boolean(safeMusixmatchUserToken) || typeof resolveMusixmatchUserToken === "function",
     hasSpotifyWebToken:
@@ -1012,12 +1022,17 @@ async function fetchBestSyncedLyrics(
   };
 
   const invokeSourceFetcher = async (source, fetcher) => {
+    let input = track;
+    if (source === "spicy-lyrics" && typeof track.resolveRecording === "function") {
+      input = await resolveLyricsTrackMetadata(track, ["spotifyTrackId"]);
+      if (!input.spotifyTrackId) return null;
+    }
     if (source === "musixmatch" && !safeMusixmatchUserToken && typeof resolveMusixmatchUserToken === "function") {
       safeMusixmatchUserToken = String((await resolveMusixmatchUserToken()) || "").trim();
       if (!safeMusixmatchUserToken) return null;
     }
     const fetchWithCurrentToken = () =>
-      fetcher(track, {
+      fetcher(input, {
         musixmatchUserToken: safeMusixmatchUserToken,
         spotifyWebToken: safeSpotifyWebToken,
         spotifyAccessToken: safeSpotifyAccessToken,

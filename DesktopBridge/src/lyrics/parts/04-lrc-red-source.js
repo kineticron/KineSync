@@ -48,7 +48,7 @@ async function fetchFromLrcRed(track, { spotifyAccessToken = "" } = {}) {
     lrcRedIsrcCache.set(cacheKey, { isrc, artist: matchTrack.artist });
   }
   async function catalogCandidates() {
-    const payload = await fetchJson("https://api.deezer.com/search", {
+    const payload = track.searchDeezer ? await track.searchDeezer() : await fetchJson("https://api.deezer.com/search", {
       params: { q: `${track.artist || ""} ${track.title}`.trim() },
     });
     const hits = (Array.isArray(payload?.data) ? payload.data : [])

@@ -10093,7 +10093,7 @@ async function fetchFromLrcRed(track, { spotifyAccessToken = "" } = {}) {
     lrcRedIsrcCache.set(cacheKey, { isrc, artist: matchTrack.artist });
   }
   async function catalogCandidates() {
-    const payload = await fetchJson("https://api.deezer.com/search", {
+    const payload = track.searchDeezer ? await track.searchDeezer() : await fetchJson("https://api.deezer.com/search", {
       params: { q: `${track.artist || ""} ${track.title}`.trim() },
     });
     const hits = (Array.isArray(payload?.data) ? payload.data : [])
@@ -13542,6 +13542,16 @@ async function resolveLyricsTrackMetadata(track, requiredFields, options = {}) {
   };
   const snapshot = current();
   if (requiredFields.every(field => hasLyricsTrackMetadata(snapshot, field))) return snapshot;
+  if (!context.base.spotifyTrackId && typeof context.base.resolveRecording === "function" &&
+      requiredFields.some(field => field === "isrc" || field === "spotifyTrackId")) {
+    context.pending ||= context.base.resolveRecording().then(details => {
+      context.details = details;
+      context.snapshot = mergeLyricsTrackMetadata(context.base, details);
+      context.snapshotKey = lyricsRecordingInputKey(context.snapshot);
+    }).catch(() => {});
+    await context.pending;
+    return current();
+  }
   if (!context.base.spotifyTrackId ||
       !(typeof context.base.resolveTrackMetadata === "function" ||
         typeof context.base.resolveIsrc === "function" || context.spotifyAccessToken ||
@@ -14282,7 +14292,7 @@ async function fetchBestSyncedLyrics(
   const safeSpotifyWebToken = String(spotifyWebToken || "").trim();
   const safeSpotifyAccessToken = String(spotifyAccessToken || "").trim();
   track = attachLyricsTrackMetadata(track, { spotifyAccessToken: safeSpotifyAccessToken });
-  const hasSpotifyTrackId = Boolean(String(track?.spotifyTrackId || "").trim());
+  const hasSpotifyTrackId = Boolean(String(track?.spotifyTrackId || "").trim()) || typeof track.resolveRecording === "function";
   const attemptOrder = getSourceAttemptOrder(preferredSource, {
     hasMusixmatchUserToken: Boolean(safeMusixmatchUserToken) || typeof resolveMusixmatchUserToken === "function",
     hasSpotifyWebToken:
@@ -14350,12 +14360,17 @@ async function fetchBestSyncedLyrics(
   };
 
   const invokeSourceFetcher = async (source, fetcher) => {
+    let input = track;
+    if (source === "spicy-lyrics" && typeof track.resolveRecording === "function") {
+      input = await resolveLyricsTrackMetadata(track, ["spotifyTrackId"]);
+      if (!input.spotifyTrackId) return null;
+    }
     if (source === "musixmatch" && !safeMusixmatchUserToken && typeof resolveMusixmatchUserToken === "function") {
       safeMusixmatchUserToken = String((await resolveMusixmatchUserToken()) || "").trim();
       if (!safeMusixmatchUserToken) return null;
     }
     const fetchWithCurrentToken = () =>
-      fetcher(track, {
+      fetcher(input, {
         musixmatchUserToken: safeMusixmatchUserToken,
         spotifyWebToken: safeSpotifyWebToken,
         spotifyAccessToken: safeSpotifyAccessToken,
@@ -15374,6 +15389,8 @@ function createLyricsService({
       if (!isCurrentSelection() || sourceCachesByTrack.get(cacheKey) !== sourceRecord) {
         return { trackId: cacheKey, lyrics: [], source: "stale-lyrics-request" };
       }
+      // A resolver closes over a specific playback generation and catalog deadline.
+      if (track.resolveRecording) sourceRecord.metadataTrack = null;
       sourceRecord.metadataTrack ||= attachLyricsTrackMetadata(
         { ...track, [lyricsTrackMetadata]: undefined },
         { getSpotifyAccessToken },

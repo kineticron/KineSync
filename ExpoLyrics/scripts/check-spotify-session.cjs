@@ -132,6 +132,7 @@ function harness({
       '@/lib/mobile-lyrics-vault': { startMobileVaultRefresh() {} },
       '@/store/playback-store': {},
       '../../DesktopBridge/src/spicyLyricsConfig.json': {},
+      './track-identity-resolver': {},
       '@/lib/spotify-player-actions': {},
       '@/lib/mobile-musixmatch-token': {},
     });

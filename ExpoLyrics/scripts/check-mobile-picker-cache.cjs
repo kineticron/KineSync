@@ -35,19 +35,43 @@ const client=load('mobile-lyrics-client.ts',{
  'react-native':{AppState:{addEventListener(){return {remove(){}};}}},
  '@/lib/mobile-lyrics-settings':{getCachedMobileLyricsSettings:()=>settings,getMobileLyricsSettings:async()=>settings},
  '@/lib/spotify-player-actions':{resolveSpotifyTrackMetadata:async()=>undefined},
- '@/store/playback-store':{usePlaybackStore:{getState:()=>state}},
+ '@/store/playback-store':{usePlaybackStore:{getState:()=>state,setState:patch=>Object.assign(state,patch)}},
  '../../DesktopBridge/src/spicyLyricsConfig.json':{publishableKey:''},
  '@/lib/mobile-musixmatch-token':{refreshMobileMusixmatchToken:async()=>'fixture-token',invalidateMobileMusixmatchToken:async()=>{},resolveMobileMusixmatchToken:async()=>'fixture-token'},
 });
 const sync=load('lyrics-sync.ts',{
  '@/lib/mobile-lyrics-client':client,'@/lib/mobile-lyrics-vault':{saveMobileVaultLyrics:async()=>({})},
  '@/lib/bridge-client':{bridgeClient:new Proxy({}, {get:()=>()=>{bridgeCalls++;}})},
- '@/store/playback-store':{usePlaybackStore:{getState:()=>state}},
+ '@/store/playback-store':{usePlaybackStore:{getState:()=>state,setState:patch=>Object.assign(state,patch)}},
 });
 const packet=(source,text='Fixture')=>({source,metadata:{attribution:{source:'spicy_lyrics'}},lyrics:[{
  lineStartTime:1000,lineEndTime:9000,syllables:[{text,startTime:1000,endTime:9000}],
 }]});
 (async()=>{
+ const local = {...a,id:'local',nativeTrackId:'one',sourceKind:'android-media-session',spotifyTrackId:undefined,isrc:'USABC2400001'};
+ let localSpicy=0,textCalls=0;
+ fetchers['spicy-lyrics']=async input=>{localSpicy++;assert.equal(input.spotifyTrackId,a.spotifyTrackId);return packet('spicy-lyrics-syllable');};
+ fetchers.lrclib=async()=>{textCalls++;return packet('lrclib-line');};
+ state.currentTrack=local;
+ await sync.refreshLyricsForCurrentTrack();
+ assert.equal(localSpicy,0);
+ assert.equal(textCalls,1);
+ assert.equal(state.lyricsSource,'lrclib-line|mobile');
+ settings.spotifyWebToken='fixture';
+ const search=deferred();
+ // Exercise the real service with a deferred identity boundary. Registry I/O remains injected.
+ const localService=api.createLyricsService({getSpicyLyricsPublishableKey:()=>settings.spicyLyricsPublishableKey});
+ const localRequest=localService.fetchSyncedLyrics({...local,trackId:'device',resolveRecording:()=>search.promise});
+ await flush();
+ assert.equal(textCalls,2,'text sources begin without waiting for catalog resolution');
+ assert.equal(localSpicy,0);
+ search.resolve({spotifyTrackId:a.spotifyTrackId});
+ await localRequest;await flush();
+ assert.equal(localSpicy,1,'only the verified ID reaches Spicy');
+ localService.clearCache();
+ delete settings.spotifyWebToken;
+ fetchers.lrclib=async()=>null;
+ state.currentTrack=a;
  const late=deferred(),calls=new Map();let spicyCalls=0;
  fetchers['lrc-red']=async track=>{calls.set(track.title,(calls.get(track.title)||0)+1);return packet('lrc-red-line');};
  fetchers['spicy-lyrics']=track=>{spicyCalls++;return track.title===a.title?late.promise:Promise.resolve(null);};
