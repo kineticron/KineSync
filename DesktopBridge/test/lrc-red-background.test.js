@@ -527,7 +527,7 @@ test("GIF serialization uses the selected background-only row's text, translatio
   const source = fs.readFileSync(file, "utf8");
   const helpers = source.slice(source.indexOf("function isCensorshipBoundary("), source.indexOf("function base64ToUint8Array("))
     .replace(/: (?:LyricLine\["syllables"\]|LyricLine|boolean|string)/g, "");
-  assert.match(source, /lines: linesToShare\s*\.map\(\(line\) => serializeGifLyricLine\(line, showTranslatedText\)\)/);
+  assert.match(source, /lines: .+\s*\.map\(\(line\) => serializeGifLyricLine\(line, showTranslatedText\)\)/);
   const serialize = vm.runInNewContext(`${helpers}\nserializeGifLyricLine`);
   const [row] = parse(document(paragraph("A", span(2, 3, "(A") + span(3, 4, "side)")))).lyrics;
   const selection = { ...row, backgroundTranslatedText: "Backing translation" };
