@@ -68,6 +68,7 @@ ios/
 !ExpoLyrics/modules/kinesync-live-activity/ios/types/*.swift
 !ExpoLyrics/modules/kinesync-live-activity/ios/types/*.podspec
 !ExpoLyrics/modules/kinesync-system-media/ios/
+!ExpoLyrics/modules/kinesync-video-encoder/ios/
 !ExpoLyrics/modules/kinesync-rust-lyrics/ios/
 !ExpoLyrics/modules/kinesync-rust-lyrics/ios/*.swift
 !ExpoLyrics/modules/kinesync-rust-lyrics/ios/*.podspec
@@ -75,6 +76,8 @@ ios/
 android/
 !ExpoLyrics/modules/kinesync-system-media/android/
 ExpoLyrics/modules/kinesync-system-media/android/build/
+!ExpoLyrics/modules/kinesync-video-encoder/android/
+ExpoLyrics/modules/kinesync-video-encoder/android/build/
 !ExpoLyrics/modules/kinesync-rust-lyrics/android/
 !ExpoLyrics/modules/kinesync-rust-lyrics/android/**
 ExpoLyrics/modules/kinesync-rust-lyrics/android/build/
