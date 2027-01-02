@@ -117,11 +117,11 @@ const stepIcons = [
   'contrast-outline',
 ] as const;
 
-const SWITCH_TRACK_COLOR = { false: '#47534F', true: '#8FF0C4' } as const;
+export const SWITCH_TRACK_COLOR = { false: '#47534F', true: '#8FF0C4' } as const;
 const art = 'Match album art';
 const display = (value: string) => (value === 'native' ? 'Default' : value === 'album' ? art : value);
 
-function GlassButton({
+export function GlassButton({
   label,
   icon,
   onPress,
@@ -157,12 +157,16 @@ function GlassButton({
 }
 
 /** Glassy button with a smooth animated shining border sweep (used for Apply theme). */
-function ShinyApplyButton({
+export function ShinyApplyButton({
   label,
   onPress,
+  icon = 'checkmark-circle-outline',
+  disabled = false,
 }: {
   label: string;
   onPress: () => void;
+  icon?: React.ComponentProps<typeof Ionicons>['name'];
+  disabled?: boolean;
 }) {
   const [bounds, setBounds] = useState({ width: 0, height: 50 });
   const side = Math.ceil(Math.hypot(bounds.width, bounds.height)) + 2;
@@ -185,7 +189,7 @@ function ShinyApplyButton({
     transform: [{ scale: scale.value }],
   }));
   return (
-    <Animated.View onLayout={event => setBounds(event.nativeEvent.layout)} style={[s.applyOuter, pressStyle]}>
+    <Animated.View onLayout={event => setBounds(event.nativeEvent.layout)} style={[s.applyOuter, disabled && s.applyDisabled, pressStyle]}>
       <Animated.View pointerEvents="none" style={[{
         position: 'absolute', width: side, height: side,
         left: (bounds.width - side) / 2, top: (bounds.height - side) / 2,
@@ -207,6 +211,7 @@ function ShinyApplyButton({
       <NativeTouchable
         accessibilityRole="button"
         accessibilityLabel={label}
+        disabled={disabled}
         onPressIn={() => {
           scale.value = withSpring(0.975, { damping: 18, stiffness: 320 });
         }}
@@ -223,7 +228,7 @@ function ShinyApplyButton({
           end={{ x: 1, y: 1 }}
           style={StyleSheet.absoluteFill}
         />
-        <Ionicons name="checkmark-circle-outline" size={18} color="#FFFFFF" />
+        <Ionicons name={icon} size={18} color="#FFFFFF" />
         <Text style={s.applyText}>{label}</Text>
       </NativeTouchable>
     </Animated.View>
@@ -289,7 +294,7 @@ function TourProgressBar({
 }
 
 /** Upgraded tactile animated slider with tick marks, spring thumb, and floating value bubble. */
-function PercentageSlider({
+export function PercentageSlider({
   label,
   value,
   min,
@@ -2048,6 +2053,8 @@ export function ThemeEditor({
   );
 }
 
+/** Share uses these too, so both popups stay the same glass. */
+export { s as managerStyles };
 const s = StyleSheet.create({
   flex: { flex: 1 },
   horizontal: { flexDirection: 'row' },
@@ -2483,6 +2490,7 @@ const s = StyleSheet.create({
     position: 'relative',
     backgroundColor: 'rgba(255,255,255,0.12)',
   },
+  applyDisabled: { opacity: 0.45 },
   applyShineGradient: {
     flex: 1,
   },
