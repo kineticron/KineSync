@@ -135,6 +135,15 @@ Dock gotchas:
 - The dock consumes `controlsDockHeight`, so layout changes can affect lyric bottom padding and fullscreen reserve.
 - Attribution visibility and provider restrictions are covered by `ExpoLyrics/scripts/check-spicy-attribution.cjs`.
 
+## Share photos and videos
+
+- `ExpoLyrics/components/share/share-sheet.tsx` is the popup over the player. It works on a copy of the song, so a track change cannot alter it.
+- `ExpoLyrics/components/share/share-scene.ts` draws the preview, the photo, and every video frame with the same Skia code.
+- `ExpoLyrics/components/share/share-export.ts` writes the PNG and sends video frames to the encoder.
+- `ExpoLyrics/lib/share/selection.ts` owns line selection and the export policy check. `ExpoLyrics/lib/share/timeline.ts` owns video timing and breaks.
+- `ExpoLyrics/modules/kinesync-video-encoder/` encodes silent H.264 on iOS and Android. It needs a rebuilt native app.
+- `npm --prefix ExpoLyrics run test:share` checks the flow and renders real frames on the host.
+
 ## Spotify
 
 - `ExpoLyrics/lib/spotify-browser.ts` owns the embedded browser flow.
