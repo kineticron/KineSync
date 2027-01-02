@@ -64,6 +64,10 @@ assert.equal(startRow(rows, gappy, 0, gappy[0]), 0, 'an empty line starts at the
 assert.equal(startRow(rows, gappy, 7500, line('Old copy', 0, 1)), 7, 'a line from replaced lyrics falls back to the one being sung');
 const pause = [line('Before', 5000, 8000), line('After', 30000, 33000)];
 assert.deepEqual([0, 15000, 29000, 31000, 60000].map(time => startRow(shareRows(pause), pause, time)), [0, 0, 0, 1, 1]);
+const duet = [line('Lead', 10000, 20000), line('Duet', 12000, 14000), line('Next', 25000, 28000)];
+assert.deepEqual([13000, 18000, 22000].map(time => startRow(shareRows(duet), duet, time)), [0, 0, 1], 'a line still being sung wins over one that ended');
+const partly = [line('A', 0, 5000), line('B', 5000, 10000), line('C', 0, 0), line('D', 15000, 20000)];
+assert.equal(startRow(shareRows(partly), partly, 7000), 1);
 const plain = [line('One', 0, 0), line('Two', 0, 0)];
 assert.equal(startRow(shareRows(plain), plain, -1), 0, 'plain lyrics start at the top');
 assert.deepEqual([5, 2, 3].reduce(toggleRow, []), [2, 3, 5]);

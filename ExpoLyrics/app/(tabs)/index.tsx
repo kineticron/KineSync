@@ -102,11 +102,10 @@ import {
   refreshLyricsForCurrentTrack,
   requestImmediateTranslationForCurrentSource,
 } from "@/lib/lyrics-sync";
-import { getPlaybackWindowState } from "@/lib/lyrics-layout";
 import { projectPosition } from "@/lib/rust-lyrics-protocol";
 import { createScrubPreview, type ScrubGesture } from "@/lib/scrub-preview";
 import { detectLyricsTimingMode, shouldHideTimedRenderer } from "@/lib/lyrics-timing";
-import { canExport, shareRows } from "@/lib/share/selection";
+import { canExport, shareRows, sungLineIndex } from "@/lib/share/selection";
 import type { ShareSource } from "@/components/share/share-sheet";
 import { isSpicyLyricsResponse, spicyLyricsExpiresAt } from "@/lib/lyrics-policy";
 import type { PlaybackMode } from "@/lib/playback-source";
@@ -1168,12 +1167,12 @@ export default function HomeScreen() {
     spotifyBrowserRef.current?.skipPrevious();
   }, [handleSeek]);
 
-  const shareGif = useCallback(async (held?: LyricLine) => {
+  const shareGif = useCallback(async (position: number, held?: LyricLine) => {
     const playback = usePlaybackStore.getState();
     const track = playback.currentTrack;
     if (webShareBusy.current || !track) return;
     const from = held ? playback.lyrics.indexOf(held)
-      : Math.max(0, getPlaybackWindowState(projectPosition(playback, performance.now()), playback.lyrics).activeLineStartIndex);
+      : Math.max(0, sungLineIndex(position, playback.lyrics));
     webShareBusy.current = true;
     try {
       const response = await bridgeClient.requestShareGif({
@@ -1216,15 +1215,18 @@ export default function HomeScreen() {
       Alert.alert("Sharing unavailable", "Spicy lyrics cannot be exported.");
       return;
     }
+    // Lyrics without times have no current line, so Share starts at the top.
+    const untimed = shouldHideTimedRenderer(lyrics, playback.lyricsSource, lyricsMetadata?.untimed);
+    const position = untimed ? -1 : projectPosition(playback, performance.now());
     if (Platform.OS === "web") {
-      void shareGif(held);
+      void shareGif(position, held);
       return;
     }
     setShareSource({
       lyrics,
       held,
-      position: projectPosition(playback, performance.now()),
-      untimed: shouldHideTimedRenderer(lyrics, playback.lyricsSource, lyricsMetadata?.untimed),
+      position,
+      untimed,
       translated: showTranslatedText,
       title: track.title,
       artist: track.artist,

@@ -405,10 +405,10 @@ async function checkPlayerSharingAndCatalogMerge() {
     syllables: [{ text: 'Line ' + id, startTime: id * 1000, endTime: (id + 1) * 1000 }],
   }));
   const requests = [];
+  const playback = { lyrics, playbackMode: 'desktop', connectionStatus: 'connected', holdToShare: true,
+    currentTrack: { id: 'fixture' }, anchorPositionMs: 7000, anchorMonotonicMs: 1000, isPlaying: true };
   const player = mountPlayer({
-    now: () => 1500, os: 'web',
-    playback: { lyrics, playbackMode: 'desktop', connectionStatus: 'connected', holdToShare: true,
-      currentTrack: { id: 'fixture' }, anchorPositionMs: 7000, anchorMonotonicMs: 1000, isPlaying: true },
+    now: () => 1500, os: 'web', playback,
     commands: { playbackCommands: { getSnapshot: () => ({}) } },
     bridge: { requestShareGif: async request => { requests.push(request); return { ok: false }; } },
   });
@@ -416,6 +416,12 @@ async function checkPlayerSharingAndCatalogMerge() {
   for (let i = 0; i < 10; i++) await Promise.resolve();
   assert.equal(requests[0].lines[0].lineStartTime, 7000, 'Sharing projects live time without renderer notifications');
   assert.equal(requests[0].lines.length, 6);
+  playback.lyrics = lyrics.map(line => ({ ...line, lineStartTime: 0, lineEndTime: 0,
+    syllables: [{ ...line.syllables[0], startTime: 0, endTime: 0 }] }));
+  player.draw();
+  player.find(node => node.props.onOpenShareMenu).props.onOpenShareMenu();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(requests[1].lines.length, 6, 'lyrics without times share from the top');
 
   let reads = 0;
   const entry = (id, title) => ({ title, get vaultId() { reads++; return String(id); } });

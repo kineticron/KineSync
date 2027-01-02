@@ -1,5 +1,5 @@
 import { getPrimaryLineText } from '@/lib/active-lyric-line';
-import { findLastStartedLineIndex } from '@/lib/lyrics-layout';
+import { findLastStartedLineIndex, getPlaybackWindowState } from '@/lib/lyrics-layout';
 import { isSpicyLyricsResponse } from '@/lib/lyrics-policy';
 import type { LyricLine, LyricsMetadata } from '@/types/bridge';
 
@@ -15,10 +15,16 @@ export function shareRows(lyrics: LyricLine[]): ShareRow[] {
   });
 }
 
-/** Start from the held line, or the line sung last when Share was opened from the toolbar. */
+/** The line the player rests on. In a long break, the line sung last. */
+export function sungLineIndex(position: number, lyrics: LyricLine[]) {
+  const active = getPlaybackWindowState(position, lyrics).activeLineStartIndex;
+  return active < 0 ? findLastStartedLineIndex(position, lyrics) : active;
+}
+
+/** Start from the held line, or the line sung now or last when Share was opened from the toolbar. */
 export function startRow(rows: ShareRow[], lyrics: LyricLine[], position: number, held?: LyricLine) {
   const at = held ? lyrics.indexOf(held) : -1;
-  const index = at < 0 ? findLastStartedLineIndex(position, lyrics) : at;
+  const index = at < 0 ? sungLineIndex(position, lyrics) : at;
   const row = rows.findIndex(({ line }) => lyrics.indexOf(line) >= index);
   return row < 0 ? Math.max(0, rows.length - 1) : row;
 }
