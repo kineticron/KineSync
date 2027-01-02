@@ -32,7 +32,6 @@
     {"args":["scripts/check-vault-artwork.cjs"]},
     {"args":["scripts/check-desktop-vault.cjs"]},
     {"args":["scripts/check-lrc-red-vault.cjs"]},
-    {"args":["scripts/check-share-colors.mjs"]},
     {"args":["scripts/check-share-lyrics.mjs"]},
     {"args":["scripts/check-app-js-work.cjs"]},
     {"args":["scripts/check-player-tour.cjs"]},

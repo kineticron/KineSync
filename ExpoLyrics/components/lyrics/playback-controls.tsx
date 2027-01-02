@@ -72,9 +72,6 @@ type PlaybackControlsProps = {
   pendingCommands?: PlaybackCommandView;
   isPlaying: boolean;
   durationMs: number;
-  shareSelectionCount?: number;
-  shareSelectionMode?: boolean;
-  shareBusy?: boolean;
   onScrubPreview?: (positionMs: number | null, gesture: ScrubGesture) => void;
   showResumeAutoFollow?: boolean;
   onResumeAutoFollow?: () => void;
@@ -285,9 +282,6 @@ export const PlaybackControls = memo(function PlaybackControls({
   pendingCommands,
   isPlaying,
   durationMs,
-  shareSelectionCount: _shareSelectionCount,
-  shareSelectionMode: _shareSelectionMode,
-  shareBusy: _shareBusy,
   onScrubPreview,
   showResumeAutoFollow = false,
   onResumeAutoFollow,
@@ -468,7 +462,7 @@ onPressIn={onUserInteraction}
         <NativeTouchable
           accessibilityRole="button"
           accessibilityLabel="Share lyrics"
-          style={({ pressed }) => [styles.utilityButton, pressed && styles.utilityButtonPressed]}
+          style={({ pressed }) => [styles.utilityButton, pressed && pressedButton]}
           onPress={() => {
             onUserInteraction?.();
             onOpenShareMenu();
@@ -476,7 +470,7 @@ onPressIn={onUserInteraction}
           onPressIn={onUserInteraction}
           onPressOut={onUserInteraction}
           hitSlop={8}>
-          <Ionicons name="share-outline" size={18} color="#FFFFFF" />
+          <Ionicons name="share-outline" size={18} color={accent ?? '#FFFFFF'} />
         </NativeTouchable>
       ) : null}
     </>
@@ -550,7 +544,7 @@ onPressIn={onUserInteraction}
             <NativeTouchable
               accessibilityRole="button"
               accessibilityLabel="Share lyrics"
-              style={({ pressed }) => [styles.landscapeUtilityButton, pressed && styles.utilityButtonPressed]}
+              style={({ pressed }) => [styles.landscapeUtilityButton, pressed && pressedButton]}
               onPress={() => {
                 onUserInteraction?.();
                 onOpenShareMenu();
@@ -558,7 +552,7 @@ onPressIn={onUserInteraction}
               onPressIn={onUserInteraction}
               onPressOut={onUserInteraction}
               hitSlop={8}>
-              <Ionicons name="share-outline" size={18} color="#FFFFFF" />
+              <Ionicons name="share-outline" size={18} color={accent ?? '#FFFFFF'} />
             </NativeTouchable>
           </View>
         ) : null}

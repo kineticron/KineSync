@@ -12,6 +12,7 @@
       "bundleIdentifier": "dev.kineticron.KineSync",
       "infoPlist": {
         "NSAppleMusicUsageDescription": "KineSync reads the song playing in the Apple Music app to find and sync lyrics.",
+        "NSPhotoLibraryAddUsageDescription": "KineSync saves the lyric photos and videos you share to your library.",
         "UIViewControllerBasedStatusBarAppearance": true,
         "UIStatusBarHidden": false,
         "ITSAppUsesNonExemptEncryption": false,

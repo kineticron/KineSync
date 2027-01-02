@@ -9,10 +9,9 @@ import { LyricsEdgeFade } from "@/components/lyrics/lyrics-edge-fade";
 import { LyricsTypeIcon } from "@/components/lyrics/lyrics-type-icon";
 import { NativeTouchable } from "@/components/ui/native-touchable";
 import { LinearGradient } from "expo-linear-gradient";
-import * as FileSystem from "expo-file-system/legacy";
+import { selectionAsync } from "expo-haptics";
 import { useKeepAwake } from "expo-keep-awake";
 import { useFocusEffect, useRouter } from "expo-router";
-import * as Sharing from "expo-sharing";
 import Ionicons from "@react-native-vector-icons/ionicons";
 import {
   cloneElement,
@@ -33,7 +32,6 @@ import {
   Platform,
   // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- RN Pressable owns full-screen responder blockers and the reveal zone in this screen
   Pressable,
-  Share,
   StyleSheet,
   useWindowDimensions,
   View,
@@ -107,7 +105,9 @@ import {
 import { getPlaybackWindowState } from "@/lib/lyrics-layout";
 import { projectPosition } from "@/lib/rust-lyrics-protocol";
 import { createScrubPreview, type ScrubGesture } from "@/lib/scrub-preview";
-import { detectLyricsTimingMode } from "@/lib/lyrics-timing";
+import { detectLyricsTimingMode, shouldHideTimedRenderer } from "@/lib/lyrics-timing";
+import { canExport, shareRows } from "@/lib/share/selection";
+import type { ShareSource } from "@/components/share/share-sheet";
 import { isSpicyLyricsResponse, spicyLyricsExpiresAt } from "@/lib/lyrics-policy";
 import type { PlaybackMode } from "@/lib/playback-source";
 import {
@@ -141,10 +141,6 @@ const FULLSCREEN_ALBUM_LABEL_OFFSET = -8;
 const FULLSCREEN_META_OFFSET = 30;
 const FULLSCREEN_META_ESTIMATED_HEIGHT = 50;
 const FULLSCREEN_ACTION_BUTTON_SIZE = 36;
-
-function getLineKey(line: LyricLine) {
-  return `${line.lineStartTime}-${line.lineEndTime}`;
-}
 
 function LyricsPlaybackWakeLock() {
   useKeepAwake(LYRICS_PLAYBACK_WAKE_LOCK_TAG);
@@ -313,9 +309,6 @@ type PlaybackControlsDockProps = {
   pendingCommands?: PlaybackCommandView;
   isPlaying: boolean;
   durationMs: number;
-  shareSelectionCount?: number;
-  shareSelectionMode?: boolean;
-  shareBusy?: boolean;
   onScrubPreview?: (positionMs: number | null, gesture: ScrubGesture) => void;
   showResumeAutoFollow?: boolean;
   onResumeAutoFollow?: () => void;
@@ -354,9 +347,6 @@ const PlaybackControlsDock = memo(function PlaybackControlsDock({
   pendingCommands,
   isPlaying,
   durationMs,
-  shareSelectionCount,
-  shareSelectionMode,
-  shareBusy,
   onScrubPreview,
   showResumeAutoFollow,
   onResumeAutoFollow,
@@ -398,9 +388,6 @@ const PlaybackControlsDock = memo(function PlaybackControlsDock({
       previewTranslated={previewTranslated}
       isPlaying={isPlaying}
       durationMs={durationMs}
-      shareSelectionCount={shareSelectionCount}
-      shareSelectionMode={shareSelectionMode}
-      shareBusy={shareBusy}
       onScrubPreview={onScrubPreview}
       showResumeAutoFollow={showResumeAutoFollow}
       onResumeAutoFollow={onResumeAutoFollow}
@@ -529,7 +516,11 @@ export default function HomeScreen() {
         });
     }
   }, [ThemeEditor]);
-  const playerVisible = isScreenFocused && !scannerCoversPlayer && !customizing;
+  const [ShareSheet, setShareSheet] = useState<typeof import('@/components/share/share-sheet').ShareSheet | null>(null);
+  const [shareSource, setShareSource] = useState<ShareSource | null>(null);
+  const sharing = !!shareSource && !!ShareSheet;
+  const webShareBusy = useRef(false);
+  const playerVisible = isScreenFocused && !scannerCoversPlayer && !customizing && !sharing;
   const [fullscreenAlbumMode, setFullscreenAlbumMode] = useState(false);
   const [albumLyricsParked, setAlbumLyricsParked] = useState(false);
   const [wakeDrawSupported, setWakeDrawSupported] = useState(false);
@@ -538,6 +529,7 @@ export default function HomeScreen() {
   const [albumArtworkMorphing, setAlbumArtworkMorphing] = useState(false);
   const hasHandledFullscreenTransitionRef = useRef(false);
   const tapToSeekEnabled = true;
+  const holdToShare = usePlaybackStore((s) => s.holdToShare);
   const liveAutoHidePlaybackControls = usePlaybackStore((s) => s.autoHidePlaybackControls);
   const tourAutoHideDemo = tour.active && tour.step === 'autoHide';
   const autoHidePlaybackControls = tour.active ? tourAutoHideDemo && tour.autoHideControls : liveAutoHidePlaybackControls;
@@ -594,10 +586,6 @@ export default function HomeScreen() {
     currentScrubPreview.current = scrubPreview;
     controlsScrubActive.current = scrubPreview.isActive();
   }, [scrubPreview]);
-  const [selectedLineKeys, setSelectedLineKeys] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [shareBusy, setShareBusy] = useState(false);
   useEffect(() => {
     cancelAlbumWake();
     setFullscreenAlbumMode(false);
@@ -606,7 +594,6 @@ export default function HomeScreen() {
     setTopBarMounted(true);
     setScrubPreviewPositionMs(null);
     setAutoFollowEnabled(true);
-    setSelectedLineKeys(new Set());
   }, [cancelAlbumWake, tour.active, setScrubPreviewPositionMs]);
   const fullscreenAlbumProgress = useSharedValue(0);
   const topBarTrackPress = useSharedValue(0);
@@ -712,6 +699,10 @@ export default function HomeScreen() {
   );
   const {theme, save} = useLyricTheme(lyricsStyle);
   const resolvedTheme = useAlbumColors(theme, resolvedArtworkUrl);
+  async function applyTheme(next: typeof theme) {
+    await save(next);
+    setLyricsStyle(next.style);
+  }
   const accent = theme.accent === 'native' ? undefined : resolvedTheme.accent;
   const hasResolvedArtwork = resolvedArtworkUrl.length > 0;
 
@@ -856,10 +847,6 @@ export default function HomeScreen() {
     fullscreenAlbumProgress,
     lyricsRestoreOpacity,
   ]);
-
-  useEffect(() => {
-    setSelectedLineKeys(new Set());
-  }, [currentTrack?.id]);
 
   useEffect(() => {
     autoHidePlaybackControlsRef.current = autoHidePlaybackControls;
@@ -1181,157 +1168,78 @@ export default function HomeScreen() {
     spotifyBrowserRef.current?.skipPrevious();
   }, [handleSeek]);
 
-  const handleLineLongPress = useCallback((line: LyricLine) => {
-    if (usePlayerTourStore.getState().active) return;
-    const key = getLineKey(line);
-    setSelectedLineKeys((current) => {
-      const next = new Set(current);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
-      return next;
-    });
-  }, []);
-
-  const ensureSelectionForShare = useCallback(() => {
+  const shareGif = useCallback(async (held?: LyricLine) => {
     const playback = usePlaybackStore.getState();
-    const { lyrics } = playback;
-    const selected = lyrics.filter((line) =>
-      selectedLineKeys.has(getLineKey(line)),
-    );
-    if (selected.length > 0) {
-      return selected;
-    }
-    if (!lyrics.length) {
-      return [];
-    }
-    const position = projectPosition(playback, performance.now());
-    const anchorIndex = Math.max(0, getPlaybackWindowState(position, lyrics).activeLineStartIndex);
-    const start = Math.max(0, Math.min(anchorIndex, lyrics.length - 1));
-    const end = Math.min(lyrics.length, start + 6);
-    return lyrics.slice(start, end);
-  }, [selectedLineKeys]);
-
-  const exportShareGif = useCallback(async () => {
-    if (shareBusy) {
-      return;
-    }
-    const linesToShare = ensureSelectionForShare();
-    if (!currentTrack?.id || !linesToShare.length) {
-      Alert.alert("Nothing to share", "Select at least one lyric line first.");
-      return;
-    }
-
-    setShareBusy(true);
+    const track = playback.currentTrack;
+    if (webShareBusy.current || !track) return;
+    const from = held ? playback.lyrics.indexOf(held)
+      : Math.max(0, getPlaybackWindowState(projectPosition(playback, performance.now()), playback.lyrics).activeLineStartIndex);
+    webShareBusy.current = true;
     try {
       const response = await bridgeClient.requestShareGif({
-        trackId: currentTrack.id,
-        title: currentTrack.title,
-        artist: currentTrack.artist,
+        trackId: track.id,
+        title: track.title,
+        artist: track.artist,
         artworkUrl: resolvedArtworkUrl,
         includeTranslations: showTranslatedText,
-        lines: linesToShare
+        lines: playback.lyrics.slice(from, from + 6)
           .map((line) => serializeGifLyricLine(line, showTranslatedText))
           .filter((line): line is NonNullable<typeof line> => Boolean(line)),
       });
-
       const safeBase64 = safeGifPayload(response.base64);
       if (!response.ok || !safeBase64 || response.mimeType && response.mimeType !== 'image/gif') {
-        throw new Error(
-          response.error || "Desktop bridge did not return GIF data.",
-        );
+        throw new Error(response.error || "Desktop bridge did not return GIF data.");
       }
-
-      const fileName = makeSafeGifFileName();
-      if (Platform.OS === "web") {
-        await shareGifOnWeb({
-          base64: safeBase64,
-          fileName,
-          mimeType: response.mimeType || "image/gif",
-          title: currentTrack.title,
-          artist: currentTrack.artist,
-        });
-        return;
-      }
-
-      const uri = `${FileSystem.cacheDirectory || ""}${fileName}`;
-      await FileSystem.writeAsStringAsync(uri, safeBase64, {
-        encoding: FileSystem.EncodingType.Base64,
+      await shareGifOnWeb({
+        base64: safeBase64,
+        fileName: makeSafeGifFileName(),
+        mimeType: response.mimeType || "image/gif",
+        title: track.title,
+        artist: track.artist,
       });
-
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(uri, {
-          dialogTitle: "Share synced lyric GIF",
-          mimeType: "image/gif",
-          UTI: "com.compuserve.gif",
-        });
-      } else {
-        await Share.share({
-          message: `Lyric GIF ready: ${currentTrack.title} - ${currentTrack.artist}`,
-          url: uri,
-        });
-      }
     } catch (error) {
-      Alert.alert(
-        "GIF export failed",
-        error instanceof Error ? error.message : "Unable to create GIF.",
-      );
+      Alert.alert("GIF export failed", error instanceof Error ? error.message : "Unable to create GIF.");
     } finally {
-      setShareBusy(false);
+      webShareBusy.current = false;
     }
-  }, [
-    currentTrack,
-    ensureSelectionForShare,
-    resolvedArtworkUrl,
-    shareBusy,
-    showTranslatedText,
-  ]);
+  }, [resolvedArtworkUrl, showTranslatedText]);
 
-  const clearSelection = useCallback(() => {
-    setSelectedLineKeys(new Set());
-  }, []);
-
-  const openShareMenu = useCallback(() => {
-    if (usePlayerTourStore.getState().active || shareBusy) return;
+  const openShare = useCallback((held?: LyricLine) => {
+    if (usePlayerTourStore.getState().active) return;
     const playback = usePlaybackStore.getState();
-    const lines = ensureSelectionForShare();
-    const track = playback.currentTrack;
-    if (!track?.id || !lines.length) {
+    const { currentTrack: track, lyrics, lyricsMetadata } = playback;
+    if (!track?.id || !shareRows(lyrics).length) {
       Alert.alert("Nothing to share", "Play a song with lyrics first.");
       return;
     }
-    const stillAllowed = () => {
-      const latest = usePlaybackStore.getState();
-      if (latest.lyrics !== playback.lyrics || latest.currentTrack?.id !== track.id) {
-        Alert.alert("Lyrics changed", "Open Share again to choose lines.");
-        return false;
-      }
-      if (isSpicyLyricsResponse({ source: latest.lyricsSource, metadata: latest.lyricsMetadata })) {
-        Alert.alert("Sharing unavailable", "Spicy lyrics cannot be exported.");
-        return false;
-      }
-      return true;
-    };
-    if (!stillAllowed()) return;
-    const openCard = () => {
-      if (!stillAllowed()) return;
-      const selected = new Set(lines);
-      const indices = playback.lyrics.flatMap((line, i) => selected.has(line) ? [i] : []);
-      router.push({ pathname: "./share-lyrics", params: { track: track.id, lines: indices.join(",") } });
-      clearSelection();
-    };
-    if (playback.playbackMode !== "desktop" && Platform.OS !== "web") {
-      openCard();
+    if (!canExport(playback)) {
+      Alert.alert("Sharing unavailable", "Spicy lyrics cannot be exported.");
       return;
     }
-    Alert.alert("Share lyrics", "Choose a format for your lyrics.", [
-      { text: "Cancel", style: "cancel" },
-      ...(Platform.OS === "web" ? [] : [{ text: "Design picture", onPress: openCard }]),
-      { text: "Create GIF", onPress: () => { if (stillAllowed()) void exportShareGif(); } },
-    ]);
-  }, [clearSelection, ensureSelectionForShare, exportShareGif, router, shareBusy]);
+    if (Platform.OS === "web") {
+      void shareGif(held);
+      return;
+    }
+    setShareSource({
+      lyrics,
+      held,
+      position: projectPosition(playback, performance.now()),
+      untimed: shouldHideTimedRenderer(lyrics, playback.lyricsSource, lyricsMetadata?.untimed),
+      translated: showTranslatedText,
+      title: track.title,
+      artist: track.artist,
+      artworkUrl: resolvedArtworkUrl,
+    });
+    if (!ShareSheet) {
+      void import('@/components/share/share-sheet')
+        .then(module => setShareSheet(() => module.ShareSheet))
+        .catch(() => {
+          setShareSource(null);
+          Alert.alert('Could not open Share');
+        });
+    }
+  }, [ShareSheet, resolvedArtworkUrl, shareGif, showTranslatedText]);
+  const openShareMenu = useCallback(() => openShare(), [openShare]);
 
   const handleResumeAutoFollow = useCallback(() => {
     setScrubPreviewPositionMs(null);
@@ -1339,6 +1247,12 @@ export default function HomeScreen() {
     setResumeAutoFollowSignal((value) => value + 1);
     usePlayerTourStore.getState().advance('autoScroll');
   }, [setScrubPreviewPositionMs]);
+
+  const handleLineLongPress = useCallback((line: LyricLine) => {
+    void selectionAsync().catch(() => {});
+    handleResumeAutoFollow();
+    openShare(line);
+  }, [handleResumeAutoFollow, openShare]);
 
   const handleToggleAutoHidePlaybackControls = useCallback(() => {
     if (usePlayerTourStore.getState().active) { usePlayerTourStore.getState().toggleAutoHide(); return; }
@@ -1447,7 +1361,7 @@ export default function HomeScreen() {
       autoFollowEnabled={autoFollowEnabled}
       resumeAutoFollowSignal={resumeAutoFollowSignal}
       onLinePress={handleLyricLinePress}
-      onLineLongPress={handleLineLongPress}
+      onLineLongPress={holdToShare && !tour.active ? handleLineLongPress : undefined}
       onAutoFollowChange={handleAutoFollowChange}
       onCreditsTimestampPress={handleSeek}
       onUserInteraction={handleControlsInteraction}
@@ -2055,9 +1969,6 @@ export default function HomeScreen() {
             controlsProgress={controlsStageProgress}
             controlsCoverage={controlsCoverage}
             timelineClockEnabled={playerVisible && (!dockClockParked || scrubActive)}
-            shareSelectionCount={selectedLineKeys.size}
-            shareSelectionMode={selectedLineKeys.size > 0}
-            shareBusy={shareBusy}
             onScrubPreview={handleScrubPreview}
             showResumeAutoFollow={
               !autoFollowEnabled && !scrubActive
@@ -2079,9 +1990,6 @@ export default function HomeScreen() {
             onUserInteraction={handleControlsInteraction}
             fullscreenActions={
               <>
-                <NativeTouchable accessibilityRole="button" accessibilityLabel="Share lyrics" disabled={tour.active || shareBusy} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={openShareMenu}>
-                  <Ionicons name="share-outline" size={20} color="#FFFFFF" />
-                </NativeTouchable>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open local vault" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/vault")}>
                   <Ionicons name="library-outline" size={20} color={accent ?? "#FFFFFF"} />
                 </NativeTouchable>
@@ -2090,6 +1998,9 @@ export default function HomeScreen() {
                 </NativeTouchable>
                 <NativeTouchable accessibilityRole="button" accessibilityLabel="Open settings" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={() => router.push("/(tabs)/explore")}>
                   <Ionicons name="settings-outline" size={20} color={accent ?? "#FFFFFF"} />
+                </NativeTouchable>
+                <NativeTouchable accessibilityRole="button" accessibilityLabel="Share lyrics" disabled={tour.active} hitSlop={8} style={({ pressed }) => [styles.fullscreenBottomButton, pressed && styles.fullscreenBottomButtonPressed]} onPress={openShareMenu}>
+                  <Ionicons name="share-outline" size={20} color={accent ?? "#FFFFFF"} />
                 </NativeTouchable>
               </>
             }
@@ -2123,13 +2034,15 @@ export default function HomeScreen() {
         : <SpotifyBrowserFallback ref={spotifyBrowserRef} />)}
       </BlurTargetView>
 
+      {sharing && <ShareSheet source={shareSource} theme={theme} applyTheme={applyTheme}
+        blurTarget={playerBlur.target} close={() => setShareSource(null)} />}
+
       <SettingsMenu
         blurTarget={playerBlur.target}
         editor={customizing && ThemeEditor ? (
           <ThemeEditor initial={theme} mode={editorMode} close={closeMenu}
             apply={async next => {
-              await save(next);
-              setLyricsStyle(next.style);
+              await applyTheme(next);
               closeMenu();
             }} />
         ) : null}

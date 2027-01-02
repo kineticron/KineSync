@@ -564,7 +564,7 @@ test('guarded seek uses negotiated relay support and survives the real relay san
   }
   const player = readFileSync(path.join(app, 'app/(tabs)/index.tsx'), 'utf8');
   const start = player.indexOf('  const handlePlaybackPrevious =');
-  const end = player.indexOf('  const handleLineLongPress =', start);
+  const end = player.indexOf('  const shareGif =', start);
   assert(start >= 0 && end > start);
   const { outputText: invokePrevious } = ts.transpileModule(
     `${player.slice(start, end)}\nhandlePlaybackPrevious();`,

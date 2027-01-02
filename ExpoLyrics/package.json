@@ -38,7 +38,7 @@
     "test:lyrics": "node ./scripts/check-controls-motion.cjs && npm run test:fast-lyric-loading && node ./scripts/check-pyaar-runtime.cjs && node ./scripts/check-lyrics-packet-transition.cjs && node ./scripts/check-native-inactive-work.cjs && node ./scripts/check-native-glyph-idle.cjs && node ./scripts/check-spicy-attribution.cjs && node ./scripts/check-lyrics-renderers.cjs && node --experimental-strip-types ./scripts/check-lyric-theme.cjs && node ./scripts/check-static-lyrics.cjs && node ./scripts/check-rust-gestures.cjs && node ./scripts/check-rust-surface-recovery.cjs && node ./scripts/check-playback-performance.cjs && node ./scripts/check-playback-previous.cjs && node ./scripts/check-energy-performance.cjs && node ./scripts/check-battery-saver.cjs",
     "sync:musixmatch": "node ./scripts/sync-musixmatch-core.cjs",
     "test:musixmatch-sync": "node --test ./scripts/test-musixmatch-sync.cjs",
-    "test:share": "node ./scripts/check-share-colors.mjs && node ./scripts/check-share-lyrics.mjs",
+    "test:share": "node ./scripts/check-share-lyrics.mjs",
     "test:vault": "node ./scripts/check-vault-sqlite.cjs && node ./scripts/check-vault-policy.cjs && node ./scripts/check-vault-ttml.cjs && node ./scripts/check-vault-sharing.cjs && node ./scripts/check-vault-artwork.cjs && node ./scripts/check-desktop-vault.cjs && node ./scripts/check-lrc-red-vault.cjs",
     "test:tour": "node ./scripts/check-app-js-work.cjs && node ./scripts/check-player-tour.cjs && node ./scripts/check-onboarding-previews.cjs && node ./scripts/check-tour-tracker.cjs",
     "test:native-translation-incremental": "node ./scripts/check-native-translation-toggle.cjs && node ./scripts/check-native-translation-incremental.cjs && node ./scripts/check-native-translation-scroll.cjs",

@@ -150,7 +150,7 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
     jsx: (type, props) => ({ type, props }),
     RustLyricsView: 'rust',
     isLandscape, lyricsStyle, lyricsMounted: true, showEmptyState: false, isScreenFocused: true,
-    customizing: false, theme: { highlight:'native', size:100, surrounding:60 }, resolvedTheme: {},
+    customizing: false, sharing: false, holdToShare: true, theme: { highlight:'native', size:100, surrounding:60 }, resolvedTheme: {},
     fullscreenAlbumMode: false, albumLyricsParked: false, scannerCoversPlayer: false,
     wakeDrawSupported: true, albumWakeID: null, completeAlbumWake: handler, setWakeDrawSupported: handler,
     tour: { active: true, foreground: true, onboardingVisible: false },
@@ -169,6 +169,9 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
   assert.equal(coveredView.props.active, false);
   assert.equal(coveredView.props.deferPlaybackAnchors, true);
   context.scannerCoversPlayer = false;
+  context.sharing = true;
+  assert.equal(vm.runInNewContext(routingCode, context).props.active, false, 'the renderer rests behind Share');
+  context.sharing = false;
   context.fullscreenAlbumMode = true;
   assert.equal(vm.runInNewContext(routingCode, context).props.active, true, 'visible fullscreen entry frames can still draw');
   context.albumLyricsParked = true;
@@ -193,12 +196,13 @@ for (const isLandscape of [false, true]) for (const lyricsStyle of ['amll', 'spi
   assert.equal(view.props.autoFollowEnabled, true);
   assert.equal(view.props.showTranslatedText, true);
   assert.equal(view.props.demoStyle, lyricsStyle);
-  for (const prop of ['onLinePress', 'onLineLongPress', 'onAutoFollowChange', 'onCreditsTimestampPress', 'onUserInteraction',
+  for (const prop of ['onLinePress', 'onAutoFollowChange', 'onCreditsTimestampPress', 'onUserInteraction',
     'shouldRevealTap', 'onRevealOwnershipChange']) {
     assert.equal(view.props[prop], handler, `Rust receives ${prop}`);
   }
   context.tour.active = false;
   const seekingView = vm.runInNewContext(routingCode, context);
+  assert.deepEqual([view.props.onLineLongPress, seekingView.props.onLineLongPress], [undefined, handler], 'hold to share rests during the tour');
   assert.equal(seekingView.props.previewPositionSource, context.scrubPreview,
     'live and tour rendering use the same scoped effective-preview interface');
   if (!isLandscape && lyricsStyle === 'amll') {
