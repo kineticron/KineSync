@@ -310,31 +310,45 @@ function RendererOption({
   );
 }
 
-function BatterySaverToggle() {
-  const batterySaver = usePlaybackStore((state) => state.batterySaver);
-  const setBatterySaver = usePlaybackStore((state) => state.setBatterySaver);
+function ToggleRow({ icon, title, description, value, onChange }: {
+  icon: IoniconName;
+  title: string;
+  description: string;
+  value: boolean;
+  onChange: (value: boolean) => void;
+}) {
   return (
     <View style={[styles.row, styles.toggleRow]}>
       <View style={styles.rowIconWrap}>
-        <Ionicons
-          name="battery-half-outline"
-          size={17}
-          color="rgba(248,248,254,0.88)"
-        />
+        <Ionicons name={icon} size={17} color="rgba(248,248,254,0.88)" />
       </View>
       <View style={styles.rendererTexts}>
-        <Text style={styles.rendererTitle}>Battery saver</Text>
-        <Text style={styles.rendererDescription}>Limit lyrics to 60 fps</Text>
+        <Text style={styles.rendererTitle}>{title}</Text>
+        <Text style={styles.rendererDescription}>{description}</Text>
       </View>
       <Switch
-        accessibilityLabel="Battery saver: limit lyrics to 60 fps"
-        value={batterySaver}
-        onValueChange={setBatterySaver}
+        accessibilityLabel={`${title}: ${description[0].toLowerCase()}${description.slice(1)}`}
+        value={value}
+        onValueChange={onChange}
         trackColor={SWITCH_TRACK_COLOR}
         thumbColor="#FFFFFF"
       />
     </View>
   );
+}
+
+function BatterySaverToggle() {
+  const batterySaver = usePlaybackStore((state) => state.batterySaver);
+  const setBatterySaver = usePlaybackStore((state) => state.setBatterySaver);
+  return <ToggleRow icon="battery-half-outline" title="Battery saver"
+    description="Limit lyrics to 60 fps" value={batterySaver} onChange={setBatterySaver} />;
+}
+
+function HoldToShareToggle() {
+  const holdToShare = usePlaybackStore((state) => state.holdToShare);
+  const setHoldToShare = usePlaybackStore((state) => state.setHoldToShare);
+  return <ToggleRow icon="share-outline" title="Hold to share"
+    description="Hold a line for 2 seconds to share from it" value={holdToShare} onChange={setHoldToShare} />;
 }
 
 function StatusPanel({
@@ -638,6 +652,7 @@ export const SettingsMenu = memo(function SettingsMenu({
               </MenuSection>
 
               <MenuSection title="Lyrics">
+                <HoldToShareToggle />
                 {missingMatch && <Text style={styles.statusMetaText}>No verified Spotify match</Text>}
                 <MenuAction
                   icon="refresh"

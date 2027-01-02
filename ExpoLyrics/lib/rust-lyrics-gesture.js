@@ -1,7 +1,12 @@
 // Gesture contract copied from native Skia (`native-lyrics-view.tsx` row
 // Pressables + list takeover). Kept renderer-agnostic so it can be unit-tested.
 const LONG_PRESS_MS = 540;
+// A line held this long opens Share. Past LONG_PRESS_MS the touch is already a
+// hold, so letting go early does nothing instead of seeking.
+const HOLD_TO_SHARE_MS = 2000;
 const DRAG_SLOP = 4;
+// A still finger rolls a few points over two seconds.
+const HOLD_SLOP = 10;
 
 /**
  * Follow ownership is keyed by track identity. A new song starts following
@@ -59,6 +64,7 @@ function createRustLyricsGesture({
   followOwnership = () => 0,
   restoreUnavailableFollow = () => { setFollowing(true); onAutoFollowChange(true); },
   tapEnabled,
+  holdEnabled = () => true,
   shouldRevealTap = () => false,
   reserveTouchEpoch = () => {},
   onLinePress,
@@ -121,17 +127,18 @@ function createRustLyricsGesture({
         }
       };
       current.timer = setTimer(() => {
-        if (active !== current || current.moved || current.longPressed) return;
+        if (active !== current || current.moved || current.longPressed || !holdEnabled()) return;
         current.longPressed = true;
         current.timer = null;
         onUserInteraction();
         press();
-      }, LONG_PRESS_MS);
+      }, HOLD_TO_SHARE_MS);
     },
     move(dy, dx = 0) {
       if (!active) return;
       const distance = active.revealOnly ? Math.hypot(dx, dy) : Math.abs(dy);
-      if (!active.moved && distance <= DRAG_SLOP) return;
+      const slop = !active.revealOnly && now() - active.startedAt >= LONG_PRESS_MS ? HOLD_SLOP : DRAG_SLOP;
+      if (!active.moved && distance <= slop) return;
       if (!active.moved && active.revealOnly) takeOwnership();
       active.moved = true;
       cancel(active);
@@ -160,6 +167,7 @@ function createRustLyricsGesture({
         if (now() - current.startedAt < LONG_PRESS_MS) onUserInteraction();
         return;
       }
+      const held = current.longPressed || now() - current.startedAt >= LONG_PRESS_MS;
       // A fast tap can release before the native hit test resolves; finish the
       // press when it lands instead of dropping the seek. A tap outside every
       // row never restores follow (Skia only presses actual rows).
@@ -171,7 +179,14 @@ function createRustLyricsGesture({
           }
           return;
         }
-        if (current.longPressed || index === -1) return;
+        if (index === -1) return;
+        if (held) {
+          // Nothing seeks or moves on an abandoned hold, so auto scroll stays as it was.
+          if (!current.longPressed && current.priorFollow && current.ownership === followOwnership()) {
+            restoreUnavailableFollow();
+          }
+          return;
+        }
         if (index <= -2 && index >= -5) {
           onUserInteraction();
           onFooterPress(index);
@@ -223,4 +238,4 @@ function createRustLyricsGesture({
   };
 }
 
-module.exports = { LONG_PRESS_MS, DRAG_SLOP, createRustLyricsGesture, nextFollowState, desiredFollow, clearFollowReset };
+module.exports = { LONG_PRESS_MS, HOLD_TO_SHARE_MS, DRAG_SLOP, HOLD_SLOP, createRustLyricsGesture, nextFollowState, desiredFollow, clearFollowReset };

@@ -87,7 +87,9 @@ const imports = {
 const mod = { exports: {} };
 const staticView = { exports: {} };
 const requireStub = id => { assert.ok(imports[id], id); return imports[id]; };
-vm.runInNewContext(staticSource, { module: staticView, exports: staticView.exports, require: requireStub, Intl, performance, URL });
+let holdTimer = null;
+vm.runInNewContext(staticSource, { module: staticView, exports: staticView.exports, require: requireStub, Intl, performance, URL,
+  setTimeout: (run, ms) => (holdTimer = { run, ms }), clearTimeout: timer => { if (timer && timer === holdTimer) holdTimer = null; } });
 imports['./static-lyrics-view'] = staticView.exports;
 vm.runInNewContext(compiled, { module: mod, exports: mod.exports, require: requireStub, process: { env: {} }, __DEV__: true, performance, console });
 function nodes(node) {
@@ -128,6 +130,25 @@ const plainContent = nodes(plainView.type(plainView.props));
 assert.equal(plainContent[0].type, 'ScrollView');
 assert.ok(plainContent.some(n => n.type === 'Text' && n.props.children === 'Plain text'));
 assert.equal(plainView.props.translationScale, 1);
+{
+  const held = [];
+  const draw = props => nodes(plainView.type({ ...renderPortrait({ onLineLongPress: line => held.push(line), shouldRevealTap: y => y > 600, ...props })
+    .find(n => n.type === staticView.exports.StaticLyricsView).props }));
+  const at = (pageX, pageY) => ({ nativeEvent: { pageX, pageY } });
+  for (const [move, y, props, expected] of [[9, 100, {}, 1], [11, 100, {}, 0], [0, 700, {}, 0], [0, 100, { onLineLongPress: undefined }, 0]]) {
+    const view = draw(props);
+    held.length = 0;
+    holdTimer = null;
+    view.find(n => n.type === 'View' && n.props.onTouchStart).props.onTouchStart(at(50, y));
+    view[0].props.onTouchStart(at(50, y));
+    view[0].props.onTouchMove(at(50, y + move));
+    if (expected) assert.equal(holdTimer.ms, 2000);
+    holdTimer?.run();
+    view[0].props.onTouchEnd(at(50, y + move));
+    assert.equal(held.length, expected, `plain lyric hold moved ${move} at ${y}`);
+    if (expected) assert.equal(held[0], state.lyrics[0]);
+  }
+}
 const translationTheme = (translationSize, translationWholeLine) =>
   ({ theme: { highlight: '', size: 100, surrounding: 60, translationSize, translationWholeLine } });
 const resizedStatic = renderPortrait(translationTheme(140, false)).find(n => n.type === staticView.exports.StaticLyricsView);

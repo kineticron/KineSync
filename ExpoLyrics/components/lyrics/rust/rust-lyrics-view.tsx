@@ -419,6 +419,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
       },
       setFollowing: enabled => { if (isCurrent()) setFollow(enabled); },
       tapEnabled: () => latest.current.tapToSeekEnabled,
+      holdEnabled: () => latest.current.onLineLongPress != null,
       shouldRevealTap: pageY => latest.current.shouldRevealTap?.(pageY) ?? false,
       reserveTouchEpoch: () => {
         if (!isCurrent()) return;
@@ -727,7 +728,7 @@ export const RustLyricsView = memo(function RustLyricsView({ active, deferPlayba
   if (showStaticLyrics) {
     const staticLyrics = <StaticLyricsView key={trackId} lines={rawLyrics} fontScale={fontScale} landscape={landscape}
       showTranslation={showTranslation} translationScale={translationScale} credits={credits} providerUrl={metadata?.attribution?.url} interactive={interactive}
-      shouldRevealTap={shouldRevealTap} onUserInteraction={onUserInteraction} />;
+      shouldRevealTap={shouldRevealTap} onUserInteraction={onUserInteraction} onLineLongPress={onLineLongPress} />;
     const content = debugOverlay ? <View style={styles.root}>{staticLyrics}{debugOverlay}</View> : staticLyrics;
     return renderContainer ? renderContainer(content, false) : content;
   }

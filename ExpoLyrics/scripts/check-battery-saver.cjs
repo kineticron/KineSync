@@ -1,4 +1,4 @@
-/* The Battery saver switch: off by default, saved, restored, and wired to the native lyric view. */
+/* The Battery saver and Hold to share switches: defaults, saving and restoring. */
 const assert = require('node:assert/strict');
 const { createLoader } = require('./test-support/behavior/module.cjs');
 const { createComponentHost, jsxRuntime, nodes } = require('./test-support/behavior/component.cjs');
@@ -35,11 +35,12 @@ function start(saved) {
   const store = load('store/playback-store.ts').exports.usePlaybackStore;
   const { SettingsMenu } = load('components/lyrics/settings-menu.tsx').exports;
   const menu = open => nodes(host.render(SettingsMenu, { open, playbackMode: 'mobile', lyricsStyle: 'spicy' }));
-  function toggle() {
-    const row = menu(true).find(node => node.type?.name === 'BatterySaverToggle');
+  function toggle(name = 'BatterySaverToggle', label = 'Battery saver: limit lyrics to 60 fps') {
+    const row = menu(true).find(node => node.type?.name === name);
     assert.ok(row, 'The settings menu shows the switch');
-    const control = nodes(row.type({})).find(node => node.type === 'Switch').props;
-    assert.equal(control.accessibilityLabel, 'Battery saver: limit lyrics to 60 fps');
+    const view = row.type({});
+    const control = nodes(view.type(view.props)).find(node => node.type === 'Switch').props;
+    assert.equal(control.accessibilityLabel, label);
     return control;
   }
   return { store, toggle };
@@ -70,5 +71,14 @@ function start(saved) {
   early.store.getState().setBatterySaver(false);
   await flush();
   assert.equal(early.toggle().value, false, 'A choice made before the saved value loads wins');
+  const hold = app => app.toggle('HoldToShareToggle', 'Hold to share: hold a line for 2 seconds to share from it');
+  const sharing = start(saved);
+  await flush();
+  assert.equal(hold(sharing).value, true, 'Holding a line opens Share unless turned off');
+  hold(sharing).onValueChange(false);
+  const restarted = start(saved);
+  await flush();
+  assert.equal(hold(restarted).value, false, 'Off survives a restart');
+  console.log('Hold to share passed: on by default, off survives a restart.');
   console.log('Battery saver passed: off by default, on and off both survive a restart, an early choice wins.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,8 +1,8 @@
 import { openLrcRed } from '@/lib/lrc-red-link';
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- Touch start, move, end and cancel own the static renderer's reveal gesture
 import { Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { DRAG_SLOP, LONG_PRESS_MS } from '@/lib/rust-lyrics-gesture';
+import { DRAG_SLOP, HOLD_SLOP, HOLD_TO_SHARE_MS, LONG_PRESS_MS } from '@/lib/rust-lyrics-gesture';
 import type { RustCredits } from '@/lib/rust-lyrics-protocol';
 import type { LyricLine } from '@/types/bridge';
 import { useStaticFonts } from './use-static-fonts';
@@ -20,7 +20,7 @@ export function getStaticLineText(line: LyricLine) {
 }
 
 export function StaticLyricsView({ lines, fontScale, landscape, showTranslation, translationScale, credits, providerUrl, interactive,
-  shouldRevealTap, onUserInteraction }: {
+  shouldRevealTap, onUserInteraction, onLineLongPress }: {
   lines: LyricLine[];
   fontScale: number;
   landscape: boolean;
@@ -31,6 +31,7 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
   interactive: boolean;
   shouldRevealTap?: (pageY: number) => boolean;
   onUserInteraction?: () => void;
+  onLineLongPress?: (line: LyricLine) => void;
 }) {
   const fonts = useStaticFonts();
   const rows = useMemo(() => lines.flatMap((line, index) => {
@@ -45,6 +46,12 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
     }];
   }), [lines]);
   const revealTouch = useRef<{ x: number; y: number; startedAt: number } | null>(null);
+  const held = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const dropHold = () => {
+    clearTimeout(held.current?.timer);
+    held.current = null;
+  };
+  useEffect(() => () => clearTimeout(held.current?.timer), []);
   const scale = Math.max(0.82, Math.min(1.35, fontScale));
   const translationSize = scale * translationScale;
   const alignment = landscape ? styles.rightText : undefined;
@@ -78,12 +85,15 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
         }
       }}
       onTouchMove={({ nativeEvent }) => {
+        const hold = held.current;
+        if (hold && Math.hypot(nativeEvent.pageX - hold.x, nativeEvent.pageY - hold.y) > HOLD_SLOP) dropHold();
         const touch = revealTouch.current;
         if (touch && Math.hypot(nativeEvent.pageX - touch.x, nativeEvent.pageY - touch.y) > DRAG_SLOP) {
           revealTouch.current = null;
         }
       }}
       onTouchEnd={({ nativeEvent }) => {
+        dropHold();
         const touch = revealTouch.current;
         revealTouch.current = null;
         if (touch && performance.now() - touch.startedAt < LONG_PRESS_MS &&
@@ -91,14 +101,25 @@ export function StaticLyricsView({ lines, fontScale, landscape, showTranslation,
           onUserInteraction?.();
         }
       }}
-      onTouchCancel={() => { revealTouch.current = null; }}
+      onTouchCancel={() => {
+        dropHold();
+        revealTouch.current = null;
+      }}
       onScrollBeginDrag={() => {
+        dropHold();
         revealTouch.current = null;
         onUserInteraction?.();
       }}
     >
       {rows.map(row => (
-        <View key={row.index} style={[styles.row, rowAlignment]}>
+        <View key={row.index} style={[styles.row, rowAlignment]} onTouchStart={({ nativeEvent: { pageX: x, pageY: y } }) => {
+          dropHold();
+          if (!onLineLongPress || shouldRevealTap?.(y)) return;
+          held.current = { x, y, timer: setTimeout(() => {
+            held.current = null;
+            onLineLongPress(lines[row.index]);
+          }, HOLD_TO_SHARE_MS) };
+        }}>
           <Text style={[styles.lead, fonts?.lead, alignment, { fontSize: 26 * scale, lineHeight: 26 * scale * 1.46 }]}>
             {row.text}
           </Text>

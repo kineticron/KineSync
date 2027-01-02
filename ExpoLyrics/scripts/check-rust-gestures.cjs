@@ -1,6 +1,7 @@
 // Host JS gesture behavior plus Swift and Rust source contracts. The translated release predicate does not execute native code.
 /* Execute the Rust renderer gesture contract with fake timers.
- * Mirrors native Skia row Pressables (540 ms long press, tap-to-seek) and the
+ * Mirrors native Skia row Pressables (tap-to-seek, no seek after 540 ms), the
+ * two second hold that opens Share, and the
  * list takeover that disables auto-follow until the next tap or resume. */
 const assert = require('node:assert/strict');
 require('./check-rust-reveal-touch.cjs');
@@ -11,7 +12,7 @@ require('../modules/kinesync-rust-lyrics/android/check-jni-contract.cjs');
 require('./check-rust-follow-ownership.cjs');
 require('./check-rust-follow-wiring.cjs');
 require('./check-scroll-escape.cjs');
-const { createRustLyricsGesture, LONG_PRESS_MS, DRAG_SLOP, nextFollowState, desiredFollow, clearFollowReset } = require('../lib/rust-lyrics-gesture.js');
+const { createRustLyricsGesture, LONG_PRESS_MS, HOLD_TO_SHARE_MS, DRAG_SLOP, HOLD_SLOP, nextFollowState, desiredFollow, clearFollowReset } = require('../lib/rust-lyrics-gesture.js');
 
 function fixture(overrides = {}) {
   const calls = { follow: [], scroll: [], fling: [], press: [], long: [], auto: [], interaction: 0 };
@@ -133,6 +134,7 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
 
 (async () => {
   assert.equal(LONG_PRESS_MS, 540);
+  assert.equal(HOLD_TO_SHARE_MS, 2000);
   assert.equal(DRAG_SLOP, 4);
 
   for (const stamp of [999, 1001]) {
@@ -179,14 +181,57 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
     assert.deepEqual(calls.follow, [false]);
     assert.deepEqual(calls.auto, [false]);
     assert.equal(calls.interaction, 1);
-    assert.equal(timer().ms, LONG_PRESS_MS);
+    assert.equal(timer().ms, HOLD_TO_SHARE_MS);
     await flush();
     timer().fn();
-    assert.deepEqual(calls.long, [2], '540 ms hold long-presses the hit row');
+    assert.deepEqual(calls.long, [2], 'two second hold picks the hit row');
     assert.deepEqual(calls.press, [], 'long press never seeks');
     gesture.release();
     assert.deepEqual(calls.press, [], 'releasing a long press must not seek');
     assert.deepEqual(calls.scroll, []);
+  }
+
+  // Letting go between a tap and the full hold neither seeks nor opens Share,
+  // and a resting finger may drift a little without losing the hold.
+  for (const [heldMs, seeks] of [[LONG_PRESS_MS - 1, 1], [LONG_PRESS_MS, 0], [HOLD_TO_SHARE_MS - 1, 0]]) {
+    let stamp = 0;
+    for (const following of [true, false]) {
+      stamp = 0;
+      const { gesture, calls } = fixture({ now: () => stamp, followIntent: () => following });
+      gesture.grant(120);
+      await flush();
+      stamp = heldMs;
+      gesture.release();
+      assert.equal(calls.press.length, seeks, `release after ${heldMs} ms`);
+      assert.deepEqual(calls.long, []);
+      assert.equal(calls.auto.at(-1), following || seeks === 1, `auto scroll after ${heldMs} ms`);
+    }
+  }
+  // With hold to share off, a long hold is only an abandoned tap.
+  {
+    let stamp = 0;
+    const { gesture, calls, timer } = fixture({ now: () => stamp, followIntent: () => true, holdEnabled: () => false });
+    gesture.grant(120);
+    await flush();
+    stamp = HOLD_TO_SHARE_MS;
+    timer().fn();
+    gesture.release();
+    assert.deepEqual([calls.long, calls.press], [[], []]);
+    assert.equal(calls.auto.at(-1), true);
+  }
+  {
+    let stamp = 0;
+    const { gesture, calls, timer } = fixture({ now: () => stamp });
+    gesture.grant(120);
+    await flush();
+    stamp = LONG_PRESS_MS;
+    gesture.move(HOLD_SLOP);
+    assert.ok(timer(), 'drift inside the hold slop keeps the hold');
+    assert.deepEqual(calls.scroll, []);
+    gesture.move(HOLD_SLOP + 1);
+    assert.equal(timer(), null, 'a real drag still cancels the hold');
+    assert.equal(calls.scroll.length, 1);
+    gesture.terminate();
   }
 
   // Tap: restore follow, then seek the hit row.
@@ -334,5 +379,5 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
     gesture.release();
     assert.deepEqual(calls.press, []);
   }
-  console.log('Rust gesture ownership, 540 ms long press, tap-to-seek, 1:1 drag deltas, fling and cancellation passed.');
+  console.log('Rust gesture ownership, two second hold, tap-to-seek, 1:1 drag deltas, fling and cancellation passed.');
 })().catch(error => { console.error(error); process.exit(1); });

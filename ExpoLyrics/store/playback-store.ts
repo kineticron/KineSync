@@ -161,6 +161,8 @@ type PlaybackState = {
   /** Limits lyrics to 60 frames a second on faster screens. Off unless the user turns it on. */
   batterySaver: boolean;
   setBatterySaver: (value: boolean) => void;
+  holdToShare: boolean;
+  setHoldToShare: (value: boolean) => void;
   showRustDebugOverlay: boolean;
   setShowRustDebugOverlay: (value: boolean) => void;
   setShowSpotifyStatusBar: (value: boolean) => void;
@@ -200,6 +202,7 @@ let lyricsStyleChanged = false;
 let translationSettingsChanged = false;
 let spotifyStatusBarSettingChanged = false;
 let batterySaverSettingChanged = false;
+let holdToShareSettingChanged = false;
 let rustDebugOverlaySettingChanged = false;
 function persistTranslationSettings(showTranslatedText: boolean, translationLanguage: TranslationLanguage) {
   translationSettingsChanged = true;
@@ -277,6 +280,7 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
   playbackCompensationMs: 0,
   showSpotifyStatusBar: false,
   batterySaver: false,
+  holdToShare: true,
   showRustDebugOverlay: __DEV__,
   showTranslatedText: true,
   translationLanguage: 'English',
@@ -538,6 +542,12 @@ export const usePlaybackStore = create<PlaybackState>((set, get) => ({
     set({ batterySaver });
     void AsyncStorage.setItem('kinesync_battery_saver', String(batterySaver)).catch(() => {});
   },
+  setHoldToShare: (value) => {
+    holdToShareSettingChanged = true;
+    const holdToShare = Boolean(value);
+    set({ holdToShare });
+    void AsyncStorage.setItem('kinesync_hold_to_share', String(holdToShare)).catch(() => {});
+  },
   setShowRustDebugOverlay: (value) => {
     if (!__DEV__) return;
     rustDebugOverlaySettingChanged = true;
@@ -592,6 +602,11 @@ void AsyncStorage.getItem('kinesync_spotify_status_bar').then(value => {
 void AsyncStorage.getItem('kinesync_battery_saver').then(value => {
   if (value === null || batterySaverSettingChanged) return;
   usePlaybackStore.setState({ batterySaver: value === 'true' });
+}).catch(() => {});
+
+void AsyncStorage.getItem('kinesync_hold_to_share').then(value => {
+  if (value === null || holdToShareSettingChanged) return;
+  usePlaybackStore.setState({ holdToShare: value === 'true' });
 }).catch(() => {});
 
 if (__DEV__) {
