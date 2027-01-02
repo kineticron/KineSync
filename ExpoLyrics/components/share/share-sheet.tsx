@@ -119,7 +119,7 @@ export function ShareSheet({ source, theme, applyTheme, blurTarget, close }: {
   const art = useShareArt(source.artworkUrl);
   const scroll = useRef<ScrollView>(null);
   const [rows] = useState(() => shareRows(source.lyrics));
-  const [start] = useState(() => startRow(rows, source.lyrics, source.position, source.held));
+  const [start] = useState(() => startRow(rows, source.lyrics, source.untimed ? -1 : source.position, source.held));
   const [selected, setSelected] = useState([start]);
   const [page, setPage] = useState<'lines' | 'look' | 'theme'>('lines');
   const [look, setLook] = useState<ShareLook>({ kind: 'photo', transparent: false, details: true, watermark: 1 });

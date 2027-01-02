@@ -25,6 +25,8 @@ export async function loadShareArt(uri: string): Promise<Omit<ShareArt, 'logo'>>
   try {
     const data = uri.startsWith('data:') ? Skia.Data.fromBase64(uri.slice(uri.indexOf(',') + 1))
       : Skia.Data.fromBytes(new Uint8Array(await (await fetch(uri, { signal: controller.signal })).arrayBuffer()));
+    // Android hands over the part it already has when a download is aborted.
+    if (controller.signal.aborted) throw new Error('The cover took too long.');
     const cover = Skia.Image.MakeImageFromEncoded(data);
     return { cover, texture: cover && effects ? makeKawarpTexture(cover, effects) : null, warp };
   } catch {
